@@ -46,6 +46,18 @@ else
   xcrun swiftc -O -parse-as-library -target "${ARCH}-apple-macos13.0" "${SOURCES[@]}" "${FRAMEWORKS[@]}" -o "$APP/Contents/MacOS/PoolBar"
 fi
 
+ICON_FILE="$ROOT/assets/AppIcon.icns"
+if [[ ! -f "$ICON_FILE" && -f "$ROOT/assets/make-icon.swift" ]]; then
+  ICONSET_DIR="$ROOT/build/AppIcon.iconset"
+  rm -rf "$ICONSET_DIR"
+  xcrun swift "$ROOT/assets/make-icon.swift" "$ICONSET_DIR"
+  iconutil -c icns "$ICONSET_DIR" -o "$ICON_FILE"
+  rm -rf "$ICONSET_DIR"
+fi
+if [[ -f "$ICON_FILE" ]]; then
+  cp "$ICON_FILE" "$APP/Contents/Resources/AppIcon.icns"
+fi
+
 sed "s/<string>0\.1\.0<\/string>/<string>${VERSION}<\/string>/g" "$ROOT/Info.plist" > "$APP/Contents/Info.plist"
 codesign --force --deep --sign - "$APP"
 echo "Built $APP ($VERSION)"
