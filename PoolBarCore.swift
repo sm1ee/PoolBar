@@ -113,6 +113,14 @@ struct PoolServerSourceConfig: Codable, Equatable, Identifiable {
     }
 }
 
+struct LegacyServerCandidate: Equatable {
+    let kind: PoolSourceKind
+    let name: String
+    let baseURL: String
+    let loginRole: String
+    let sourceApp: String
+}
+
 struct DirectAccountRecord: Codable, Equatable, Identifiable {
     let id: String
     var provider: ProviderKind
@@ -222,6 +230,45 @@ struct PoolAccount: Equatable, Identifiable {
             return routingPriorityPresentation(priority)
         }
         return nil
+    }
+
+    func updating(
+        note: String?? = nil,
+        detailSubtitle: String? = nil,
+        disabled: Bool? = nil,
+        inCooldown: Bool? = nil,
+        cooldownCount: Int? = nil,
+        state: PoolAccountState? = nil,
+        priority: Int?? = nil,
+        routingPolicy: String?? = nil,
+        limitWarmupEnabled: Bool?? = nil
+    ) -> PoolAccount {
+        PoolAccount(
+            id: id,
+            sourceID: sourceID,
+            sourceKind: sourceKind,
+            sourceName: sourceName,
+            rawAccountID: rawAccountID,
+            authIndex: authIndex,
+            accountID: accountID,
+            providerKind: providerKind,
+            displayName: displayName,
+            detailSubtitle: detailSubtitle ?? self.detailSubtitle,
+            note: note ?? self.note,
+            disabled: disabled ?? self.disabled,
+            requiresLogin: requiresLogin,
+            inCooldown: inCooldown ?? self.inCooldown,
+            cooldownCount: cooldownCount ?? self.cooldownCount,
+            state: state ?? self.state,
+            plan: plan,
+            priority: priority ?? self.priority,
+            routingPolicy: routingPolicy ?? self.routingPolicy,
+            securityWorkAuthorized: securityWorkAuthorized,
+            limitWarmupEnabled: limitWarmupEnabled ?? self.limitWarmupEnabled,
+            quotaPlugin: quotaPlugin,
+            runtimeRequests: runtimeRequests,
+            capabilities: capabilities
+        )
     }
 }
 
@@ -465,7 +512,7 @@ struct AccountQuota: Equatable {
                 let label = (entry["limit_name"] ?? entry["limitName"]) as? String ?? "Additional"
                 addLimits(entry["rate_limit"] ?? entry["rateLimit"], prefix: label + " ")
             }
-        } else if lowerProvider == "plugin" {
+        } else if lowerProvider == "plugin" || lowerProvider == "antigravity" || lowerProvider == "gemini" {
             for group in json["groups"] as? [[String: Any]] ?? [] {
                 let title = (group["displayName"] ?? group["display_name"]) as? String
                 for bucket in group["buckets"] as? [[String: Any]] ?? [] {
@@ -482,6 +529,109 @@ struct AccountQuota: Equatable {
                 guard let row = snapshots[key] as? [String: Any] else { continue }
                 let left = row["unlimited"] as? Bool == true ? 100 : quotaNumber(row["percent_remaining"]).map { min(100, max(0, $0)) }
                 rows.append(QuotaWindow(label: label, remaining: left, reset: quotaDate(json["quota_reset_date"]), duration: nil))
+            }
+        } else if lowerProvider == "kimi" || lowerProvider == "moonshot" {
+            for (idx, entry) in (json["limits"] as? [[String: Any]] ?? []).enumerated() {
+                let detail = (entry["detail"] as? [String: Any]) ?? entry
+                let windowObj = entry["window"] as? [String: Any]
+                let durVal = quotaNumber(windowObj?["duration"])
+                let unit = (windowObj?["timeUnit"] ?? windowObj?["time_unit"]) as? String ?? ""
+                let durationSeconds: TimeInterval? = {
+                    guard let durVal, durVal > 0 else { return nil }
+                    let lowerUnit = unit.lowercased()
+                    if lowerUnit.contains("day") { return durVal * 86_400 }
+                    if lowerUnit.contains("hour") { return durVal * 3_600 }
+                    if lowerUnit.contains("minute") { return durVal * 60 }
+                    return durVal
+                }()
+                let limit = quotaNumber(detail["limit"])
+                let used = quotaNumber(detail["used"])
+                let explicitRem = quotaNumber(detail["remaining"])
+                let pctLeft: Double? = {
+                    if let limit, limit > 0 {
+                        if let explicitRem { return min(100, max(0, explicitRem / limit * 100)) }
+                        if let used { return min(100, max(0, (limit - used) / limit * 100)) }
+                    }
+                    if let ratio = quotaNumber(detail["used_ratio"] ?? detail["usedRatio"]) {
+                        let pct = ratio <= 1.0 ? ratio * 100 : ratio
+                        return min(100, max(0, 100 - pct))
+                    }
+                    return remaining(detail["used_percent"] ?? detail["usedPercent"])
+                }()
+                let reset = quotaDate(detail["reset_at"] ?? detail["resetAt"] ?? detail["reset_time"] ?? detail["resetTime"])
+                    ?? quotaNumber(detail["ttl"]).map { now.addingTimeInterval($0) }
+                let rawLabel = (entry["name"] ?? entry["scope"]) as? String
+                let label: String = {
+                    if let d = durationSeconds {
+                        if abs(d - 18_000) < 600 { return "5h" }
+                        if abs(d - 604_800) < 3_600 { return "Weekly" }
+                    }
+                    if let rawLabel, !rawLabel.isEmpty { return rawLabel }
+                    return idx == 0 ? "5h" : "Weekly"
+                }()
+                if pctLeft != nil || reset != nil {
+                    rows.append(QuotaWindow(label: label, remaining: pctLeft, reset: reset, duration: durationSeconds))
+                }
+            }
+            if let usages = json["usages"] as? [String: Any] {
+                for (key, label) in [("limit_month_code", "Code Monthly"), ("limit_month_total", "Monthly")] {
+                    guard let item = usages[key] as? [String: Any],
+                          let ratio = quotaNumber(item["used_ratio"] ?? item["usedRatio"]) else { continue }
+                    let usedPct = ratio <= 1.0 ? ratio * 100 : ratio
+                    let left = min(100, max(0, 100 - usedPct))
+                    let reset = quotaDate(item["reset_at"] ?? item["resetAt"] ?? item["reset_time"] ?? item["resetTime"])
+                    rows.append(QuotaWindow(label: label, remaining: left, reset: reset, duration: 2_592_000))
+                }
+            }
+            if rows.isEmpty, let usage = json["usage"] as? [String: Any],
+               let limit = quotaNumber(usage["limit"]), limit > 0 {
+                let used = quotaNumber(usage["used"]) ?? 0
+                let left = min(100, max(0, (limit - used) / limit * 100))
+                let reset = quotaDate(usage["reset_at"] ?? usage["resetAt"] ?? usage["reset_time"] ?? usage["resetTime"])
+                rows.append(QuotaWindow(label: "Quota", remaining: left, reset: reset, duration: nil))
+            }
+        } else if lowerProvider == "grok" || lowerProvider == "xai" {
+            func parseGrokWindow(_ dict: [String: Any], label: String, duration: TimeInterval?) {
+                let pctLeft: Double? = {
+                    if let rem = quotaNumber(dict["remaining_percent"] ?? dict["remainingPercent"]) {
+                        return min(100, max(0, rem))
+                    }
+                    if let used = quotaNumber(dict["used_percent"] ?? dict["usedPercent"] ?? dict["usage_percent"] ?? dict["usagePercent"]) {
+                        return min(100, max(0, 100 - used))
+                    }
+                    if let limit = quotaNumber(dict["limit"] ?? dict["quota"] ?? dict["total"] ?? dict["credits_limit"] ?? dict["creditsLimit"]), limit > 0 {
+                        if let rem = quotaNumber(dict["remaining"] ?? dict["credits_remaining"] ?? dict["creditsRemaining"]) {
+                            return min(100, max(0, rem / limit * 100))
+                        }
+                        if let used = quotaNumber(dict["used"] ?? dict["credits_used"] ?? dict["creditsUsed"]) {
+                            return min(100, max(0, (limit - used) / limit * 100))
+                        }
+                    }
+                    return nil
+                }()
+                let reset = quotaDate(dict["reset_at"] ?? dict["resetAt"] ?? dict["period_end"] ?? dict["periodEnd"] ?? dict["resets_at"] ?? dict["resetsAt"])
+                if pctLeft != nil || reset != nil {
+                    rows.append(QuotaWindow(label: label, remaining: pctLeft, reset: reset, duration: duration))
+                }
+            }
+            for (key, label, dur) in [
+                ("session", "5h", 18_000.0), ("five_hour", "5h", 18_000.0),
+                ("daily", "Daily", 86_400.0),
+                ("weekly", "Weekly", 604_800.0),
+                ("monthly", "Monthly", 2_592_000.0),
+            ] {
+                if let w = json[key] as? [String: Any] {
+                    parseGrokWindow(w, label: label, duration: dur)
+                }
+            }
+            for entry in (json["windows"] ?? json["limits"]) as? [[String: Any]] ?? [] {
+                let label = (entry["label"] ?? entry["name"] ?? entry["window"]) as? String ?? "Quota"
+                let dur = quotaNumber(entry["window_seconds"] ?? entry["windowSeconds"])
+                parseGrokWindow(entry, label: label, duration: dur)
+            }
+            if rows.isEmpty {
+                let target = (json["billing"] as? [String: Any]) ?? (json["usage"] as? [String: Any]) ?? json
+                parseGrokWindow(target, label: "Billing", duration: nil)
             }
         }
         windows = rows
@@ -816,6 +966,35 @@ func groupAccountsByProvider(_ accounts: [PoolAccount]) -> [(provider: ProviderK
 
 func isCountedForQuota(_ account: PoolAccount) -> Bool {
     !account.disabled && !account.requiresLogin
+}
+
+func canonicalAccountIdentity(_ account: PoolAccount) -> String {
+    let normalizedName = account.displayName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return "\(account.providerKind.rawIdentifier)|\(normalizedName)"
+}
+
+/// When deduplication is enabled, hides `.direct` entries that match an existing load-balancer
+/// account for the same `(provider, email)` or `(provider, accountID)` so users who connect
+/// both Direct OAuth and a proxy/LB do not see duplicate bars.
+func deduplicatePoolAccounts(_ accounts: [PoolAccount], enabled: Bool) -> [PoolAccount] {
+    guard enabled else { return accounts }
+    var serverIdentities: Set<String> = []
+    var serverAccountIDs: Set<String> = []
+    for account in accounts where account.sourceKind != .direct {
+        serverIdentities.insert(canonicalAccountIdentity(account))
+        if let aid = account.accountID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !aid.isEmpty {
+            serverAccountIDs.insert("\(account.providerKind.rawIdentifier)|\(aid)")
+        }
+    }
+    return accounts.filter { account in
+        guard account.sourceKind == .direct else { return true }
+        if serverIdentities.contains(canonicalAccountIdentity(account)) { return false }
+        if let aid = account.accountID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !aid.isEmpty,
+           serverAccountIDs.contains("\(account.providerKind.rawIdentifier)|\(aid)") {
+            return false
+        }
+        return true
+    }
 }
 
 func formatQuotaPercent(_ value: Double) -> String {

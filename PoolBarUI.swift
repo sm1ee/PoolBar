@@ -581,36 +581,74 @@ private enum AccountMeterMetrics {
     }
 }
 
+private func adjustBrightness(_ color: NSColor, factor: Double) -> NSColor {
+    let f = max(0.3, min(2.0, factor))
+    guard abs(f - 1.0) > 0.01 else { return color }
+    guard let rgb = color.usingColorSpace(.sRGB) else { return color }
+    if f < 1.0 {
+        return NSColor(
+            srgbRed: rgb.redComponent * f,
+            green: rgb.greenComponent * f,
+            blue: rgb.blueComponent * f,
+            alpha: rgb.alphaComponent
+        )
+    } else {
+        let boost = (f - 1.0) * 0.55
+        return NSColor(
+            srgbRed: min(1.0, rgb.redComponent + (1.0 - rgb.redComponent) * boost),
+            green: min(1.0, rgb.greenComponent + (1.0 - rgb.greenComponent) * boost),
+            blue: min(1.0, rgb.blueComponent + (1.0 - rgb.blueComponent) * boost),
+            alpha: rgb.alphaComponent
+        )
+    }
+}
+
 @MainActor
 private func renderStatusBarImage(
     groups: [StatusBarProviderGroup],
     meterValues: [Double?],
+    showMeter: Bool,
     meterStyle: MeterStyle,
     colorMode: MeterColors,
-    overflowCount: Int
+    overflowCount: Int,
+    sparklinePoints: [Double],
+    showSparkline: Bool,
+    chartStyle: UsageChartStyle,
+    brightness: Double
 ) -> NSImage? {
     let perAccount = meterStyle == .accounts || meterStyle == .named
     let includeLabel = meterStyle == .named
     let height: CGFloat = 20
 
-    let width: CGFloat
-    if perAccount {
-        width = AccountMeterMetrics.groupedLayout(groups: groups, overflow: overflowCount, includeLabel: includeLabel).width
-    } else {
+    let meterWidth: CGFloat
+    if !showMeter {
+        meterWidth = 0
+    } else if perAccount {
+        meterWidth = AccountMeterMetrics.groupedLayout(groups: groups, overflow: overflowCount, includeLabel: includeLabel).width
+    } else if !meterValues.isEmpty {
         let bars = max(1, meterValues.count)
         let pctW: CGFloat = meterStyle == .percent ? 28 : 0
-        width = CGFloat(bars) * 28 + CGFloat(max(0, bars - 1)) * 4 + (pctW > 0 ? 4 + pctW : 0)
+        meterWidth = CGFloat(bars) * 28 + CGFloat(max(0, bars - 1)) * 4 + (pctW > 0 ? 4 + pctW : 0)
+    } else {
+        meterWidth = 0
     }
-    guard width > 0 else { return nil }
 
-    let img = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
+    let hasSparkline = showSparkline && sparklinePoints.count >= 2
+    let sparkWidth: CGFloat = hasSparkline ? 38 : 0
+    let sparkGap: CGFloat = (meterWidth > 0 && hasSparkline) ? 8 : 0
+    let totalWidth = meterWidth + sparkGap + sparkWidth
+    guard totalWidth > 0 else { return nil }
+
+    let img = NSImage(size: NSSize(width: totalWidth, height: height), flipped: false) { _ in
         let ink = menuBarInk()
         func fillColor(for val: Double) -> NSColor {
+            let base: NSColor
             switch colorMode {
-            case .mono: return ink
-            case .warnings: return val < 30 ? VisualStyle.red : (val < 70 ? VisualStyle.amber : ink)
-            case .full, .usage: return quotaColor(val)
+            case .mono: base = ink
+            case .warnings: base = val < 30 ? VisualStyle.red : (val < 70 ? VisualStyle.amber : ink)
+            case .full, .usage: base = quotaColor(val)
             }
+            return colorMode == .mono ? base : adjustBrightness(base, factor: brightness)
         }
         func drawBar(_ r: NSRect, _ v: Double?) {
             ink.withAlphaComponent(0.24).setFill()
@@ -622,76 +660,124 @@ private func renderStatusBarImage(
             NSBezierPath(roundedRect: fill, xRadius: r.height / 2, yRadius: r.height / 2).fill()
         }
 
-        if perAccount {
-            var x: CGFloat = 0
-            for (gi, group) in groups.enumerated() {
-                if gi > 0 {
-                    x += AccountMeterMetrics.dividerGap
-                    ink.withAlphaComponent(0.24).setFill()
-                    NSRect(x: x, y: 3, width: AccountMeterMetrics.dividerWidth, height: 14).fill()
-                    x += AccountMeterMetrics.dividerWidth + AccountMeterMetrics.dividerGap
-                }
-                if let kind = group.provider {
-                    let rect = NSRect(x: x, y: (height - AccountMeterMetrics.iconSize) / 2, width: AccountMeterMetrics.iconSize, height: AccountMeterMetrics.iconSize)
-                    drawProviderIcon(kind, in: rect, color: menuBarProviderColor(kind, mode: colorMode))
-                    x += AccountMeterMetrics.iconSize + AccountMeterMetrics.iconGap
-                }
-                for (ci, cell) in group.cells.enumerated() {
-                    if ci > 0 { x += AccountMeterMetrics.intraGroupGap }
-                    let barY: CGFloat = includeLabel ? 2.5 : (height - AccountMeterMetrics.barHeight) / 2
-                    if includeLabel, let lbl = cell.label {
-                        (lbl as NSString).draw(at: NSPoint(x: x, y: 9.5), withAttributes: [.font: AccountMeterMetrics.labelFont, .foregroundColor: ink])
+        if meterWidth > 0 {
+            if perAccount {
+                var x: CGFloat = 0
+                for (gi, group) in groups.enumerated() {
+                    if gi > 0 {
+                        x += AccountMeterMetrics.dividerGap
+                        ink.withAlphaComponent(0.24).setFill()
+                        NSRect(x: x, y: 3, width: AccountMeterMetrics.dividerWidth, height: 14).fill()
+                        x += AccountMeterMetrics.dividerWidth + AccountMeterMetrics.dividerGap
                     }
-                    let wins = cell.windows.compactMap { $0 }
-                    if wins.count > 1 {
-                        let half = ((AccountMeterMetrics.barWidth - 2) / 2).rounded(.down)
-                        drawBar(NSRect(x: x, y: barY, width: half, height: AccountMeterMetrics.barHeight), wins[0])
-                        drawBar(NSRect(x: x + half + 2, y: barY, width: half, height: AccountMeterMetrics.barHeight), wins[1])
-                    } else {
-                        drawBar(NSRect(x: x, y: barY, width: AccountMeterMetrics.barWidth, height: AccountMeterMetrics.barHeight), cell.value)
+                    if let kind = group.provider {
+                        let rect = NSRect(x: x, y: (height - AccountMeterMetrics.iconSize) / 2, width: AccountMeterMetrics.iconSize, height: AccountMeterMetrics.iconSize)
+                        let iconColor = menuBarProviderColor(kind, mode: colorMode)
+                        drawProviderIcon(kind, in: rect, color: colorMode == .mono ? iconColor : adjustBrightness(iconColor, factor: brightness))
+                        x += AccountMeterMetrics.iconSize + AccountMeterMetrics.iconGap
                     }
-                    let colW = AccountMeterMetrics.percentColumnWidth(for: cell)
-                    if let v = cell.value, colW > 0 {
-                        let tx = x + AccountMeterMetrics.barWidth + AccountMeterMetrics.percentGap
-                        let pct = formatQuotaPercent(v) as NSString
-                        let pctSize = pct.size(withAttributes: [.font: AccountMeterMetrics.percentFont])
-                        if let tag = cell.bottleneckLabel {
-                            let t = tag as NSString
-                            let tSize = t.size(withAttributes: [.font: AccountMeterMetrics.windowTagFont])
-                            t.draw(at: NSPoint(x: tx + (colW - tSize.width) / 2, y: 11), withAttributes: [
-                                .font: AccountMeterMetrics.windowTagFont, .foregroundColor: ink.withAlphaComponent(0.72)
-                            ])
-                            pct.draw(at: NSPoint(x: tx + (colW - pctSize.width) / 2, y: 0.5), withAttributes: [
-                                .font: AccountMeterMetrics.percentFont, .foregroundColor: ink
-                            ])
-                        } else {
-                            pct.draw(at: NSPoint(x: tx, y: (height - pctSize.height) / 2), withAttributes: [
-                                .font: AccountMeterMetrics.percentFont, .foregroundColor: ink
-                            ])
+                    for (ci, cell) in group.cells.enumerated() {
+                        if ci > 0 { x += AccountMeterMetrics.intraGroupGap }
+                        let barY: CGFloat = includeLabel ? 2.5 : (height - AccountMeterMetrics.barHeight) / 2
+                        if includeLabel, let lbl = cell.label {
+                            (lbl as NSString).draw(at: NSPoint(x: x, y: 9.5), withAttributes: [.font: AccountMeterMetrics.labelFont, .foregroundColor: ink])
                         }
-                        x = tx + colW
-                    } else {
-                        x += AccountMeterMetrics.barWidth
+                        let wins = cell.windows.compactMap { $0 }
+                        if wins.count > 1 {
+                            let half = ((AccountMeterMetrics.barWidth - 2) / 2).rounded(.down)
+                            drawBar(NSRect(x: x, y: barY, width: half, height: AccountMeterMetrics.barHeight), wins[0])
+                            drawBar(NSRect(x: x + half + 2, y: barY, width: half, height: AccountMeterMetrics.barHeight), wins[1])
+                        } else {
+                            drawBar(NSRect(x: x, y: barY, width: AccountMeterMetrics.barWidth, height: AccountMeterMetrics.barHeight), cell.value)
+                        }
+                        let colW = AccountMeterMetrics.percentColumnWidth(for: cell)
+                        if let v = cell.value, colW > 0 {
+                            let tx = x + AccountMeterMetrics.barWidth + AccountMeterMetrics.percentGap
+                            let pct = formatQuotaPercent(v) as NSString
+                            let pctSize = pct.size(withAttributes: [.font: AccountMeterMetrics.percentFont])
+                            if let tag = cell.bottleneckLabel {
+                                let t = tag as NSString
+                                let tSize = t.size(withAttributes: [.font: AccountMeterMetrics.windowTagFont])
+                                t.draw(at: NSPoint(x: tx + (colW - tSize.width) / 2, y: 11), withAttributes: [
+                                    .font: AccountMeterMetrics.windowTagFont, .foregroundColor: ink.withAlphaComponent(0.72)
+                                ])
+                                pct.draw(at: NSPoint(x: tx + (colW - pctSize.width) / 2, y: 0.5), withAttributes: [
+                                    .font: AccountMeterMetrics.percentFont, .foregroundColor: ink
+                                ])
+                            } else {
+                                pct.draw(at: NSPoint(x: tx, y: (height - pctSize.height) / 2), withAttributes: [
+                                    .font: AccountMeterMetrics.percentFont, .foregroundColor: ink
+                                ])
+                            }
+                            x = tx + colW
+                        } else {
+                            x += AccountMeterMetrics.barWidth
+                        }
                     }
                 }
+                if overflowCount > 0 {
+                    ("+\(overflowCount)" as NSString).draw(at: NSPoint(x: x + 5, y: 4), withAttributes: [
+                        .font: AccountMeterMetrics.labelFont, .foregroundColor: ink.withAlphaComponent(0.7)
+                    ])
+                }
+            } else {
+                var x: CGFloat = 0
+                for v in meterValues {
+                    drawBar(NSRect(x: x, y: (height - 6) / 2, width: 28, height: 6), v)
+                    x += 32
+                }
+                if meterStyle == .percent, let minVal = meterValues.compactMap({ $0 }).min() {
+                    let pct = formatQuotaPercent(minVal) as NSString
+                    let sz = pct.size(withAttributes: [.font: AccountMeterMetrics.percentFont])
+                    pct.draw(at: NSPoint(x: x, y: (height - sz.height) / 2), withAttributes: [
+                        .font: AccountMeterMetrics.percentFont, .foregroundColor: ink
+                    ])
+                }
             }
-            if overflowCount > 0 {
-                ("+\(overflowCount)" as NSString).draw(at: NSPoint(x: x + 5, y: 4), withAttributes: [
-                    .font: AccountMeterMetrics.labelFont, .foregroundColor: ink.withAlphaComponent(0.7)
-                ])
+        }
+
+        if hasSparkline {
+            let sx = meterWidth + sparkGap
+            if meterWidth > 0 {
+                ink.withAlphaComponent(0.24).setFill()
+                NSRect(x: meterWidth + sparkGap / 2, y: 3, width: 1, height: 14).fill()
             }
-        } else {
-            var x: CGFloat = 0
-            for v in meterValues {
-                drawBar(NSRect(x: x, y: (height - 6) / 2, width: 28, height: 6), v)
-                x += 32
-            }
-            if meterStyle == .percent, let minVal = meterValues.compactMap({ $0 }).min() {
-                let pct = formatQuotaPercent(minVal) as NSString
-                let sz = pct.size(withAttributes: [.font: AccountMeterMetrics.percentFont])
-                pct.draw(at: NSPoint(x: x, y: (height - sz.height) / 2), withAttributes: [
-                    .font: AccountMeterMetrics.percentFont, .foregroundColor: ink
-                ])
+            let rect = NSRect(x: sx, y: 3, width: sparkWidth, height: 14)
+            let maxV = max(sparklinePoints.max() ?? 0, 1)
+            let sparkColor = colorMode == .mono ? ink : adjustBrightness(VisualStyle.blue, factor: brightness)
+            if chartStyle == .bar {
+                let sampleCount = min(sparklinePoints.count, 12)
+                let strideStep = max(1, sparklinePoints.count / sampleCount)
+                let sampled = stride(from: 0, to: sparklinePoints.count, by: strideStep).map { sparklinePoints[$0] }
+                let step = rect.width / CGFloat(max(1, sampled.count))
+                sparkColor.withAlphaComponent(0.85).setFill()
+                for (i, v) in sampled.enumerated() {
+                    let bh = max(1.5, rect.height * CGFloat(v / maxV))
+                    NSBezierPath(roundedRect: NSRect(x: rect.minX + CGFloat(i) * step + 0.5, y: rect.minY, width: max(1.5, step - 1), height: bh), xRadius: 0.75, yRadius: 0.75).fill()
+                }
+            } else {
+                let stepX = rect.width / CGFloat(sparklinePoints.count - 1)
+                let pts = sparklinePoints.enumerated().map {
+                    NSPoint(x: rect.minX + CGFloat($0.offset) * stepX, y: rect.minY + rect.height * CGFloat($0.element / maxV))
+                }
+                let line = NSBezierPath()
+                line.move(to: pts[0])
+                for i in 1..<pts.count {
+                    let prev = pts[i - 1], cur = pts[i]
+                    let midX = (prev.x + cur.x) / 2
+                    line.curve(to: cur, controlPoint1: NSPoint(x: midX, y: prev.y), controlPoint2: NSPoint(x: midX, y: cur.y))
+                }
+                if chartStyle == .area {
+                    let fill = line.copy() as! NSBezierPath
+                    fill.line(to: NSPoint(x: pts.last!.x, y: rect.minY))
+                    fill.line(to: NSPoint(x: pts.first!.x, y: rect.minY))
+                    fill.close()
+                    sparkColor.withAlphaComponent(0.24).setFill()
+                    fill.fill()
+                }
+                sparkColor.setStroke()
+                line.lineWidth = 1.4
+                line.stroke()
             }
         }
         return true
@@ -1242,7 +1328,10 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var statusBarMeterWidth: CGFloat = 0
     private var selectedProviderFilter: ProviderKind?
     private var selectedSourceFilter: PoolSourceKind?
-    private var hotKeyRef: EventHotKeyRef?
+    private var globalHotKey: GlobalHotKey?
+    private var deliveredAlertKeys: Set<String> = []
+    private var notificationAuthRequested = false
+    private var promptedTotpSourceIDs: Set<String> = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -1260,12 +1349,16 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             .sink { [weak self] _ in
                 guard let self else { return }
                 self.applyTheme()
+                self.syncGlobalHotKey()
                 self.updateStatusItem()
+                self.evaluateAlerts()
+                self.handlePendingTotpIfNeeded()
                 if self.trackingMenu { self.rebuildMenu() }
             }
             .store(in: &cancellables)
 
         applyTheme()
+        syncGlobalHotKey()
         updateStatusItem()
         rebuildMenu()
 
@@ -1275,6 +1368,123 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         Task {
             await store.refresh(forceQuotas: true)
             updater.checkForUpdates(interactive: false)
+        }
+    }
+
+    private func syncGlobalHotKey() {
+        if store.preferences.shortcut {
+            if globalHotKey == nil {
+                globalHotKey = GlobalHotKey { [weak self] in
+                    self?.openStatusMenu()
+                }
+            }
+        } else {
+            globalHotKey = nil
+        }
+    }
+
+    private func openStatusMenu() {
+        NSApp.activate(ignoringOtherApps: true)
+        rebuildMenu()
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    private func evaluateAlerts() {
+        guard store.preferences.alerts, Bundle.main.bundleIdentifier != nil else { return }
+        let center = UNUserNotificationCenter.current()
+        if !notificationAuthRequested {
+            notificationAuthRequested = true
+            center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+        let now = Date()
+        for acct in store.visibleAccounts where isCountedForQuota(acct) {
+            guard let quota = store.quotas[acct.id] else { continue }
+            let mins = quota.windows.compactMap(\.remaining)
+            if let lowest = mins.min() {
+                let resetBucket = Int((quota.windows.compactMap(\.reset).min()?.timeIntervalSince1970 ?? 0) / 3600)
+                let key10 = "low10|\(acct.id)|\(resetBucket)"
+                let key30 = "low30|\(acct.id)|\(resetBucket)"
+                if lowest < 10 {
+                    if !deliveredAlertKeys.contains(key10) {
+                        deliveredAlertKeys.insert(key10)
+                        deliveredAlertKeys.insert(key30)
+                        postNotification(
+                            id: key10,
+                            title: "Quota Critical · \(acct.displayName)",
+                            body: "\(acct.providerKind.displayName) quota is down to \(Int(lowest.rounded()))%."
+                        )
+                    }
+                } else if lowest < 30 {
+                    if !deliveredAlertKeys.contains(key30) {
+                        deliveredAlertKeys.insert(key30)
+                        postNotification(
+                            id: key30,
+                            title: "Low Quota · \(acct.displayName)",
+                            body: "\(acct.providerKind.displayName) quota is at \(Int(lowest.rounded()))%."
+                        )
+                    }
+                } else if lowest >= 40 {
+                    deliveredAlertKeys.remove(key10)
+                    deliveredAlertKeys.remove(key30)
+                }
+            }
+
+            for opt in quota.resetOptions {
+                guard let exp = opt.expiresAt else { continue }
+                let leftSec = exp.timeIntervalSince(now)
+                if leftSec > 0 && leftSec <= 172_800 {
+                    let key = "expiry|\(acct.id)|\(opt.id)"
+                    if !deliveredAlertKeys.contains(key) {
+                        deliveredAlertKeys.insert(key)
+                        postNotification(
+                            id: key,
+                            title: "Reset Credit Expiring Soon",
+                            body: "\(acct.displayName): \(opt.buttonTitle) expires in \(shortDuration(leftSec))."
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func postNotification(id: String, title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    private func handlePendingTotpIfNeeded() {
+        guard let server = store.pendingTotpSource else {
+            promptedTotpSourceIDs.removeAll()
+            return
+        }
+        guard !promptedTotpSourceIDs.contains(server.id) else { return }
+        promptedTotpSourceIDs.insert(server.id)
+        promptForTotp(server)
+    }
+
+    private func promptForTotp(_ server: PoolServerSourceConfig) {
+        guard let code = prompt(
+            "2FA Verification · \(server.name)",
+            detail: "Enter the 6-digit TOTP code for \(server.baseURL).",
+            value: "",
+            save: "Verify"
+        ) else { return }
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        Task {
+            do {
+                try await store.verifyCodexLBTotp(sourceID: server.id, code: trimmed)
+                promptedTotpSourceIDs.remove(server.id)
+            } catch {
+                promptedTotpSourceIDs.remove(server.id)
+                showMessage("2FA verification failed", error.localizedDescription)
+            }
         }
     }
 
@@ -1383,8 +1593,8 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func updateStatusItem() {
         guard let button = statusItem.button else { return }
         let prefs = store.preferences
-        let accounts = sorted(store.accounts)
-        let counted = accounts.filter(isCountedForQuota)
+        let accounts = sorted(store.visibleAccounts)
+        let counted = accounts.filter { isCountedForQuota($0) && !store.isHiddenFromMenuBar($0) }
         let perAccount = prefs.meter == .accounts || prefs.meter == .named
 
         var groups: [StatusBarProviderGroup] = []
@@ -1424,8 +1634,8 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             } else {
                 statusBarAccountHitRanges = []
                 statusBarMeterWidth = 0
-                let labels = [(prefs.showFiveHours, "5h"), (prefs.showWeekly, "Weekly")].filter(\.0).map(\.1)
-                meterValues = labels.map { label in
+                let labels = [(prefs.showFiveHours, "5h"), (prefs.showWeekly, "Weekly"), (prefs.showFable, "Fable / Mythos")].filter(\.0).map(\.1)
+                meterValues = labels.prefix(2).map { label in
                     let vals = counted.compactMap { store.quotas[$0.id]?.windows.first(where: { $0.label == label })?.remaining }
                     return vals.isEmpty ? nil : vals.reduce(0, +) / Double(vals.count)
                 }
@@ -1435,7 +1645,22 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             statusBarMeterWidth = 0
         }
 
-        if let img = renderStatusBarImage(groups: groups, meterValues: meterValues, meterStyle: prefs.meter, colorMode: prefs.colors, overflowCount: overflow) {
+        let sparkPoints = prefs.showSparkline
+            ? (store.overview?.tokenSeries(period: prefs.period, now: store.fetchedAt) ?? [])
+            : []
+
+        if let img = renderStatusBarImage(
+            groups: groups,
+            meterValues: meterValues,
+            showMeter: prefs.showMeter && !counted.isEmpty,
+            meterStyle: prefs.meter,
+            colorMode: prefs.colors,
+            overflowCount: overflow,
+            sparklinePoints: sparkPoints,
+            showSparkline: prefs.showSparkline,
+            chartStyle: prefs.chart,
+            brightness: prefs.brightness
+        ) {
             button.title = ""
             button.image = img
             button.imagePosition = .imageOnly
@@ -1446,13 +1671,39 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             button.imagePosition = .imageLeading
         }
         button.alphaValue = store.allSourcesOffline ? 0.55 : 1.0
-        button.toolTip = counted.isEmpty ? "PoolBar — Click to add accounts or servers" : "PoolBar · \(counted.count) active account(s)\nRight-click any bar for quick actions."
+        button.toolTip = buildStatusBarTooltip(accounts: counted, prefs: prefs)
+    }
+
+    private func buildStatusBarTooltip(accounts: [PoolAccount], prefs: PoolPreferences) -> String {
+        guard !accounts.isEmpty else {
+            return "PoolBar — Click to add accounts or servers"
+        }
+        let minimums = accounts.compactMap { remaining($0) }
+        let avgText = minimums.isEmpty ? "" : " · Avg \(Int((minimums.reduce(0, +) / Double(minimums.count)).rounded()))%"
+        var lines = ["PoolBar\(avgText) · \(accounts.count) active account(s)"]
+        for acct in accounts.prefix(10) {
+            let q = store.quotas[acct.id]
+            let plan = q?.plan ?? acct.plan
+            let tag = plan.map { "[\(acct.providerKind.displayName) \($0)]" } ?? "[\(acct.providerKind.displayName)]"
+            let name = acct.note ?? accountEmailPrefix(acct.displayName) ?? acct.displayName
+            let wins = (q?.windows ?? []).compactMap { w -> String? in
+                guard let r = w.remaining else { return nil }
+                return "\(menuBarWindowTag(for: w.label)) \(Int(r.rounded()))%"
+            }
+            let winSummary = wins.isEmpty ? "—" : wins.joined(separator: " · ")
+            lines.append("\(tag) \(name)  \(winSummary)")
+        }
+        if accounts.count > 10 {
+            lines.append("…and \(accounts.count - 10) more")
+        }
+        lines.append("Right-click any bar for quick actions.")
+        return lines.joined(separator: "\n")
     }
 
     private func rebuildMenu() {
         menu.removeAllItems()
         let prefs = store.preferences
-        let all = store.accounts
+        let all = store.visibleAccounts
 
         let distinctProviders = Array(NSOrderedSet(array: all.map(\.providerKind))) as? [ProviderKind] ?? []
         let distinctSources = Array(NSOrderedSet(array: all.map(\.sourceKind))) as? [PoolSourceKind] ?? []
@@ -1517,7 +1768,9 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         mainItem.view = StackedPanelView(panels: panels)
         menu.addItem(mainItem)
         menu.addItem(.separator())
-
+        if let totpServer = store.pendingTotpSource {
+            menu.addItem(menuAction("Enter 2FA Code for \(totpServer.name)…", "lock.shield", #selector(promptPendingTotpAction(_:)), payload: totpServer))
+        }
         menu.addItem(menuAction("Refresh", "arrow.clockwise", #selector(refreshNow)))
         menu.addItem(menuAction("Add Account / Server…", "plus.circle", #selector(openSettings)))
         menu.addItem(menuAction("Settings…", "gearshape", #selector(openSettings), key: ","))
@@ -1556,6 +1809,13 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             m.addItem(menuAction("Open Dashboard", "safari", #selector(openURLAction(_:)), payload: url))
         }
         m.addItem(menuAction("Copy Account", "doc.on.doc", #selector(copyText(_:)), payload: account.displayName))
+        let hiddenInBar = store.preferences.hiddenMenuBarAccountIDs.contains(account.id)
+        m.addItem(menuAction(
+            hiddenInBar ? "Show in Menu Bar" : "Hide from Menu Bar",
+            hiddenInBar ? "eye" : "eye.slash",
+            #selector(toggleMenuBarVisibilityAction(_:)),
+            payload: account
+        ))
 
         let busy = store.mutatingAccounts[account.id] != nil
         let resetOptions = account.disabled ? [] : (store.quotas[account.id]?.resetOptions ?? [])
@@ -1591,7 +1851,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             m.addItem(menuAction("Set Routing Priority…", "arrow.up.arrow.down", #selector(editPriorityAction(_:)), payload: account, enabled: !busy))
         }
         if account.capabilities.canReauth {
-            m.addItem(menuAction("Sign In Again…", "person.badge.key", #selector(reauthDirectAction(_:)), payload: account, enabled: !busy))
+            m.addItem(menuAction("Sign In Again…", "person.badge.key", #selector(reauthAccountAction(_:)), payload: account, enabled: !busy))
         }
         if account.capabilities.canRemove {
             m.addItem(.separator())
@@ -1618,7 +1878,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func toggleAttentionOnly() { store.preferences.attentionOnly.toggle() }
 
     @objc private func cycleProviderFilter() {
-        let providers = Array(NSOrderedSet(array: store.accounts.map(\.providerKind))) as? [ProviderKind] ?? []
+        let providers = Array(NSOrderedSet(array: store.visibleAccounts.map(\.providerKind))) as? [ProviderKind] ?? []
         guard providers.count > 1 else { selectedProviderFilter = nil; return }
         if let cur = selectedProviderFilter, let idx = providers.firstIndex(of: cur) {
             selectedProviderFilter = idx + 1 < providers.count ? providers[idx + 1] : nil
@@ -1629,7 +1889,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func cycleSourceFilter() {
-        let sources = Array(NSOrderedSet(array: store.accounts.map(\.sourceKind))) as? [PoolSourceKind] ?? []
+        let sources = Array(NSOrderedSet(array: store.visibleAccounts.map(\.sourceKind))) as? [PoolSourceKind] ?? []
         guard sources.count > 1 else { selectedSourceFilter = nil; return }
         if let cur = selectedSourceFilter, let idx = sources.firstIndex(of: cur) {
             selectedSourceFilter = idx + 1 < sources.count ? sources[idx + 1] : nil
@@ -1637,6 +1897,16 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             selectedSourceFilter = sources.first
         }
         if trackingMenu { rebuildMenu() }
+    }
+
+    @objc private func promptPendingTotpAction(_ sender: NSMenuItem) {
+        guard let server = sender.representedObject as? PoolServerSourceConfig else { return }
+        afterMenuCloses { [weak self] in self?.promptForTotp(server) }
+    }
+
+    @objc private func toggleMenuBarVisibilityAction(_ sender: NSMenuItem) {
+        guard let acct = sender.representedObject as? PoolAccount else { return }
+        store.toggleMenuBarVisibility(accountID: acct.id)
     }
 
     @objc private func cycleRoutingAction(_ sender: BadgeView) {
@@ -1661,7 +1931,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 catch { showMessage("Cooldown reset failed", error.localizedDescription) }
             }
         case "reauth":
-            afterMenuCloses { [weak self] in self?.startDirectLogin(provider: acct.providerKind) }
+            afterMenuCloses { [weak self] in self?.startReauth(for: acct) }
         default: break
         }
     }
@@ -1723,9 +1993,37 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
-    @objc private func reauthDirectAction(_ sender: NSMenuItem) {
+    @objc private func reauthAccountAction(_ sender: NSMenuItem) {
         guard let acct = sender.representedObject as? PoolAccount else { return }
-        afterMenuCloses { [weak self] in self?.startDirectLogin(provider: acct.providerKind) }
+        afterMenuCloses { [weak self] in self?.startReauth(for: acct) }
+    }
+
+    private func startReauth(for account: PoolAccount) {
+        if account.sourceKind == .direct {
+            startDirectLogin(provider: account.providerKind)
+            return
+        }
+        Task {
+            do {
+                let session = try await store.startServerOAuth(for: account)
+                if let code = session.userCode, !code.isEmpty {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(code, forType: .string)
+                }
+                NSWorkspace.shared.open(session.authURL)
+                let hint: String
+                if let code = session.userCode, !code.isEmpty {
+                    hint = "Device code \(code) was copied to your clipboard.\nComplete sign-in in your browser, then click Finish (or paste the redirect callback URL if needed)."
+                } else {
+                    hint = "Complete sign-in in your browser.\nClick Finish to poll status automatically, or paste the redirected callback URL below."
+                }
+                guard let callback = prompt("Sign In Again · \(account.displayName)", detail: hint, value: "", save: "Finish") else { return }
+                try await store.finishServerOAuth(session, callback: callback)
+                showMessage("Re-authentication complete", "\(account.displayName) on \(account.sourceName) is signed in.")
+            } catch {
+                showMessage("Re-authentication failed", error.localizedDescription)
+            }
+        }
     }
 
     @objc private func removeDirectAction(_ sender: NSMenuItem) {
@@ -1806,7 +2104,10 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     // MARK: - Direct OAuth Login Flows
 
     private func startDirectLogin(provider: ProviderKind) {
-        if provider == .copilot { startCopilotDeviceLogin(); return }
+        if provider == .copilot || provider == .kimi || provider == .grok {
+            startDeviceLogin(provider: provider)
+            return
+        }
         do {
             let pending = try store.directService.beginBrowserOAuth(provider: provider)
             NSWorkspace.shared.open(pending.authURL)
@@ -1836,19 +2137,22 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
-    private func startCopilotDeviceLogin() {
+    private func startDeviceLogin(provider: ProviderKind) {
         Task {
             do {
-                let promptInfo = try await store.directService.startCopilotDeviceFlow()
+                let promptInfo = try await store.directService.startDeviceFlow(provider: provider)
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(promptInfo.userCode, forType: .string)
                 NSWorkspace.shared.open(promptInfo.verificationURL)
-                showMessage("GitHub Copilot Sign-In", "Code \(promptInfo.userCode) was copied to your clipboard.\nPaste it in the browser tab that just opened — PoolBar will finish automatically.")
-                let (record, tokens) = try await store.directService.pollCopilotDeviceFlow(promptInfo)
+                showMessage(
+                    "\(provider.displayName) Sign-In",
+                    "Code \(promptInfo.userCode) was copied to your clipboard.\nPaste it in the browser tab that just opened — PoolBar will finish automatically."
+                )
+                let (record, tokens) = try await store.directService.pollDeviceFlow(promptInfo)
                 store.upsertDirectAccount(record, tokens: tokens)
-                showMessage("Connected GitHub Copilot", "Signed in as \(record.email).")
+                showMessage("Connected \(provider.displayName)", "Signed in as \(record.email).")
             } catch {
-                showMessage("GitHub Copilot sign-in failed", error.localizedDescription)
+                showMessage("\(provider.displayName) sign-in failed", error.localizedDescription)
             }
         }
     }
@@ -1859,16 +2163,37 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if settingsWindow == nil {
             let view = PoolBarSettingsView(
                 store: store,
-                onStartBrowserOAuth: { [weak self] provider in self?.startDirectLogin(provider: provider) },
-                onStartCopilotLogin: { [weak self] in self?.startCopilotDeviceLogin() },
+                onStartDirectLogin: { [weak self] provider in self?.startDirectLogin(provider: provider) },
                 onImportLocalCLI: { [weak self] in
                     guard let self else { return }
                     let count = self.store.importLocalCLIAccounts()
-                    self.showMessage("Local CLI Import", count > 0 ? "Imported \(count) local account(s)." : "No local Codex CLI or Copilot credentials were found.")
+                    self.showMessage(
+                        "Local CLI Import",
+                        count > 0
+                            ? "Imported \(count) local account(s) (Codex CLI / Copilot / Gemini CLI)."
+                            : "No local Codex CLI, GitHub Copilot, or Gemini CLI credentials were found."
+                    )
                 },
+                onImportLegacyServers: { [weak self] in
+                    guard let self else { return }
+                    let imported = self.store.importLegacyServerConfigs()
+                    if imported.isEmpty {
+                        self.showMessage(
+                            "Import Existing Config",
+                            "No new servers found in CLIProxyAPI-Statusbar or codex-lb-statusbar preferences."
+                        )
+                    } else {
+                        let list = imported.map { "• \($0.name): \($0.baseURL) (from \($0.sourceApp))" }.joined(separator: "\n")
+                        self.showMessage(
+                            "Imported \(imported.count) Server(s)",
+                            "\(list)\n\nClick Edit on each server to enter its dashboard password if authentication is enabled."
+                        )
+                    }
+                },
+                onPromptTotp: { [weak self] server in self?.promptForTotp(server) },
                 onCheckUpdates: { [weak self] in self?.updater.checkForUpdates(interactive: true) }
             )
-            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 520),
+            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 560),
                                styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
             win.title = "PoolBar Settings"
             win.isReleasedWhenClosed = false

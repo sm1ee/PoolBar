@@ -8,6 +8,7 @@ struct PoolBarTests {
         assert(ProviderKind(rawProvider: "chatgpt") == .codex)
         assert(ProviderKind(rawProvider: "github-copilot") == .copilot)
         assert(ProviderKind(rawProvider: "xai") == .grok)
+        assert(ProviderKind(rawProvider: "moonshot") == .kimi)
 
         assert(parseClaudeProfilePlan([
             "account": ["has_claude_max": true],
@@ -88,6 +89,71 @@ struct PoolBarTests {
             assert(cid == "c_soon")
         } else { assertionFailure("Expected codexCredit") }
 
+        // Kimi quota parsing
+        let kimi = AccountQuota(provider: "kimi", json: [
+            "limits": [
+                [
+                    "window": ["duration": 5, "timeUnit": "HOURS"],
+                    "detail": ["used": 25, "limit": 100, "reset_at": "2026-12-06T05:00:00Z"],
+                ],
+            ],
+            "usages": [
+                "limit_month_code": ["used_ratio": 0.40],
+            ],
+        ], now: now)
+        assert(kimi.windows.count == 2)
+        assert(kimi.windows[0].label == "5h" && kimi.windows[0].remaining == 75.0)
+        assert(kimi.windows[1].label == "Code Monthly" && abs((kimi.windows[1].remaining ?? 0) - 60.0) < 0.01)
+
+        // Grok / xAI quota parsing
+        let grok = AccountQuota(provider: "grok", json: [
+            "weekly": ["used_percent": 30.0, "reset_at": "2026-12-12T00:00:00Z"],
+            "monthly": ["credits_used": 200, "credits_limit": 1000],
+        ], now: now)
+        assert(grok.windows.count == 2)
+        assert(grok.windows[0].label == "Weekly" && grok.windows[0].remaining == 70.0)
+        assert(grok.windows[1].label == "Monthly" && grok.windows[1].remaining == 80.0)
+
+        // Antigravity / Gemini quota parsing
+        let gemini = AccountQuota(provider: "gemini", json: [
+            "groups": [
+                [
+                    "displayName": "Gemini Pro",
+                    "buckets": [
+                        ["window": "5h", "remainingFraction": 0.65, "resetTime": "2026-12-06T04:00:00Z"],
+                    ],
+                ],
+            ],
+        ], now: now)
+        assert(gemini.windows.count == 1)
+        assert(gemini.windows[0].label == "Gemini Pro · 5h" && gemini.windows[0].remaining == 65.0)
+
+        // Account deduplication & optimistic mutation
+        let directDup = PoolAccount(
+            id: "direct:1", sourceID: "direct", sourceKind: .direct, sourceName: "Direct",
+            rawAccountID: "1", authIndex: nil, accountID: "acct-1", providerKind: .codex,
+            displayName: "user@example.com", detailSubtitle: "Direct", note: nil,
+            disabled: false, requiresLogin: false, inCooldown: false, cooldownCount: 0,
+            state: .available, plan: "Plus", priority: nil, routingPolicy: nil,
+            securityWorkAuthorized: false, limitWarmupEnabled: nil, quotaPlugin: nil,
+            runtimeRequests: nil, capabilities: PoolAccountCapabilities()
+        )
+        let lbAccount = PoolAccount(
+            id: "codexlb:s1:acct-1", sourceID: "s1", sourceKind: .codexLB, sourceName: "codex-lb",
+            rawAccountID: "acct-1", authIndex: nil, accountID: "acct-1", providerKind: .codex,
+            displayName: "user@example.com", detailSubtitle: "codex-lb", note: nil,
+            disabled: false, requiresLogin: false, inCooldown: false, cooldownCount: 0,
+            state: .available, plan: "Plus", priority: nil, routingPolicy: "normal",
+            securityWorkAuthorized: false, limitWarmupEnabled: false, quotaPlugin: nil,
+            runtimeRequests: nil, capabilities: PoolAccountCapabilities()
+        )
+        assert(deduplicatePoolAccounts([directDup, lbAccount], enabled: true).count == 1)
+        assert(deduplicatePoolAccounts([directDup, lbAccount], enabled: true).first?.sourceKind == .codexLB)
+        assert(deduplicatePoolAccounts([directDup, lbAccount], enabled: false).count == 2)
+
+        let mutated = lbAccount.updating(disabled: true, state: .paused, routingPolicy: .some("burn_first"))
+        assert(mutated.disabled == true && mutated.state == .paused && mutated.routingPolicy == "burn_first")
+
         // Routing, PKCE, URL, and update checks
         assert(nextRoutingPriority(after: 0) == 1)
         assert(nextRoutingPriority(after: 1) == -1)
@@ -96,8 +162,8 @@ struct PoolBarTests {
         assert(normalizeServerURL("127.0.0.1:9317/") == "http://127.0.0.1:9317")
         let pkce = generatePKCEPair()
         assert(!pkce.verifier.isEmpty && pkceChallenge(for: pkce.verifier) == pkce.challenge)
-        assert(isNewerVersion("v0.2.0", than: "0.1.0"))
-        assert(isAppUpdateAsset("PoolBar-0.1.0.dmg"))
+        assert(isNewerVersion("v0.2.0", than: "0.1.1"))
+        assert(isAppUpdateAsset("PoolBar-0.2.0.dmg"))
         assert(!isAppUpdateAsset("SHA256SUMS"))
         assert(canSelfUpdate(bundlePath: "/Applications/PoolBar.app"))
 

@@ -30,6 +30,24 @@ struct ServerSourceSnapshot {
     let statusSummary: String
 }
 
+struct ServerConnectionTestResult {
+    let version: String?
+    let accountCount: Int
+    let summary: String
+}
+
+struct ServerOAuthSession {
+    let sourceID: String
+    let sourceKind: PoolSourceKind
+    let provider: String
+    let authURL: URL
+    let state: String? // EasyCLIProxyAPI state
+    let flowID: String? // codex-lb flowId
+    let deviceAuthID: String? // codex-lb deviceAuthId
+    let userCode: String?
+    let revision: Int?
+}
+
 // MARK: - EasyCLIProxyAPI Source Client
 
 final class EasyCLIProxyAPIClient: @unchecked Sendable {
@@ -66,6 +84,21 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             authenticated = false
             cachedConnection = nil
         }
+    }
+
+    func testConnection(password: String? = nil) async throws -> ServerConnectionTestResult {
+        resetAuth()
+        let version = try await ensureAuthenticated(password: password, forceLogin: true)
+        let target = try await connection(forceRefresh: true)
+        let rev = target.remote ? target.revision : nil
+        let credResp = try await management("/credentials", revision: rev)
+        let count = (credResp["files"] as? [[String: Any]] ?? []).count
+        let verText = version.map { "v\($0)" } ?? "connected"
+        return ServerConnectionTestResult(
+            version: version,
+            accountCount: count,
+            summary: "EasyCLIProxyAPI \(verText) · \(count) account(s)"
+        )
     }
 
     func ensureAuthenticated(password: String? = nil, forceLogin: Bool = false) async throws -> String? {
@@ -209,6 +242,13 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         case .copilot:
             url = "https://api.github.com/copilot_internal/user"
             header["User-Agent"] = "copilot/1.0.117"
+        case .kimi:
+            url = "https://api.kimi.com/coding/v1/usages"
+            header["X-Msh-Platform"] = "poolbar"
+        case .grok:
+            url = "https://cli-chat-proxy.grok.com/v1/billing"
+            header["x-xai-token-auth"] = "xai-grok-cli"
+            header["x-grok-client-version"] = "0.2.91"
         default:
             return nil
         }
@@ -344,8 +384,8 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         let rev = target.remote ? target.revision : nil
         var body: [String: Any] = ["name": account.rawAccountID]
         if let idx = account.authIndex { body["auth_index"] = idx }
-        let res = try await management("/credentials/refresh", revision: rev, method: "POST", body: body)
-        if res["refreshed"] as? Bool == false {
+        let res = try await management("/credentials/refresh", revision: rev, method: "POST", body: body, timeoutMs: 60_000)
+        if res["refreshed"] as? Bool == false || res["ok"] as? Bool == false {
             throw SourceError.invalidResponse((res["error"] as? String) ?? "Token refresh failed")
         }
     }
@@ -356,9 +396,66 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         let target = try await connection()
         let rev = target.remote ? target.revision : nil
         let res = try await management("/routing/cooldown/reset", revision: rev, method: "POST", body: ["auth_index": idx])
-        if res["ok"] as? Bool == false {
+        if res["ok"] as? Bool == false || ((res["status"] as? String).map { $0 != "ok" } ?? false) {
             throw SourceError.invalidResponse("Cooldown reset failed")
         }
+    }
+
+    func startOAuth(provider: String) async throws -> ServerOAuthSession {
+        _ = try await ensureAuthenticated()
+        let target = try await connection(forceRefresh: true)
+        let rev = target.remote ? target.revision : nil
+        var args: [String: Any] = ["provider": provider, "browser": "none"]
+        if let rev { args["targetRevision"] = rev }
+        let json = try await rpcObject("start_oauth_login", args: args)
+        guard let addr = json["url"] as? String, let url = URL(string: addr),
+              url.scheme?.lowercased() == "https", url.host != nil,
+              let state = json["state"] as? String, !state.isEmpty else {
+            throw SourceError.invalidResponse("Failed to start server OAuth flow.")
+        }
+        return ServerOAuthSession(
+            sourceID: config.id,
+            sourceKind: .easyCLIProxyAPI,
+            provider: provider,
+            authURL: url,
+            state: state,
+            flowID: nil,
+            deviceAuthID: nil,
+            userCode: json["userCode"] as? String,
+            revision: rev
+        )
+    }
+
+    func finishOAuth(_ session: ServerOAuthSession, callback: String) async throws {
+        let trimmed = callback.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            guard let comps = URLComponents(string: trimmed),
+                  ["http", "https"].contains(comps.scheme?.lowercased() ?? ""),
+                  comps.host != nil,
+                  comps.queryItems?.contains(where: { $0.name == "code" && !($0.value ?? "").isEmpty }) == true else {
+                throw SourceError.invalidResponse("Invalid OAuth callback URL.")
+            }
+            if let expectedState = session.state,
+               let returnedState = comps.queryItems?.first(where: { $0.name == "state" })?.value,
+               returnedState != expectedState {
+                throw SourceError.invalidResponse("OAuth state mismatch.")
+            }
+            var args: [String: Any] = ["provider": session.provider, "redirectUrl": trimmed]
+            if let rev = session.revision { args["targetRevision"] = rev }
+            _ = try await rpc("submit_oauth_callback", args: args)
+        }
+        guard let state = session.state else { return }
+        var args: [String: Any] = ["state": state]
+        if let rev = session.revision { args["targetRevision"] = rev }
+        for _ in 0..<20 {
+            let result = try await rpcObject("get_oauth_status", args: args)
+            switch (result["status"] as? String)?.lowercased() {
+            case "ok", "success": return
+            case "wait", "pending": try await Task.sleep(for: .seconds(2))
+            default: throw SourceError.invalidResponse((result["error"] as? String) ?? "OAuth sign-in failed.")
+            }
+        }
+        throw SourceError.invalidResponse("Timed out waiting for OAuth callback.")
     }
 
     private func parseAccount(from file: [String: Any], position: Int) -> PoolAccount {
@@ -398,7 +495,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             canEditNote: true,
             canResetCooldown: authIndex != nil,
             canRefreshToken: true,
-            canReauth: false,
+            canReauth: true,
             canRemove: false,
             canToggleWarmup: false,
             dashboardURL: baseURL
@@ -543,6 +640,7 @@ final class CodexLBClient: @unchecked Sendable {
     private var authenticated = false
     private var isAdmin = false
     private var serverVersion: String?
+    private var probedCredits: [String: (count: Int, fetchedAt: Date)] = [:]
 
     init(config: PoolServerSourceConfig) throws {
         guard let normalized = normalizeServerURL(config.baseURL), let url = URL(string: normalized) else {
@@ -599,6 +697,29 @@ final class CodexLBClient: @unchecked Sendable {
         guard res["authenticated"] as? Bool == true else { throw SourceError.loginRequired(config.name) }
         let role = (res["role"] as? String ?? "admin").lowercased()
         lock.withLock { authenticated = true; isAdmin = (role == "admin") }
+    }
+
+    func testConnection(password: String? = nil) async throws -> ServerConnectionTestResult {
+        resetAuth()
+        try await ensureAuthenticated(password: password, forceLogin: true)
+        let overview = try await requestJSON(path: "/api/dashboard/overview?timeframe=24h", method: "GET")
+        let count = (overview["accounts"] as? [[String: Any]])?.count ?? 0
+        let ver = lock.withLock { serverVersion }
+        let verText = ver.map { "v\($0)" } ?? "connected"
+        let roleText = lock.withLock { isAdmin ? "admin" : "guest" }
+        return ServerConnectionTestResult(
+            version: ver,
+            accountCount: count,
+            summary: "codex-lb \(verText) (\(roleText)) · \(count) account(s)"
+        )
+    }
+
+    func probeUsageResetCredits(accountID rawID: String) async throws -> Int {
+        let encoded = rawID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? rawID
+        let res = try await requestJSON(path: "/api/accounts/\(encoded)/usage-reset-credits", method: "GET")
+        let inner = (res["rateLimitResetCredits"] ?? res["rate_limit_reset_credits"]) as? [String: Any]
+        let count = quotaInt(inner?["availableCount"] ?? inner?["available_count"] ?? res["availableCount"] ?? res["available_count"]) ?? 0
+        return max(0, count)
     }
 
     func fetchSnapshot(period: UsagePeriod) async throws -> ServerSourceSnapshot {
@@ -680,7 +801,7 @@ final class CodexLBClient: @unchecked Sendable {
                 canEditNote: canWrite,
                 canResetCooldown: false,
                 canRefreshToken: false,
-                canReauth: false,
+                canReauth: canWrite,
                 canRemove: false,
                 canToggleWarmup: canWrite,
                 dashboardURL: baseURL
@@ -711,6 +832,63 @@ final class CodexLBClient: @unchecked Sendable {
                 runtimeRequests: nil,
                 capabilities: caps
             ))
+        }
+
+        // Live-probe reset credits when overview reports 0/nil (per-replica in-memory snapshot may be cold)
+        let now = Date()
+        let probeCandidates = accounts.filter { acct in
+            guard !acct.disabled && !acct.requiresLogin else { return false }
+            let overviewCount = quotas[acct.id]?.resetCredits ?? 0
+            guard overviewCount == 0 else { return false }
+            let cached = lock.withLock { probedCredits[acct.rawAccountID] }
+            if let cached, now.timeIntervalSince(cached.fetchedAt) < 300 {
+                if cached.count > 0, let existing = quotas[acct.id] {
+                    let opt = QuotaResetOption(
+                        id: "codexlb:\(acct.rawAccountID)",
+                        buttonTitle: cached.count == 1 ? "1 reset" : "\(cached.count) resets",
+                        shortTitle: "Reset Quota",
+                        detailText: "Consumes 1 codex-lb rate-limit reset credit",
+                        remainingCount: cached.count,
+                        expiresAt: existing.creditExpiry,
+                        kind: .codexLBCredit
+                    )
+                    quotas[acct.id] = AccountQuota(
+                        windows: existing.windows, plan: existing.plan, balance: existing.balance,
+                        resetCredits: cached.count, creditExpiry: existing.creditExpiry, resetOptions: [opt]
+                    )
+                }
+                return false
+            }
+            return true
+        }
+        if !probeCandidates.isEmpty {
+            await withTaskGroup(of: (PoolAccount, Int?).self) { group in
+                for acct in probeCandidates.prefix(6) {
+                    group.addTask {
+                        let c = try? await self.probeUsageResetCredits(accountID: acct.rawAccountID)
+                        return (acct, c)
+                    }
+                }
+                for await (acct, probed) in group {
+                    guard let probed else { continue }
+                    lock.withLock { probedCredits[acct.rawAccountID] = (probed, Date()) }
+                    if probed > 0, let existing = quotas[acct.id] {
+                        let opt = QuotaResetOption(
+                            id: "codexlb:\(acct.rawAccountID)",
+                            buttonTitle: probed == 1 ? "1 reset" : "\(probed) resets",
+                            shortTitle: "Reset Quota",
+                            detailText: "Consumes 1 codex-lb rate-limit reset credit",
+                            remainingCount: probed,
+                            expiresAt: existing.creditExpiry,
+                            kind: .codexLBCredit
+                        )
+                        quotas[acct.id] = AccountQuota(
+                            windows: existing.windows, plan: existing.plan, balance: existing.balance,
+                            resetCredits: probed, creditExpiry: existing.creditExpiry, resetOptions: [opt]
+                        )
+                    }
+                }
+            }
         }
 
         let summaryObj = overview["summary"] as? [String: Any]
@@ -784,10 +962,67 @@ final class CodexLBClient: @unchecked Sendable {
             method: "POST",
             body: ["redeemRequestId": redeemRequestID]
         )
+        lock.withLock { _ = probedCredits.removeValue(forKey: account.rawAccountID) }
         if let n = quotaInt(res["windowsReset"] ?? res["windows_reset"]) {
             return n == 1 ? "Reset 1 quota window." : "Reset \(n) quota windows."
         }
         return "Reset credit redeemed."
+    }
+
+    func startOAuth(account: PoolAccount, method: String = "browser") async throws -> ServerOAuthSession {
+        try await ensureAuthenticated()
+        let res = try await requestJSON(
+            path: "/api/oauth/start",
+            method: "POST",
+            body: ["forceMethod": method, "accountId": account.rawAccountID]
+        )
+        let rawURL = (res["authorizationUrl"] ?? res["verificationUrl"] ?? res["url"]) as? String
+        guard let rawURL, let url = URL(string: rawURL) else {
+            throw SourceError.invalidResponse("codex-lb did not return an OAuth authorization URL.")
+        }
+        return ServerOAuthSession(
+            sourceID: config.id,
+            sourceKind: .codexLB,
+            provider: "codex",
+            authURL: url,
+            state: nil,
+            flowID: res["flowId"] as? String,
+            deviceAuthID: res["deviceAuthId"] as? String,
+            userCode: res["userCode"] as? String,
+            revision: nil
+        )
+    }
+
+    func finishOAuth(_ session: ServerOAuthSession, callback: String) async throws {
+        try await ensureAuthenticated()
+        let trimmed = callback.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            var body: [String: Any] = ["callbackUrl": trimmed]
+            if let flowID = session.flowID { body["flowId"] = flowID }
+            _ = try await requestJSON(path: "/api/oauth/manual-callback", method: "POST", body: body)
+            return
+        }
+        if let deviceAuthID = session.deviceAuthID, let userCode = session.userCode {
+            var body: [String: Any] = ["deviceAuthId": deviceAuthID, "userCode": userCode]
+            if let flowID = session.flowID { body["flowId"] = flowID }
+            _ = try await requestJSON(path: "/api/oauth/complete", method: "POST", body: body)
+            return
+        }
+        for _ in 0..<25 {
+            var path = "/api/oauth/status"
+            if let flowID = session.flowID,
+               let encoded = flowID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                path += "?flowId=\(encoded)"
+            }
+            let res = try await requestJSON(path: path, method: "GET")
+            let status = (res["status"] as? String ?? "").lowercased()
+            if status == "completed" || status == "success" || status == "ok" { return }
+            if status == "failed" || status == "error" || status == "expired" {
+                throw SourceError.invalidResponse((res["error"] as? String) ?? "codex-lb OAuth failed.")
+            }
+            try await Task.sleep(for: .seconds(2))
+        }
+        throw SourceError.invalidResponse("Timed out waiting for codex-lb OAuth completion.")
     }
 
     private func requestJSON(path: String, method: String, body: [String: Any]? = nil) async throws -> [String: Any] {

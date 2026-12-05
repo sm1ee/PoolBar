@@ -65,6 +65,23 @@ struct DirectOAuthTokens: Codable, Equatable {
     var idToken: String?
     var expiresAt: Date?
     var clientID: String?
+    var tokenEndpoint: String?
+
+    init(
+        accessToken: String,
+        refreshToken: String? = nil,
+        idToken: String? = nil,
+        expiresAt: Date? = nil,
+        clientID: String? = nil,
+        tokenEndpoint: String? = nil
+    ) {
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
+        self.idToken = idToken
+        self.expiresAt = expiresAt
+        self.clientID = clientID
+        self.tokenEndpoint = tokenEndpoint
+    }
 }
 
 // MARK: - Loopback OAuth Callback Listener
@@ -187,18 +204,21 @@ enum DirectAuthError: LocalizedError {
     }
 }
 
-struct CopilotDevicePrompt {
+struct DeviceOAuthPrompt {
+    let provider: ProviderKind
     let deviceCode: String
     let userCode: String
     let verificationURL: URL
     let interval: Int
     let expiresIn: Int
+    let tokenEndpoint: String
+    let clientID: String
 }
 
 final class DirectProviderService: @unchecked Sendable {
     private let session: URLSession
 
-    // Official public CLI OAuth parameters (same public clients used by Claude Code, Codex CLI, Copilot CLI)
+    // Official public CLI OAuth parameters (same public clients used by Claude Code, Codex CLI, Copilot CLI, Kimi CLI, Grok CLI)
     private static let claudeClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
     private static let claudeAuthURL = "https://claude.ai/oauth/authorize"
     private static let claudeTokenURL = "https://platform.claude.com/v1/oauth/token"
@@ -214,6 +234,14 @@ final class DirectProviderService: @unchecked Sendable {
     private static let codexScope = "openid email profile offline_access"
 
     private static let copilotClientID = "Iv1.b507a08c87ecfe98"
+
+    private static let kimiClientID = "17e5f671-d194-4dfb-9706-5516cb48c098"
+    private static let kimiDeviceURL = "https://auth.kimi.com/api/oauth/device_authorization"
+    private static let kimiTokenURL = "https://auth.kimi.com/api/oauth/token"
+
+    private static let grokClientID = "b1a00492-073a-47ea-816f-4c329264a828"
+    private static let grokOIDCDiscoveryURL = "https://auth.x.ai/.well-known/openid-configuration"
+    private static let grokScope = "openid profile email offline_access grok-cli:access api:access"
 
     init() {
         let cfg = URLSessionConfiguration.default
@@ -421,57 +449,139 @@ final class DirectProviderService: @unchecked Sendable {
         )
     }
 
-    // MARK: - GitHub Copilot Device Flow
+    // MARK: - Device Flow OAuth (GitHub Copilot, Kimi, Grok / xAI)
 
-    func startCopilotDeviceFlow() async throws -> CopilotDevicePrompt {
-        var req = URLRequest(url: URL(string: "https://github.com/login/device/code")!)
+    func startDeviceFlow(provider: ProviderKind) async throws -> DeviceOAuthPrompt {
+        let deviceEndpoint: String
+        let tokenEndpoint: String
+        let clientID: String
+        var formItems: [URLQueryItem] = []
+
+        switch provider {
+        case .copilot:
+            deviceEndpoint = "https://github.com/login/device/code"
+            tokenEndpoint = "https://github.com/login/oauth/access_token"
+            clientID = Self.copilotClientID
+            formItems = [
+                URLQueryItem(name: "client_id", value: clientID),
+                URLQueryItem(name: "scope", value: "read:user"),
+            ]
+        case .kimi:
+            deviceEndpoint = Self.kimiDeviceURL
+            tokenEndpoint = Self.kimiTokenURL
+            clientID = Self.kimiClientID
+            formItems = [
+                URLQueryItem(name: "client_id", value: clientID),
+            ]
+        case .grok:
+            let oidc = (try? await getJSON(Self.grokOIDCDiscoveryURL, headers: ["Accept": "application/json"])) ?? [:]
+            deviceEndpoint = (oidc["device_authorization_endpoint"] as? String) ?? "https://auth.x.ai/oauth2/device/code"
+            tokenEndpoint = (oidc["token_endpoint"] as? String) ?? "https://auth.x.ai/oauth2/token"
+            clientID = Self.grokClientID
+            formItems = [
+                URLQueryItem(name: "client_id", value: clientID),
+                URLQueryItem(name: "scope", value: Self.grokScope),
+            ]
+        default:
+            throw DirectAuthError.invalidResponse("Device flow is not supported for \(provider.displayName).")
+        }
+
+        guard let url = URL(string: deviceEndpoint) else {
+            throw DirectAuthError.invalidResponse("Invalid device authorization URL.")
+        }
+        var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.httpBody = Data("client_id=\(Self.copilotClientID)&scope=read%3Auser".utf8)
+        if provider == .kimi {
+            req.setValue("poolbar", forHTTPHeaderField: "X-Msh-Platform")
+            req.setValue("0.2.0", forHTTPHeaderField: "X-Msh-Version")
+        }
+        var form = URLComponents()
+        form.queryItems = formItems
+        req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
+
         let (data, resp) = try await session.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let deviceCode = json["device_code"] as? String,
               let userCode = json["user_code"] as? String,
-              let uri = json["verification_uri"] as? String,
-              let url = URL(string: uri) else {
-            throw DirectAuthError.invalidResponse("Failed to start GitHub device login.")
+              let uri = (json["verification_uri_complete"] ?? json["verification_uri"]) as? String,
+              let verifyURL = URL(string: uri) else {
+            let msg = String((String(data: data, encoding: .utf8) ?? "").prefix(160))
+            throw DirectAuthError.invalidResponse("Failed to start \(provider.displayName) device login: \(msg)")
         }
-        return CopilotDevicePrompt(
+        return DeviceOAuthPrompt(
+            provider: provider,
             deviceCode: deviceCode,
             userCode: userCode,
-            verificationURL: url,
+            verificationURL: verifyURL,
             interval: max(5, quotaInt(json["interval"]) ?? 5),
-            expiresIn: quotaInt(json["expires_in"]) ?? 900
+            expiresIn: quotaInt(json["expires_in"]) ?? 900,
+            tokenEndpoint: tokenEndpoint,
+            clientID: clientID
         )
     }
 
-    func pollCopilotDeviceFlow(_ prompt: CopilotDevicePrompt) async throws -> (record: DirectAccountRecord, tokens: DirectOAuthTokens) {
+    func pollDeviceFlow(_ prompt: DeviceOAuthPrompt) async throws -> (record: DirectAccountRecord, tokens: DirectOAuthTokens) {
+        guard let tokenURL = URL(string: prompt.tokenEndpoint) else {
+            throw DirectAuthError.invalidResponse("Invalid token endpoint.")
+        }
         let deadline = Date().addingTimeInterval(TimeInterval(min(prompt.expiresIn, 300)))
         var interval = TimeInterval(prompt.interval)
         while Date() < deadline {
             try await Task.sleep(for: .seconds(interval))
-            var req = URLRequest(url: URL(string: "https://github.com/login/oauth/access_token")!)
+            var req = URLRequest(url: tokenURL)
             req.httpMethod = "POST"
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
-            req.httpBody = Data("client_id=\(Self.copilotClientID)&device_code=\(prompt.deviceCode)&grant_type=urn:ietf:params:oauth:grant-type:device_code".utf8)
+            if prompt.provider == .kimi {
+                req.setValue("poolbar", forHTTPHeaderField: "X-Msh-Platform")
+                req.setValue("0.2.0", forHTTPHeaderField: "X-Msh-Version")
+            }
+            var form = URLComponents()
+            form.queryItems = [
+                URLQueryItem(name: "client_id", value: prompt.clientID),
+                URLQueryItem(name: "device_code", value: prompt.deviceCode),
+                URLQueryItem(name: "grant_type", value: "urn:ietf:params:oauth:grant-type:device_code"),
+            ]
+            req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
             let (data, _) = try await session.data(for: req)
             guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
             if let token = json["access_token"] as? String, !token.isEmpty {
-                let login = (try? await fetchGitHubLogin(token: token)) ?? "copilot-user"
-                let tokens = DirectOAuthTokens(accessToken: token, refreshToken: nil, idToken: nil, expiresAt: nil, clientID: Self.copilotClientID)
-                let record = DirectAccountRecord(provider: .copilot, email: login)
+                let expiresIn = quotaNumber(json["expires_in"])
+                let tokens = DirectOAuthTokens(
+                    accessToken: token,
+                    refreshToken: json["refresh_token"] as? String,
+                    idToken: json["id_token"] as? String,
+                    expiresAt: expiresIn.map { Date().addingTimeInterval($0) },
+                    clientID: prompt.clientID,
+                    tokenEndpoint: prompt.tokenEndpoint
+                )
+                let email: String
+                switch prompt.provider {
+                case .copilot:
+                    email = (try? await fetchGitHubLogin(token: token)) ?? "copilot-user"
+                case .kimi:
+                    let payload = tokens.idToken.flatMap(decodeJWTPayload) ?? decodeJWTPayload(token)
+                    email = (payload?["email"] as? String) ?? (payload?["sub"] as? String) ?? "kimi-account"
+                case .grok:
+                    let payload = tokens.idToken.flatMap(decodeJWTPayload) ?? decodeJWTPayload(token)
+                    email = (payload?["email"] as? String) ?? (payload?["preferred_username"] as? String) ?? (payload?["sub"] as? String) ?? "grok-account"
+                default:
+                    email = "\(prompt.provider.rawIdentifier)-account"
+                }
+                let record = DirectAccountRecord(provider: prompt.provider, email: email)
                 return (record, tokens)
             }
-            let err = json["error"] as? String ?? ""
-            if err == "authorization_pending" { continue }
+            let err = (json["error"] as? String ?? "").lowercased()
+            if err == "authorization_pending" || err.isEmpty { continue }
             if err == "slow_down" { interval += 5; continue }
-            throw DirectAuthError.invalidResponse("GitHub login failed: \(err)")
+            let desc = (json["error_description"] as? String) ?? err
+            throw DirectAuthError.invalidResponse("\(prompt.provider.displayName) login failed: \(desc)")
         }
-        throw DirectAuthError.invalidResponse("GitHub device login timed out.")
+        throw DirectAuthError.invalidResponse("\(prompt.provider.displayName) device login timed out.")
     }
 
     private func fetchGitHubLogin(token: String) async throws -> String {
@@ -484,7 +594,7 @@ final class DirectProviderService: @unchecked Sendable {
         return (json?["login"] as? String) ?? (json?["email"] as? String) ?? "copilot-user"
     }
 
-    // MARK: - Local CLI Auto-Import (Codex CLI & GitHub Copilot)
+    // MARK: - Local CLI Auto-Import (Codex CLI, GitHub Copilot, Gemini CLI)
 
     func importLocalCLIAccounts() -> [(record: DirectAccountRecord, tokens: DirectOAuthTokens)] {
         var imported: [(DirectAccountRecord, DirectOAuthTokens)] = []
@@ -533,7 +643,64 @@ final class DirectProviderService: @unchecked Sendable {
             }
             if imported.contains(where: { $0.0.provider == .copilot }) { break }
         }
+
+        // 3. Gemini CLI (~/.gemini/oauth_creds.json)
+        let geminiPath = home.appendingPathComponent(".gemini/oauth_creds.json")
+        if let data = try? Data(contentsOf: geminiPath),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let access = (json["access_token"] ?? json["accessToken"]) as? String, !access.isEmpty {
+            let idToken = (json["id_token"] ?? json["idToken"]) as? String
+            let expiry = quotaDate(json["expiry_date"] ?? json["expiryDate"])
+            let tokens = DirectOAuthTokens(
+                accessToken: access,
+                refreshToken: (json["refresh_token"] ?? json["refreshToken"]) as? String,
+                idToken: idToken,
+                expiresAt: expiry,
+                clientID: nil
+            )
+            let payload = idToken.flatMap(decodeJWTPayload) ?? decodeJWTPayload(access)
+            let email = (payload?["email"] as? String) ?? "gemini-local"
+            let record = DirectAccountRecord(provider: .gemini, email: email, note: "Imported from Gemini CLI")
+            imported.append((record, tokens))
+        }
         return imported
+    }
+
+    /// Reads non-secret server URLs and roles from existing CLIProxyAPI-Statusbar and codex-lb-statusbar
+    /// UserDefaults plists for 1-click setup migration. Never accesses other apps' Keychain items.
+    func discoverLegacyStatusBarServers() -> [LegacyServerCandidate] {
+        let prefsDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Preferences")
+        var found: [LegacyServerCandidate] = []
+
+        let cpaPlist = prefsDir.appendingPathComponent("io.smlee.cliproxyapi.statusbar.plist")
+        if let dict = NSDictionary(contentsOf: cpaPlist) as? [String: Any],
+           let rawURL = dict["cliProxyStatusbar.dashboardURL"] as? String,
+           let normalized = normalizeServerURL(rawURL) {
+            found.append(LegacyServerCandidate(
+                kind: .easyCLIProxyAPI,
+                name: "CLIProxyAPI",
+                baseURL: normalized,
+                loginRole: "admin",
+                sourceApp: "CLIProxyAPI-Statusbar"
+            ))
+        }
+
+        let codexPlist = prefsDir.appendingPathComponent("local.codex-lb.statusbar.plist")
+        if let dict = NSDictionary(contentsOf: codexPlist) as? [String: Any],
+           let rawURL = dict["codexLBBaseURL"] as? String,
+           let normalized = normalizeServerURL(rawURL) {
+            let rolesMap = dict["codexLBLoginRolesByURL"] as? [String: String] ?? [:]
+            let role = rolesMap[rawURL] ?? rolesMap[normalized] ?? "admin"
+            found.append(LegacyServerCandidate(
+                kind: .codexLB,
+                name: "codex-lb",
+                baseURL: normalized,
+                loginRole: role,
+                sourceApp: "codex-lb-statusbar"
+            ))
+        }
+
+        return found
     }
 
     // MARK: - Token Refresh
@@ -542,19 +709,25 @@ final class DirectProviderService: @unchecked Sendable {
         guard let current = loadTokens(for: record.id) else { throw DirectAuthError.missingTokens }
         let needsRefresh = forceRefresh || (current.expiresAt.map { $0.timeIntervalSinceNow < 300 } ?? false)
         guard needsRefresh, let refresh = current.refreshToken, !refresh.isEmpty else { return current }
-        let refreshed = try await refreshTokens(provider: record.provider, refreshToken: refresh, clientID: current.clientID)
+        let refreshed = try await refreshTokens(
+            provider: record.provider,
+            refreshToken: refresh,
+            clientID: current.clientID,
+            tokenEndpoint: current.tokenEndpoint
+        )
         let merged = DirectOAuthTokens(
             accessToken: refreshed.accessToken,
             refreshToken: refreshed.refreshToken ?? refresh,
             idToken: refreshed.idToken ?? current.idToken,
             expiresAt: refreshed.expiresAt,
-            clientID: refreshed.clientID ?? current.clientID
+            clientID: refreshed.clientID ?? current.clientID,
+            tokenEndpoint: refreshed.tokenEndpoint ?? current.tokenEndpoint
         )
         saveTokens(merged, for: record.id)
         return merged
     }
 
-    private func refreshTokens(provider: ProviderKind, refreshToken: String, clientID: String?) async throws -> DirectOAuthTokens {
+    private func refreshTokens(provider: ProviderKind, refreshToken: String, clientID: String?, tokenEndpoint: String?) async throws -> DirectOAuthTokens {
         switch provider {
         case .claude:
             var req = URLRequest(url: URL(string: Self.claudeTokenURL)!)
@@ -580,8 +753,26 @@ final class DirectProviderService: @unchecked Sendable {
                 expiresAt: quotaNumber(json["expires_in"]).map { Date().addingTimeInterval($0) },
                 clientID: clientID ?? Self.claudeClientID
             )
-        case .codex:
-            var req = URLRequest(url: URL(string: Self.codexTokenURL)!)
+        case .codex, .kimi, .grok:
+            let endpoint: String
+            let defaultCID: String
+            switch provider {
+            case .codex:
+                endpoint = tokenEndpoint ?? Self.codexTokenURL
+                defaultCID = Self.codexClientID
+            case .kimi:
+                endpoint = tokenEndpoint ?? Self.kimiTokenURL
+                defaultCID = Self.kimiClientID
+            case .grok:
+                endpoint = tokenEndpoint ?? "https://auth.x.ai/oauth2/token"
+                defaultCID = Self.grokClientID
+            default:
+                throw DirectAuthError.authExpired("Token refresh unsupported for \(provider.displayName).")
+            }
+            guard let url = URL(string: endpoint) else {
+                throw DirectAuthError.authExpired("Invalid token refresh endpoint.")
+            }
+            var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -589,7 +780,7 @@ final class DirectProviderService: @unchecked Sendable {
             form.queryItems = [
                 URLQueryItem(name: "grant_type", value: "refresh_token"),
                 URLQueryItem(name: "refresh_token", value: refreshToken),
-                URLQueryItem(name: "client_id", value: clientID ?? Self.codexClientID),
+                URLQueryItem(name: "client_id", value: clientID ?? defaultCID),
             ]
             req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
             let (data, resp) = try await session.data(for: req)
@@ -597,14 +788,15 @@ final class DirectProviderService: @unchecked Sendable {
             guard (200..<300).contains(status),
                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let access = json["access_token"] as? String, !access.isEmpty else {
-                throw DirectAuthError.authExpired("Codex session expired — sign in again.")
+                throw DirectAuthError.authExpired("\(provider.displayName) session expired — sign in again.")
             }
             return DirectOAuthTokens(
                 accessToken: access,
                 refreshToken: json["refresh_token"] as? String,
                 idToken: json["id_token"] as? String,
                 expiresAt: quotaNumber(json["expires_in"]).map { Date().addingTimeInterval($0) },
-                clientID: clientID ?? Self.codexClientID
+                clientID: clientID ?? defaultCID,
+                tokenEndpoint: endpoint
             )
         default:
             throw DirectAuthError.authExpired("Token refresh unsupported for \(provider.displayName).")
@@ -680,6 +872,45 @@ final class DirectProviderService: @unchecked Sendable {
             ]
             let json = try await getJSON("https://api.github.com/copilot_internal/user", headers: headers)
             let quota = AccountQuota(provider: "copilot", json: json)
+            return (quota, nil, nil)
+
+        case .kimi:
+            let headers = [
+                "Authorization": "Bearer \(tokens.accessToken)",
+                "Accept": "application/json",
+                "X-Msh-Platform": "poolbar",
+                "X-Msh-Version": "0.2.0",
+            ]
+            let json = try await getJSON("https://api.kimi.com/coding/v1/usages", headers: headers)
+            let quota = AccountQuota(provider: "kimi", json: json)
+            return (quota, nil, nil)
+
+        case .grok:
+            let headers = [
+                "Authorization": "Bearer \(tokens.accessToken)",
+                "Accept": "application/json",
+                "x-xai-token-auth": "xai-grok-cli",
+                "x-grok-client-version": "0.2.91",
+            ]
+            let json = try await getJSON("https://cli-chat-proxy.grok.com/v1/billing", headers: headers)
+            let quota = AccountQuota(provider: "grok", json: json)
+            return (quota, nil, nil)
+
+        case .gemini, .antigravity:
+            let headers = [
+                "Authorization": "Bearer \(tokens.accessToken)",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            ]
+            let (status, json) = try await postJSON(
+                "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+                headers: headers,
+                body: Data("{}".utf8)
+            )
+            guard (200..<300).contains(status), let json else {
+                throw DirectAuthError.http(status, "Gemini / Antigravity quota unavailable")
+            }
+            let quota = AccountQuota(provider: record.provider.rawIdentifier, json: json)
             return (quota, nil, nil)
 
         default:

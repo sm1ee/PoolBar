@@ -14,6 +14,7 @@ done
 
 SOURCES=(
   "$ROOT/PoolBarCore.swift"
+  "$ROOT/GlobalHotKey.swift"
   "$ROOT/DirectAuthService.swift"
   "$ROOT/SourceClients.swift"
   "$ROOT/PoolBarStore.swift"

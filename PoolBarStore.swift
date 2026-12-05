@@ -73,6 +73,9 @@ struct PoolPreferences: Codable, Equatable {
     var attentionOnly = false
     var shortcut = false
     var alerts = true
+    var deduplicateAccounts = true
+    var hiddenMenuBarAccountIDs: Set<String> = []
+    var hiddenMenuBarProviders: Set<String> = []
 
     var theme: PoolTheme { PoolTheme(rawValue: themeRaw) ?? .system }
     var chart: UsageChartStyle { UsageChartStyle(rawValue: chartRaw) ?? .area }
@@ -101,6 +104,9 @@ struct PoolPreferences: Codable, Equatable {
         attentionOnly = try c.decodeIfPresent(Bool.self, forKey: .attentionOnly) ?? false
         shortcut = try c.decodeIfPresent(Bool.self, forKey: .shortcut) ?? false
         alerts = try c.decodeIfPresent(Bool.self, forKey: .alerts) ?? true
+        deduplicateAccounts = try c.decodeIfPresent(Bool.self, forKey: .deduplicateAccounts) ?? true
+        hiddenMenuBarAccountIDs = try c.decodeIfPresent(Set<String>.self, forKey: .hiddenMenuBarAccountIDs) ?? []
+        hiddenMenuBarProviders = try c.decodeIfPresent(Set<String>.self, forKey: .hiddenMenuBarProviders) ?? []
     }
 }
 
@@ -139,6 +145,7 @@ final class PoolBarStore: ObservableObject {
     @Published private(set) var refreshing = false
     @Published private(set) var mutatingAccounts: [String: AccountMutationKind] = [:]
     @Published var statusBanner: String?
+    @Published var pendingTotpSource: PoolServerSourceConfig?
 
     let directService = DirectProviderService()
     private var cpaClients: [String: EasyCLIProxyAPIClient] = [:]
@@ -168,6 +175,37 @@ final class PoolBarStore: ObservableObject {
         if !summaries.isEmpty { return summaries.joined(separator: " · ") }
         if !hasAnyConfiguredSource { return "No sources configured" }
         return "\(accounts.count) accounts"
+    }
+
+    var visibleAccounts: [PoolAccount] {
+        deduplicatePoolAccounts(accounts, enabled: preferences.deduplicateAccounts)
+    }
+
+    func isHiddenFromMenuBar(_ account: PoolAccount) -> Bool {
+        preferences.hiddenMenuBarAccountIDs.contains(account.id)
+            || preferences.hiddenMenuBarProviders.contains(account.providerKind.rawIdentifier)
+    }
+
+    func toggleMenuBarVisibility(accountID: String) {
+        if preferences.hiddenMenuBarAccountIDs.contains(accountID) {
+            preferences.hiddenMenuBarAccountIDs.remove(accountID)
+        } else {
+            preferences.hiddenMenuBarAccountIDs.insert(accountID)
+        }
+    }
+
+    func toggleMenuBarProviderVisibility(_ provider: ProviderKind) {
+        let key = provider.rawIdentifier
+        if preferences.hiddenMenuBarProviders.contains(key) {
+            preferences.hiddenMenuBarProviders.remove(key)
+        } else {
+            preferences.hiddenMenuBarProviders.insert(key)
+        }
+    }
+
+    func resetHiddenMenuBarAccounts() {
+        preferences.hiddenMenuBarAccountIDs.removeAll()
+        preferences.hiddenMenuBarProviders.removeAll()
     }
 
     // MARK: - Persistence
@@ -262,7 +300,106 @@ final class PoolBarStore: ObservableObject {
         PoolBarKeychain.delete(account: CodexLBClient.passwordKey(for: id))
         serverSources.removeAll { $0.id == id }
         sourceHealth.removeValue(forKey: id)
+        if pendingTotpSource?.id == id { pendingTotpSource = nil }
         Task { await refresh(forceQuotas: false) }
+    }
+
+    func testServerConnection(
+        kind: PoolSourceKind,
+        rawURL: String,
+        password: String?,
+        loginRole: String = "admin",
+        existingSourceID: String? = nil
+    ) async throws -> ServerConnectionTestResult {
+        guard let normalized = normalizeServerURL(rawURL) else { throw SourceError.invalidURL }
+        let tempConfig = PoolServerSourceConfig(
+            id: existingSourceID ?? UUID().uuidString,
+            kind: kind,
+            name: kind.displayName,
+            baseURL: normalized,
+            enabled: true,
+            loginRole: loginRole
+        )
+        let effectivePassword: String? = {
+            if let password, !password.isEmpty { return password }
+            if let existingSourceID {
+                let key = kind == .easyCLIProxyAPI
+                    ? EasyCLIProxyAPIClient.passwordKey(for: existingSourceID)
+                    : CodexLBClient.passwordKey(for: existingSourceID)
+                return PoolBarKeychain.read(account: key)
+            }
+            return nil
+        }()
+        switch kind {
+        case .easyCLIProxyAPI:
+            let client = try EasyCLIProxyAPIClient(config: tempConfig)
+            defer { client.invalidate() }
+            return try await client.testConnection(password: effectivePassword)
+        case .codexLB:
+            let client = try CodexLBClient(config: tempConfig)
+            defer { client.invalidate() }
+            return try await client.testConnection(password: effectivePassword)
+        case .direct:
+            throw SourceError.invalidURL
+        }
+    }
+
+    func importLegacyServerConfigs() -> [LegacyServerCandidate] {
+        let candidates = directService.discoverLegacyStatusBarServers()
+        var added: [LegacyServerCandidate] = []
+        for c in candidates {
+            let exists = serverSources.contains {
+                $0.kind == c.kind && (normalizeServerURL($0.baseURL) ?? $0.baseURL) == c.baseURL
+            }
+            guard !exists else { continue }
+            let config = PoolServerSourceConfig(
+                kind: c.kind,
+                name: c.name,
+                baseURL: c.baseURL,
+                enabled: true,
+                loginRole: c.loginRole
+            )
+            serverSources.append(config)
+            added.append(c)
+        }
+        if !added.isEmpty {
+            Task { await refresh(forceQuotas: true) }
+        }
+        return added
+    }
+
+    func verifyCodexLBTotp(sourceID: String, code: String) async throws {
+        let client = try codexLBClient(forID: sourceID)
+        try await client.verifyTotp(code)
+        if pendingTotpSource?.id == sourceID { pendingTotpSource = nil }
+        await refresh(forceQuotas: true)
+    }
+
+    func startServerOAuth(for account: PoolAccount) async throws -> ServerOAuthSession {
+        switch account.sourceKind {
+        case .easyCLIProxyAPI:
+            let client = try cpaClient(forID: account.sourceID)
+            return try await client.startOAuth(provider: account.providerKind.rawIdentifier)
+        case .codexLB:
+            let client = try codexLBClient(forID: account.sourceID)
+            return try await client.startOAuth(account: account)
+        case .direct:
+            throw SourceError.invalidResponse("Use direct sign-in for direct accounts.")
+        }
+    }
+
+    func finishServerOAuth(_ session: ServerOAuthSession, callback: String) async throws {
+        switch session.sourceKind {
+        case .easyCLIProxyAPI:
+            let client = try cpaClient(forID: session.sourceID)
+            try await client.finishOAuth(session, callback: callback)
+        case .codexLB:
+            let client = try codexLBClient(forID: session.sourceID)
+            try await client.finishOAuth(session, callback: callback)
+        case .direct:
+            break
+        }
+        await refresh(forceQuotas: true)
     }
 
     // MARK: - Refresh Pipeline
@@ -363,10 +500,14 @@ final class PoolBarStore: ObservableObject {
                     case .codexLB:
                         let client = try codexLBClient(for: server)
                         let snap = try await client.fetchSnapshot(period: period)
+                        if pendingTotpSource?.id == server.id { pendingTotpSource = nil }
                         serverResults.append(.success(server, snap))
                     case .direct:
                         break
                     }
+                } catch SourceError.totpRequired {
+                    pendingTotpSource = server
+                    serverResults.append(.failure(server, "2FA TOTP code required"))
                 } catch {
                     serverResults.append(.failure(server, error.localizedDescription))
                 }
@@ -427,7 +568,7 @@ final class PoolBarStore: ObservableObject {
             canEditPriority: false,
             canEditNote: true,
             canResetCooldown: false,
-            canRefreshToken: record.provider == .claude || record.provider == .codex,
+            canRefreshToken: [.claude, .codex, .kimi, .grok].contains(record.provider),
             canReauth: true,
             canRemove: true,
             canToggleWarmup: false,
@@ -461,28 +602,45 @@ final class PoolBarStore: ObservableObject {
         )
     }
 
-    // MARK: - Unified Account Mutations
+    // MARK: - Unified Account Mutations (with Optimistic UI)
+
+    private func applyOptimisticUpdate(accountID: String, _ transform: (PoolAccount) -> PoolAccount) {
+        if let idx = accounts.firstIndex(where: { $0.id == accountID }) {
+            accounts[idx] = transform(accounts[idx])
+        }
+    }
 
     func togglePause(_ account: PoolAccount) async throws {
         guard mutatingAccounts[account.id] == nil else { return }
         mutatingAccounts[account.id] = .status
         defer { mutatingAccounts.removeValue(forKey: account.id) }
 
-        switch account.sourceKind {
-        case .direct:
-            if let idx = directAccounts.firstIndex(where: { $0.id == account.rawAccountID }) {
-                directAccounts[idx].disabled.toggle()
-                rebuildDirectAccountsSnapshot()
-                if !directAccounts[idx].disabled { await refresh(forceQuotas: true) }
+        let nextDisabled = !account.disabled
+        let previousAccounts = accounts
+        applyOptimisticUpdate(accountID: account.id) { acct in
+            acct.updating(disabled: nextDisabled, state: nextDisabled ? .paused : .available)
+        }
+
+        do {
+            switch account.sourceKind {
+            case .direct:
+                if let idx = directAccounts.firstIndex(where: { $0.id == account.rawAccountID }) {
+                    directAccounts[idx].disabled = nextDisabled
+                    rebuildDirectAccountsSnapshot()
+                    if !nextDisabled { await refresh(forceQuotas: true) }
+                }
+            case .easyCLIProxyAPI:
+                let client = try cpaClient(forID: account.sourceID)
+                try await client.modifyCredential(for: account, path: "/credentials/status", fields: ["disabled": nextDisabled])
+                await refresh(forceQuotas: !nextDisabled)
+            case .codexLB:
+                let client = try codexLBClient(forID: account.sourceID)
+                try await client.pauseOrReactivate(account, pause: nextDisabled)
+                await refresh(forceQuotas: false)
             }
-        case .easyCLIProxyAPI:
-            let client = try cpaClient(forID: account.sourceID)
-            try await client.modifyCredential(for: account, path: "/credentials/status", fields: ["disabled": !account.disabled])
-            await refresh(forceQuotas: account.disabled)
-        case .codexLB:
-            let client = try codexLBClient(forID: account.sourceID)
-            try await client.pauseOrReactivate(account, pause: !account.disabled)
-            await refresh(forceQuotas: false)
+        } catch {
+            accounts = previousAccounts
+            throw error
         }
     }
 
@@ -491,19 +649,27 @@ final class PoolBarStore: ObservableObject {
         mutatingAccounts[account.id] = .routing
         defer { mutatingAccounts.removeValue(forKey: account.id) }
 
-        switch account.sourceKind {
-        case .easyCLIProxyAPI:
-            let client = try cpaClient(forID: account.sourceID)
-            let next = nextRoutingPriority(after: account.priority)
-            try await client.modifyCredential(for: account, path: "/credentials/fields", fields: ["priority": next])
-            await refresh(forceQuotas: false)
-        case .codexLB:
-            let client = try codexLBClient(forID: account.sourceID)
-            let next = nextCodexLBRoutingPolicy(after: account.routingPolicy)
-            try await client.updateRoutingPolicy(account, policy: next)
-            await refresh(forceQuotas: false)
-        case .direct:
-            break
+        let previousAccounts = accounts
+        do {
+            switch account.sourceKind {
+            case .easyCLIProxyAPI:
+                let next = nextRoutingPriority(after: account.priority)
+                applyOptimisticUpdate(accountID: account.id) { $0.updating(priority: .some(next)) }
+                let client = try cpaClient(forID: account.sourceID)
+                try await client.modifyCredential(for: account, path: "/credentials/fields", fields: ["priority": next])
+                await refresh(forceQuotas: false)
+            case .codexLB:
+                let next = nextCodexLBRoutingPolicy(after: account.routingPolicy)
+                applyOptimisticUpdate(accountID: account.id) { $0.updating(routingPolicy: .some(next)) }
+                let client = try codexLBClient(forID: account.sourceID)
+                try await client.updateRoutingPolicy(account, policy: next)
+                await refresh(forceQuotas: false)
+            case .direct:
+                break
+            }
+        } catch {
+            accounts = previousAccounts
+            throw error
         }
     }
 
@@ -511,9 +677,16 @@ final class PoolBarStore: ObservableObject {
         guard account.sourceKind == .easyCLIProxyAPI, mutatingAccounts[account.id] == nil else { return }
         mutatingAccounts[account.id] = .routing
         defer { mutatingAccounts.removeValue(forKey: account.id) }
-        let client = try cpaClient(forID: account.sourceID)
-        try await client.modifyCredential(for: account, path: "/credentials/fields", fields: ["priority": priority])
-        await refresh(forceQuotas: false)
+        let previousAccounts = accounts
+        applyOptimisticUpdate(accountID: account.id) { $0.updating(priority: .some(priority)) }
+        do {
+            let client = try cpaClient(forID: account.sourceID)
+            try await client.modifyCredential(for: account, path: "/credentials/fields", fields: ["priority": priority])
+            await refresh(forceQuotas: false)
+        } catch {
+            accounts = previousAccounts
+            throw error
+        }
     }
 
     func editNote(_ account: PoolAccount, value: String) async throws {
@@ -522,20 +695,30 @@ final class PoolBarStore: ObservableObject {
         defer { mutatingAccounts.removeValue(forKey: account.id) }
 
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch account.sourceKind {
-        case .direct:
-            if let idx = directAccounts.firstIndex(where: { $0.id == account.rawAccountID }) {
-                directAccounts[idx].note = trimmed.isEmpty ? nil : trimmed
-                rebuildDirectAccountsSnapshot()
+        let normalizedNote: String? = trimmed.isEmpty ? nil : trimmed
+        let previousAccounts = accounts
+        applyOptimisticUpdate(accountID: account.id) { acct in
+            acct.updating(note: .some(normalizedNote), detailSubtitle: normalizedNote ?? acct.rawAccountID)
+        }
+        do {
+            switch account.sourceKind {
+            case .direct:
+                if let idx = directAccounts.firstIndex(where: { $0.id == account.rawAccountID }) {
+                    directAccounts[idx].note = normalizedNote
+                    rebuildDirectAccountsSnapshot()
+                }
+            case .easyCLIProxyAPI:
+                let client = try cpaClient(forID: account.sourceID)
+                try await client.modifyCredential(for: account, path: "/credentials/fields", fields: ["note": trimmed])
+                await refresh(forceQuotas: false)
+            case .codexLB:
+                let client = try codexLBClient(forID: account.sourceID)
+                try await client.updateAlias(account, alias: trimmed)
+                await refresh(forceQuotas: false)
             }
-        case .easyCLIProxyAPI:
-            let client = try cpaClient(forID: account.sourceID)
-            try await client.modifyCredential(for: account, path: "/credentials/fields", fields: ["note": trimmed])
-            await refresh(forceQuotas: false)
-        case .codexLB:
-            let client = try codexLBClient(forID: account.sourceID)
-            try await client.updateAlias(account, alias: trimmed)
-            await refresh(forceQuotas: false)
+        } catch {
+            accounts = previousAccounts
+            throw error
         }
     }
 
@@ -543,9 +726,18 @@ final class PoolBarStore: ObservableObject {
         guard account.sourceKind == .easyCLIProxyAPI, mutatingAccounts[account.id] == nil else { return }
         mutatingAccounts[account.id] = .cooldown
         defer { mutatingAccounts.removeValue(forKey: account.id) }
-        let client = try cpaClient(forID: account.sourceID)
-        try await client.resetCooldown(for: account)
-        await refresh(forceQuotas: false)
+        let previousAccounts = accounts
+        applyOptimisticUpdate(accountID: account.id) {
+            $0.updating(inCooldown: false, cooldownCount: 0, state: $0.disabled ? .paused : .available)
+        }
+        do {
+            let client = try cpaClient(forID: account.sourceID)
+            try await client.resetCooldown(for: account)
+            await refresh(forceQuotas: false)
+        } catch {
+            accounts = previousAccounts
+            throw error
+        }
     }
 
     func refreshToken(_ account: PoolAccount) async throws {
@@ -571,9 +763,17 @@ final class PoolBarStore: ObservableObject {
         guard account.sourceKind == .codexLB, mutatingAccounts[account.id] == nil else { return }
         mutatingAccounts[account.id] = .status
         defer { mutatingAccounts.removeValue(forKey: account.id) }
-        let client = try codexLBClient(forID: account.sourceID)
-        try await client.setLimitWarmup(account, enabled: !(account.limitWarmupEnabled ?? false))
-        await refresh(forceQuotas: false)
+        let nextWarmup = !(account.limitWarmupEnabled ?? false)
+        let previousAccounts = accounts
+        applyOptimisticUpdate(accountID: account.id) { $0.updating(limitWarmupEnabled: .some(nextWarmup)) }
+        do {
+            let client = try codexLBClient(forID: account.sourceID)
+            try await client.setLimitWarmup(account, enabled: nextWarmup)
+            await refresh(forceQuotas: false)
+        } catch {
+            accounts = previousAccounts
+            throw error
+        }
     }
 
     func consumeQuotaReset(_ account: PoolAccount, option: QuotaResetOption, requestID: String) async throws -> String {
