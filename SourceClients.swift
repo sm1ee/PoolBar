@@ -1,0 +1,820 @@
+import Foundation
+
+// MARK: - Server Source Errors & Snapshots
+
+enum SourceError: LocalizedError {
+    case invalidURL
+    case loginRequired(String)
+    case totpRequired
+    case server(Int, String)
+    case invalidResponse(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL: return "Invalid server URL."
+        case .loginRequired(let name): return "\(name): login required."
+        case .totpRequired: return "TOTP code required."
+        case .server(let code, let message): return "HTTP \(code): \(message)"
+        case .invalidResponse(let message): return message
+        }
+    }
+}
+
+struct ServerSourceSnapshot {
+    let sourceID: String
+    let accounts: [PoolAccount]
+    let quotas: [String: AccountQuota]
+    let usageByAccount: [String: AccountUsage]
+    let overview: UsageOverview?
+    let serverVersion: String?
+    let statusSummary: String
+}
+
+// MARK: - EasyCLIProxyAPI Source Client
+
+final class EasyCLIProxyAPIClient: @unchecked Sendable {
+    let config: PoolServerSourceConfig
+    private let baseURL: URL
+    private let session: URLSession
+    private let lock = NSLock()
+    private var authenticated = false
+    private var cachedVersion: String?
+    private var cachedConnection: (revision: Int, remote: Bool)?
+
+    init(config: PoolServerSourceConfig) throws {
+        guard let normalized = normalizeServerURL(config.baseURL), let url = URL(string: normalized) else {
+            throw SourceError.invalidURL
+        }
+        self.config = config
+        self.baseURL = url
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 10
+        cfg.timeoutIntervalForResource = 30
+        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        cfg.httpCookieAcceptPolicy = .always
+        cfg.httpShouldSetCookies = true
+        cfg.httpMaximumConnectionsPerHost = 6
+        self.session = URLSession(configuration: cfg)
+    }
+
+    static func passwordKey(for sourceID: String) -> String { "server.cpa.password.\(sourceID)" }
+
+    func invalidate() { session.invalidateAndCancel() }
+
+    func resetAuth() {
+        lock.withLock {
+            authenticated = false
+            cachedConnection = nil
+        }
+    }
+
+    func ensureAuthenticated(password: String? = nil, forceLogin: Bool = false) async throws -> String? {
+        if !forceLogin {
+            let cached = lock.withLock { (authenticated, cachedVersion) }
+            if cached.0 { return cached.1 }
+        }
+        let status = try await send(path: "/api/auth/status", method: "GET")
+        guard let auth = status as? [String: Any] else { throw SourceError.invalidResponse("Invalid auth status") }
+        let version = auth["version"] as? String
+        if auth["authRequired"] as? Bool == false || (!forceLogin && auth["authenticated"] as? Bool == true) {
+            lock.withLock { authenticated = true; cachedVersion = version }
+            return version
+        }
+        let pw = password ?? PoolBarKeychain.read(account: Self.passwordKey(for: config.id))
+        guard let pw, !pw.isEmpty else { throw SourceError.loginRequired(config.name) }
+        let resp = try await send(path: "/api/auth/login", method: "POST", body: ["password": pw, "remember": true])
+        guard (resp as? [String: Any])?["ok"] as? Bool == true else {
+            throw SourceError.loginRequired(config.name)
+        }
+        lock.withLock { authenticated = true; cachedVersion = version }
+        return version
+    }
+
+    private func connection(forceRefresh: Bool = false) async throws -> (revision: Int, remote: Bool) {
+        if !forceRefresh, let cached = lock.withLock({ cachedConnection }) { return cached }
+        let state = try await rpcObject("get_cpa_connection")
+        guard let revision = state["revision"] as? Int else { throw SourceError.invalidResponse("CPA connection") }
+        let value = (revision, state["remoteActive"] as? Bool == true)
+        lock.withLock { cachedConnection = value }
+        return value
+    }
+
+    func fetchSnapshot(period: UsagePeriod, includeQuotas: Bool) async throws -> ServerSourceSnapshot {
+        let version = try await ensureAuthenticated()
+        let target = try await connection(forceRefresh: true)
+        let managementRevision = target.remote ? target.revision : nil
+        let end = Date()
+        let args: [String: Any] = ["targetRevision": target.revision, "query": period.easyCPAQuery(ending: end)]
+
+        async let overviewTask = try? rpcObject("get_usage_overview", args: args)
+        async let upstreamTask = try? rpcObject("get_usage_analysis", args: args)
+        async let credTask = management("/credentials", revision: managementRevision)
+        async let modelsTask = try? rpc("get_core_models", args: managementRevision.map { ["targetRevision": $0] } ?? [:])
+        async let coreTask = try? rpcObject("get_core_status")
+
+        let credResp = try await credTask
+        let files = (credResp["files"] as? [[String: Any]] ?? []).filter { file in
+            let name = (file["name"] as? String ?? "").lowercased()
+            let source = (file["source"] as? String ?? "").lowercased()
+            let kinds = ["account_type", "auth_kind", "authKind"].compactMap { file[$0] as? String }
+            return name.hasSuffix(".json") && (source.isEmpty || source == "file")
+                && file["runtime_only"] as? Bool != true && file["runtimeOnly"] as? Bool != true
+                && !kinds.contains { $0.lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "") == "apikey" }
+        }
+
+        var usageByAuth: [String: AccountUsage] = [:]
+        if let categories = await upstreamTask?["upstreams"] as? [[String: Any]] {
+            for cat in categories {
+                guard let key = cat["key"] as? String, key.hasPrefix("auth:"),
+                      let usage = AccountUsage(json: cat) else { continue }
+                usageByAuth[String(key.dropFirst(5))] = usage
+            }
+        }
+
+        let accounts: [PoolAccount] = files.enumerated().map { idx, file in
+            parseAccount(from: file, position: idx)
+        }
+
+        var usageByAccountID: [String: AccountUsage] = [:]
+        for acct in accounts {
+            if let authIndex = acct.authIndex, let u = usageByAuth[authIndex] {
+                usageByAccountID[acct.id] = u
+            }
+        }
+
+        var quotas: [String: AccountQuota] = [:]
+        if includeQuotas {
+            for offset in stride(from: 0, to: accounts.count, by: 4) {
+                let batch = Array(accounts.dropFirst(offset).prefix(4))
+                await withTaskGroup(of: (String, AccountQuota?).self) { group in
+                    for acct in batch {
+                        group.addTask {
+                            let q = try? await self.fetchQuota(for: acct, revision: managementRevision)
+                            return (acct.id, q)
+                        }
+                    }
+                    for await (id, q) in group {
+                        if let q { quotas[id] = q }
+                    }
+                }
+            }
+        }
+
+        let overview = (await overviewTask).flatMap(Self.parseOverview)
+        let coreResp = await coreTask
+        let running = target.remote || coreResp?["running"] as? Bool == true
+        let modelResp = await modelsTask
+        let modelCount: Int? = (modelResp as? [Any])?.count
+            ?? ((modelResp as? [String: Any]).flatMap { ($0["models"] ?? $0["data"]) as? [Any] })?.count
+        let statusParts = [
+            version.map { "EasyCLIProxyAPI v\($0)" },
+            running ? "Running" : "Stopped",
+            modelCount.map { "\($0) models" },
+        ].compactMap { $0 }
+
+        return ServerSourceSnapshot(
+            sourceID: config.id,
+            accounts: accounts,
+            quotas: quotas,
+            usageByAccount: usageByAccountID,
+            overview: overview,
+            serverVersion: version,
+            statusSummary: statusParts.joined(separator: " · ")
+        )
+    }
+
+    func fetchQuota(for account: PoolAccount, revision: Int? = nil) async throws -> AccountQuota? {
+        guard !account.disabled, let index = account.authIndex else { return nil }
+        let rev: Int?
+        if let revision { rev = revision } else {
+            let target = try await connection()
+            rev = target.remote ? target.revision : nil
+        }
+        if let plugin = account.quotaPlugin {
+            let json = try await management("/plugins/\(plugin)/quota", revision: rev, method: "POST", body: ["auth_index": index])
+            let quota = AccountQuota(provider: "plugin", json: json)
+            return quota.windows.isEmpty ? nil : quota
+        }
+        var header = ["Authorization": "Bearer $TOKEN$", "Accept": "application/json"]
+        let url: String
+        switch account.providerKind {
+        case .claude:
+            url = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1"
+            header["anthropic-beta"] = "oauth-2025-04-20"
+            header["User-Agent"] = "claude-cli/2.1.321 (external, cli)"
+        case .codex:
+            url = "https://chatgpt.com/backend-api/wham/usage"
+            if let aid = account.accountID { header["ChatGPT-Account-Id"] = aid }
+            header["User-Agent"] = "codex-tui"
+        case .copilot:
+            url = "https://api.github.com/copilot_internal/user"
+            header["User-Agent"] = "copilot/1.0.117"
+        default:
+            return nil
+        }
+        let reqHeaders = header
+        var codexCreditHeaders = header
+        codexCreditHeaders["OpenAI-Beta"] = "codex-1"
+        codexCreditHeaders["Originator"] = "Codex Desktop"
+        let finalCreditHeaders = codexCreditHeaders
+
+        async let usageTask = apiCallGET(index: index, url: url, header: reqHeaders, revision: rev)
+        async let claudeProfileTask: [String: Any]? = account.providerKind == .claude
+            ? (try? await apiCallGET(index: index, url: "https://api.anthropic.com/api/oauth/profile", header: reqHeaders, revision: rev))
+            : nil
+        async let codexCreditsTask: [String: Any]? = account.providerKind == .codex
+            ? (try? await apiCallGET(index: index, url: "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", header: finalCreditHeaders, revision: rev))
+            : nil
+
+        var quotaJSON = try await usageTask
+        if let profile = await claudeProfileTask { quotaJSON["claude_profile"] = profile }
+        if let credits = await codexCreditsTask { quotaJSON["rate_limit_reset_credits"] = credits }
+        let quota = AccountQuota(provider: account.providerKind.rawIdentifier, json: quotaJSON)
+        guard !quota.windows.isEmpty else { return nil }
+        return quota
+    }
+
+    func consumeQuotaReset(for account: PoolAccount, option: QuotaResetOption, requestID: String) async throws -> String {
+        guard !account.disabled, let index = account.authIndex else {
+            throw SourceError.invalidResponse("Account is disabled or missing auth index.")
+        }
+        _ = try await ensureAuthenticated()
+        let target = try await connection()
+        let rev = target.remote ? target.revision : nil
+
+        let summary: String
+        switch option.kind {
+        case .claudeGrant(let grantID, let cachedOrgID, _, _):
+            let claudeHeaders = [
+                "Authorization": "Bearer $TOKEN$",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "anthropic-beta": "oauth-2025-04-20",
+                "User-Agent": "claude-cli/2.1.321 (external, cli)",
+            ]
+            let orgID: String
+            if let cachedOrgID, !cachedOrgID.isEmpty {
+                orgID = cachedOrgID.lowercased()
+            } else {
+                let profile = try await apiCallGET(index: index, url: "https://api.anthropic.com/api/oauth/profile", header: claudeHeaders, revision: rev)
+                guard let uuid = ((profile["organization"] as? [String: Any])?["uuid"] as? String)?.lowercased(), !uuid.isEmpty else {
+                    throw SourceError.invalidResponse("Missing Claude organization UUID.")
+                }
+                orgID = uuid
+            }
+            let bodyData = try JSONSerialization.data(withJSONObject: [
+                "program": "cedar_ember",
+                "grant_id": grantID,
+                "request_id": requestID,
+            ])
+            let (code, json) = try await apiCallPOST(
+                index: index,
+                url: "https://api.anthropic.com/api/organizations/\(orgID)/reset_rate_limits",
+                header: claudeHeaders,
+                data: String(decoding: bodyData, as: UTF8.self),
+                revision: rev,
+                timeoutMs: 25_000
+            )
+            if code == 429 { throw SourceError.server(429, "Rate limited by Anthropic.") }
+            if code == 401 || code == 403 { throw SourceError.server(code, "Authentication rejected by Anthropic.") }
+            guard (200..<300).contains(code) else { throw SourceError.server(code, "Reset failed") }
+            let result = (json?["result"] as? String ?? "").lowercased()
+            switch result {
+            case "reset": summary = "\(option.shortTitle) applied (\(option.detailText))."
+            case "already_used": summary = "This reset grant was already redeemed."
+            default: throw SourceError.invalidResponse("Reset returned: \(result.isEmpty ? "unknown" : result)")
+            }
+
+        case .codexCredit(let cachedCreditID):
+            var headers = [
+                "Authorization": "Bearer $TOKEN$",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": "codex-tui",
+                "OpenAI-Beta": "codex-1",
+                "Originator": "Codex Desktop",
+            ]
+            if let accountID = account.accountID, !accountID.isEmpty {
+                headers["ChatGPT-Account-Id"] = accountID
+            }
+            var creditID = cachedCreditID
+            if let latest = try? await apiCallGET(index: index, url: "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", header: headers, revision: rev),
+               let parsed = parseCodexResetOption(latest), case .codexCredit(let freshID) = parsed.kind, freshID != nil {
+                creditID = freshID
+            }
+            var payload: [String: Any] = ["redeem_request_id": requestID]
+            if let creditID, !creditID.isEmpty { payload["credit_id"] = creditID }
+            let bodyData = try JSONSerialization.data(withJSONObject: payload)
+            let (code, json) = try await apiCallPOST(
+                index: index,
+                url: "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume",
+                header: headers,
+                data: String(decoding: bodyData, as: UTF8.self),
+                revision: rev,
+                timeoutMs: 25_000
+            )
+            guard (200..<300).contains(code) else { throw SourceError.server(code, "Codex reset credit failed") }
+            if let n = (json?["windows_reset"] ?? json?["windowsReset"]) as? Int {
+                summary = n == 1 ? "Reset 1 quota window." : "Reset \(n) quota windows."
+            } else {
+                summary = "Codex reset credit redeemed."
+            }
+
+        case .codexLBCredit:
+            throw SourceError.invalidResponse("Unsupported reset kind.")
+        }
+
+        try? await resetCooldown(for: account)
+        return summary
+    }
+
+    func modifyCredential(for account: PoolAccount, path: String, fields: [String: Any]) async throws {
+        _ = try await ensureAuthenticated()
+        let target = try await connection()
+        let rev = target.remote ? target.revision : nil
+        var body = fields
+        body["name"] = account.rawAccountID
+        if path == "/credentials/status", let idx = account.authIndex { body["auth_index"] = idx }
+        _ = try await management(path, revision: rev, method: "PATCH", body: body)
+    }
+
+    func refreshToken(for account: PoolAccount) async throws {
+        _ = try await ensureAuthenticated()
+        let target = try await connection()
+        let rev = target.remote ? target.revision : nil
+        var body: [String: Any] = ["name": account.rawAccountID]
+        if let idx = account.authIndex { body["auth_index"] = idx }
+        let res = try await management("/credentials/refresh", revision: rev, method: "POST", body: body)
+        if res["refreshed"] as? Bool == false {
+            throw SourceError.invalidResponse((res["error"] as? String) ?? "Token refresh failed")
+        }
+    }
+
+    func resetCooldown(for account: PoolAccount) async throws {
+        guard let idx = account.authIndex else { throw SourceError.invalidResponse("Missing auth index") }
+        _ = try await ensureAuthenticated()
+        let target = try await connection()
+        let rev = target.remote ? target.revision : nil
+        let res = try await management("/routing/cooldown/reset", revision: rev, method: "POST", body: ["auth_index": idx])
+        if res["ok"] as? Bool == false {
+            throw SourceError.invalidResponse("Cooldown reset failed")
+        }
+    }
+
+    private func parseAccount(from file: [String: Any], position: Int) -> PoolAccount {
+        let name = (file["name"] as? String) ?? "account-\(position)"
+        let rawProvider = (file["provider"] ?? file["type"] ?? "unknown") as? String ?? "unknown"
+        let providerKind = ProviderKind(rawProvider: rawProvider)
+        let email = (file["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = (file["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let display = (email?.isEmpty == false ? email : nil) ?? (label?.isEmpty == false ? label : nil) ?? name
+        let disabled = file["disabled"] as? Bool == true
+        let unavailable = file["unavailable"] as? Bool == true
+        let status = (file["status"] as? String ?? "").lowercased()
+        let statusMsg = (file["status_message"] ?? file["statusMessage"]) as? String ?? ""
+        let requiresLogin = !disabled && (status == "reauth" || status == "expired" || statusMsg.lowercased().contains("re-auth") || statusMsg.lowercased().contains("invalid_grant"))
+        let cooldowns = (file["model_cooldowns"] ?? file["modelCooldowns"]) as? [String: Any] ?? [:]
+        let cooldownCount = cooldowns.count
+        let inCooldown = !disabled && (cooldownCount > 0 || status == "cooling" || status == "cooldown")
+        let state: PoolAccountState = disabled ? .paused
+            : requiresLogin ? .reauthRequired
+            : inCooldown ? .cooling
+            : (unavailable || status == "error" || status == "unavailable") ? .unavailable
+            : (status.isEmpty || status == "active" || status == "ready" || status == "ok") ? .available
+            : .unknown
+        let authIndex = ((file["auth_index"] ?? file["authIndex"]) as? CustomStringConvertible)?.description
+        let accountID = (file["account_id"] ?? file["accountId"] ?? file["chatgpt_account_id"]) as? String
+        let note = ((file["note"] ?? file["remark"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let priority = quotaInt(file["priority"])
+        let rawPlan = (file["plan_type"] ?? file["planType"] ?? file["chatgpt_plan_type"] ?? file["plan"]) as? String
+        let plan = formatPlanName(rawPlan)
+        let plugin = (file["quota_plugin"] ?? file["quotaPlugin"]) as? String
+        let reqs = quotaInt(file["success_count"] ?? file["successCount"])
+
+        let caps = PoolAccountCapabilities(
+            canPauseResume: true,
+            canCycleRouting: true,
+            canEditPriority: true,
+            canEditNote: true,
+            canResetCooldown: authIndex != nil,
+            canRefreshToken: true,
+            canReauth: false,
+            canRemove: false,
+            canToggleWarmup: false,
+            dashboardURL: baseURL
+        )
+        return PoolAccount(
+            id: "cpa:\(config.id):\(authIndex ?? name)",
+            sourceID: config.id,
+            sourceKind: .easyCLIProxyAPI,
+            sourceName: config.name,
+            rawAccountID: name,
+            authIndex: authIndex,
+            accountID: accountID,
+            providerKind: providerKind,
+            displayName: display,
+            detailSubtitle: (note?.isEmpty == false ? note! : name),
+            note: note?.isEmpty == true ? nil : note,
+            disabled: disabled,
+            requiresLogin: requiresLogin,
+            inCooldown: inCooldown,
+            cooldownCount: cooldownCount,
+            state: state,
+            plan: plan,
+            priority: priority,
+            routingPolicy: nil,
+            securityWorkAuthorized: false,
+            limitWarmupEnabled: nil,
+            quotaPlugin: plugin,
+            runtimeRequests: reqs,
+            capabilities: caps
+        )
+    }
+
+    private static func parseOverview(_ json: [String: Any]) -> UsageOverview? {
+        guard let totalRequests = quotaInt(json["totalRequests"]),
+              let totalTokens = quotaInt(json["totalTokens"]) else { return nil }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd-HH-mm"
+        let dayDF = DateFormatter()
+        dayDF.locale = Locale(identifier: "en_US_POSIX")
+        dayDF.dateFormat = "yyyy-MM-dd"
+        let rawTimeline = json["timeline"] as? [[String: Any]] ?? []
+        let points: [(Date, Double)] = rawTimeline.compactMap { row in
+            guard let tok = quotaNumber(row["tokens"]) else { return nil }
+            if let h = row["hour"] as? String, let d = df.date(from: h) ?? dayDF.date(from: h) ?? quotaDate(h) {
+                return (d, tok)
+            }
+            if let ts = row["timestamp"] ?? row["time"], let d = quotaDate(ts) {
+                return (d, tok)
+            }
+            return nil
+        }
+        return UsageOverview(
+            totalRequests: totalRequests,
+            successCount: quotaInt(json["successCount"]) ?? 0,
+            failureCount: quotaInt(json["failureCount"]) ?? 0,
+            canceledCount: quotaInt(json["canceledCount"]) ?? 0,
+            totalTokens: totalTokens,
+            estimatedCost: quotaNumber(json["estimatedCost"]),
+            pricedRequests: quotaInt(json["pricedRequests"]),
+            timeline: points
+        )
+    }
+
+    private func apiCallGET(index: String, url: String, header: [String: String], revision: Int?) async throws -> [String: Any] {
+        let payload = try await management("/requests/api-call", revision: revision, method: "POST",
+                                           body: ["authIndex": index, "method": "GET", "url": url, "header": header], timeoutMs: 10_000)
+        let code = (payload["status_code"] ?? payload["statusCode"]) as? Int ?? 0
+        guard (200..<300).contains(code) else { throw SourceError.server(code, "Quota unavailable") }
+        let raw = payload["body"] ?? payload["bodyText"]
+        let json: [String: Any]?
+        if let str = raw as? String { json = (try? JSONSerialization.jsonObject(with: Data(str.utf8))) as? [String: Any] }
+        else { json = raw as? [String: Any] }
+        guard let json else { throw SourceError.invalidResponse("quota") }
+        return json
+    }
+
+    private func apiCallPOST(index: String, url: String, header: [String: String], data: String, revision: Int?, timeoutMs: Int) async throws -> (Int, [String: Any]?) {
+        let payload = try await management("/requests/api-call", revision: revision, method: "POST",
+                                           body: ["authIndex": index, "method": "POST", "url": url, "header": header, "data": data], timeoutMs: timeoutMs)
+        let code = (payload["status_code"] ?? payload["statusCode"]) as? Int ?? 0
+        let raw = payload["body"] ?? payload["bodyText"]
+        let json: [String: Any]?
+        if let str = raw as? String { json = (try? JSONSerialization.jsonObject(with: Data(str.utf8))) as? [String: Any] }
+        else { json = raw as? [String: Any] }
+        return (code, json)
+    }
+
+    private func management(_ path: String, revision: Int?, method: String = "GET", body: [String: Any]? = nil, timeoutMs: Int? = nil) async throws -> [String: Any] {
+        var request: [String: Any] = ["method": method, "path": path]
+        request["targetRevision"] = revision
+        request["body"] = body
+        if let timeoutMs { request["timeoutMs"] = timeoutMs }
+        return try await rpcObject("management_request", args: ["request": request])
+    }
+
+    private func rpcObject(_ name: String, args: [String: Any] = [:]) async throws -> [String: Any] {
+        guard let value = try await rpc(name, args: args) as? [String: Any] else {
+            throw SourceError.invalidResponse(name)
+        }
+        return value
+    }
+
+    private func rpc(_ name: String, args: [String: Any] = [:]) async throws -> Any {
+        let result = try await send(path: "/api/rpc/\(name)", method: "POST", body: args)
+        guard let wrapper = result as? [String: Any], wrapper["ok"] as? Bool == true else {
+            let msg = ((result as? [String: Any])?["error"] as? String) ?? "RPC \(name) failed"
+            throw SourceError.invalidResponse(msg)
+        }
+        return wrapper["data"] ?? NSNull()
+    }
+
+    private func send(path: String, method: String, body: [String: Any]? = nil) async throws -> Any {
+        guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else { throw SourceError.invalidURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, resp) = try await session.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 401 || code == 403 {
+            resetAuth()
+            throw SourceError.loginRequired(config.name)
+        }
+        guard (200..<300).contains(code) else {
+            throw SourceError.server(code, String((String(data: data, encoding: .utf8) ?? "").prefix(160)))
+        }
+        return try JSONSerialization.jsonObject(with: data)
+    }
+}
+
+// MARK: - codex-lb Source Client
+
+final class CodexLBClient: @unchecked Sendable {
+    let config: PoolServerSourceConfig
+    private let baseURL: URL
+    private let session: URLSession
+    private let lock = NSLock()
+    private var authenticated = false
+    private var isAdmin = false
+    private var serverVersion: String?
+
+    init(config: PoolServerSourceConfig) throws {
+        guard let normalized = normalizeServerURL(config.baseURL), let url = URL(string: normalized) else {
+            throw SourceError.invalidURL
+        }
+        self.config = config
+        self.baseURL = url
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 10
+        cfg.timeoutIntervalForResource = 25
+        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        cfg.httpCookieAcceptPolicy = .always
+        cfg.httpShouldSetCookies = true
+        cfg.httpMaximumConnectionsPerHost = 6
+        self.session = URLSession(configuration: cfg)
+    }
+
+    static func passwordKey(for sourceID: String) -> String { "server.codexlb.password.\(sourceID)" }
+
+    func invalidate() { session.invalidateAndCancel() }
+
+    func resetAuth() {
+        lock.withLock { authenticated = false; isAdmin = false }
+    }
+
+    func ensureAuthenticated(password: String? = nil, forceLogin: Bool = false) async throws {
+        if !forceLogin, lock.withLock({ authenticated }) { return }
+        let sessionJSON = try await requestJSON(path: "/api/dashboard-auth/session", method: "GET")
+        let alreadyAuthed = sessionJSON["authenticated"] as? Bool == true
+        let role = (sessionJSON["role"] as? String ?? "").lowercased()
+        let desiredRole = (config.loginRole ?? "admin").lowercased()
+        if !forceLogin && alreadyAuthed && (desiredRole != "admin" || role == "admin") {
+            lock.withLock { authenticated = true; isAdmin = (role == "admin") }
+            return
+        }
+        let pw = password ?? PoolBarKeychain.read(account: Self.passwordKey(for: config.id))
+        if desiredRole == "guest" && (sessionJSON["guestAccessEnabled"] as? Bool == true) {
+            let body: [String: Any]? = (pw?.isEmpty == false) ? ["password": pw!] : nil
+            let res = try await requestJSON(path: "/api/dashboard-auth/guest/login", method: "POST", body: body)
+            guard res["authenticated"] as? Bool == true else { throw SourceError.loginRequired(config.name) }
+            lock.withLock { authenticated = true; isAdmin = false }
+            return
+        }
+        guard let pw, !pw.isEmpty else { throw SourceError.loginRequired(config.name) }
+        let res = try await requestJSON(path: "/api/dashboard-auth/password/login", method: "POST", body: ["password": pw])
+        if res["totpRequiredOnLogin"] as? Bool == true { throw SourceError.totpRequired }
+        guard res["authenticated"] as? Bool == true else { throw SourceError.loginRequired(config.name) }
+        let loggedRole = (res["role"] as? String ?? "admin").lowercased()
+        lock.withLock { authenticated = true; isAdmin = (loggedRole == "admin") }
+    }
+
+    func verifyTotp(_ code: String) async throws {
+        let res = try await requestJSON(path: "/api/dashboard-auth/totp/verify", method: "POST", body: ["code": code])
+        guard res["authenticated"] as? Bool == true else { throw SourceError.loginRequired(config.name) }
+        let role = (res["role"] as? String ?? "admin").lowercased()
+        lock.withLock { authenticated = true; isAdmin = (role == "admin") }
+    }
+
+    func fetchSnapshot(period: UsagePeriod) async throws -> ServerSourceSnapshot {
+        try await ensureAuthenticated()
+        let overview = try await requestJSON(path: "/api/dashboard/overview?timeframe=\(period.codexLBTimeframe)", method: "GET")
+        let canWrite = lock.withLock { isAdmin }
+        let rawAccounts = overview["accounts"] as? [[String: Any]] ?? []
+        var accounts: [PoolAccount] = []
+        var quotas: [String: AccountQuota] = [:]
+
+        for raw in rawAccounts {
+            guard let rawID = raw["accountId"] as? String else { continue }
+            let email = (raw["email"] as? String) ?? rawID
+            let alias = (raw["alias"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let display = (alias?.isEmpty == false ? alias : nil) ?? (raw["displayName"] as? String) ?? email
+            let status = (raw["status"] as? String ?? "").lowercased()
+            let disabled = status == "paused" || status == "disabled"
+            let requiresLogin = status == "deactivated" || status == "reauth_required"
+            let quotaExceeded = status == "quota_exceeded" || status == "rate_limited"
+            let state: PoolAccountState = disabled ? .paused
+                : requiresLogin ? .reauthRequired
+                : quotaExceeded ? .quotaExceeded
+                : (status == "active" || status == "available" || status == "ok") ? .available
+                : .unknown
+            let plan = formatPlanName(raw["planType"] as? String)
+            let policy = (raw["routingPolicy"] as? String) ?? "normal"
+            let secAuth = raw["securityWorkAuthorized"] as? Bool == true
+            let warmup = raw["limitWarmupEnabled"] as? Bool
+
+            let usageDict = raw["usage"] as? [String: Any]
+            var windows: [QuotaWindow] = []
+            if let p = quotaNumber(usageDict?["primaryRemainingPercent"]) {
+                let mins = quotaNumber(raw["windowMinutesPrimary"])
+                let dur = mins.map { $0 * 60 } ?? 18_000
+                let label = dur == 18_000 ? "5h" : dur == 604_800 ? "Weekly" : "Primary"
+                windows.append(QuotaWindow(label: label, remaining: p, reset: quotaDate(raw["resetAtPrimary"]), duration: dur))
+            }
+            if let s = quotaNumber(usageDict?["secondaryRemainingPercent"]) {
+                let mins = quotaNumber(raw["windowMinutesSecondary"])
+                let dur = mins.map { $0 * 60 } ?? 604_800
+                let label = dur == 604_800 ? "Weekly" : dur == 18_000 ? "5h" : "Secondary"
+                windows.append(QuotaWindow(label: label, remaining: s, reset: quotaDate(raw["resetAtSecondary"]), duration: dur))
+            }
+            if let m = quotaNumber(usageDict?["monthlyRemainingPercent"]) {
+                let mins = quotaNumber(raw["windowMinutesMonthly"])
+                windows.append(QuotaWindow(label: "Monthly", remaining: m, reset: quotaDate(raw["resetAtMonthly"]), duration: mins.map { $0 * 60 }))
+            }
+            let creditCount = quotaInt(raw["availableResetCredits"])
+            let creditExpiry = quotaDate(raw["resetCreditNearestExpiresAt"])
+            var resetOptions: [QuotaResetOption] = []
+            if let c = creditCount, c > 0 {
+                resetOptions.append(QuotaResetOption(
+                    id: "codexlb:\(rawID)",
+                    buttonTitle: c == 1 ? "1 reset" : "\(c) resets",
+                    shortTitle: "Reset Quota",
+                    detailText: "Consumes 1 codex-lb rate-limit reset credit",
+                    remainingCount: c,
+                    expiresAt: creditExpiry,
+                    kind: .codexLBCredit
+                ))
+            }
+            let balance: String? = (raw["creditsUnlimited"] as? Bool == true) ? "Unlimited"
+                : quotaNumber(raw["creditsBalance"]).map { "\($0.formatted()) credits" }
+
+            let accountID = "codexlb:\(config.id):\(rawID)"
+            quotas[accountID] = AccountQuota(
+                windows: windows,
+                plan: plan,
+                balance: balance,
+                resetCredits: creditCount,
+                creditExpiry: creditExpiry,
+                resetOptions: resetOptions
+            )
+
+            let caps = PoolAccountCapabilities(
+                canPauseResume: canWrite,
+                canCycleRouting: canWrite,
+                canEditPriority: false,
+                canEditNote: canWrite,
+                canResetCooldown: false,
+                canRefreshToken: false,
+                canReauth: false,
+                canRemove: false,
+                canToggleWarmup: canWrite,
+                dashboardURL: baseURL
+            )
+            accounts.append(PoolAccount(
+                id: accountID,
+                sourceID: config.id,
+                sourceKind: .codexLB,
+                sourceName: config.name,
+                rawAccountID: rawID,
+                authIndex: nil,
+                accountID: rawID,
+                providerKind: .codex,
+                displayName: display,
+                detailSubtitle: (alias?.isEmpty == false ? email : rawID),
+                note: alias,
+                disabled: disabled,
+                requiresLogin: requiresLogin,
+                inCooldown: quotaExceeded,
+                cooldownCount: 0,
+                state: state,
+                plan: plan,
+                priority: nil,
+                routingPolicy: policy,
+                securityWorkAuthorized: secAuth,
+                limitWarmupEnabled: warmup,
+                quotaPlugin: nil,
+                runtimeRequests: nil,
+                capabilities: caps
+            ))
+        }
+
+        let summaryObj = overview["summary"] as? [String: Any]
+        let metricsObj = summaryObj?["metrics"] as? [String: Any]
+        let costObj = summaryObj?["cost"] as? [String: Any]
+        let trendsObj = overview["trends"] as? [String: Any]
+        let tokenPoints: [(Date, Double)] = (trendsObj?["tokens"] as? [[String: Any]] ?? []).compactMap { pt in
+            guard let d = quotaDate(pt["t"]), let v = quotaNumber(pt["v"]) else { return nil }
+            return (d, v)
+        }
+        let parsedOverview: UsageOverview? = metricsObj.map { m in
+            let reqs = quotaInt(m["requests"]) ?? 0
+            let errRate = quotaNumber(m["errorRate"]) ?? 0
+            let fails = Int((Double(reqs) * errRate / 100.0).rounded())
+            return UsageOverview(
+                totalRequests: reqs,
+                successCount: max(0, reqs - fails),
+                failureCount: fails,
+                canceledCount: 0,
+                totalTokens: quotaInt(m["tokens"]) ?? 0,
+                estimatedCost: quotaNumber(costObj?["totalUsd"]),
+                pricedRequests: reqs,
+                timeline: tokenPoints
+            )
+        }
+        let ver = lock.withLock { serverVersion }
+        let status = ver.map { "codex-lb v\($0)" } ?? "codex-lb"
+
+        return ServerSourceSnapshot(
+            sourceID: config.id,
+            accounts: accounts,
+            quotas: quotas,
+            usageByAccount: [:],
+            overview: parsedOverview,
+            serverVersion: ver,
+            statusSummary: status
+        )
+    }
+
+    func pauseOrReactivate(_ account: PoolAccount, pause: Bool) async throws {
+        try await ensureAuthenticated()
+        let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
+        let action = pause ? "pause" : "reactivate"
+        _ = try await requestJSON(path: "/api/accounts/\(encoded)/\(action)", method: "POST")
+    }
+
+    func updateRoutingPolicy(_ account: PoolAccount, policy: String) async throws {
+        try await ensureAuthenticated()
+        let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
+        _ = try await requestJSON(path: "/api/accounts/\(encoded)/routing-policy", method: "PUT", body: ["routingPolicy": policy])
+    }
+
+    func updateAlias(_ account: PoolAccount, alias: String) async throws {
+        try await ensureAuthenticated()
+        let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
+        let val: Any = alias.isEmpty ? NSNull() : alias
+        _ = try await requestJSON(path: "/api/accounts/\(encoded)/alias", method: "PUT", body: ["alias": val])
+    }
+
+    func setLimitWarmup(_ account: PoolAccount, enabled: Bool) async throws {
+        try await ensureAuthenticated()
+        let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
+        _ = try await requestJSON(path: "/api/accounts/\(encoded)/limit-warmup", method: "PUT", body: ["enabled": enabled])
+    }
+
+    func consumeResetCredit(_ account: PoolAccount, redeemRequestID: String) async throws -> String {
+        try await ensureAuthenticated()
+        let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
+        let res = try await requestJSON(
+            path: "/api/accounts/\(encoded)/rate-limit-reset-credits/consume",
+            method: "POST",
+            body: ["redeemRequestId": redeemRequestID]
+        )
+        if let n = quotaInt(res["windowsReset"] ?? res["windows_reset"]) {
+            return n == 1 ? "Reset 1 quota window." : "Reset \(n) quota windows."
+        }
+        return "Reset credit redeemed."
+    }
+
+    private func requestJSON(path: String, method: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+        guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else { throw SourceError.invalidURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, resp) = try await session.data(for: req)
+        let http = resp as? HTTPURLResponse
+        let code = http?.statusCode ?? 0
+        if let v = http?.value(forHTTPHeaderField: "X-App-Version"), !v.isEmpty {
+            lock.withLock { serverVersion = v }
+        }
+        if code == 401 {
+            resetAuth()
+            throw SourceError.loginRequired(config.name)
+        }
+        guard (200..<300).contains(code) else {
+            throw SourceError.server(code, String((String(data: data, encoding: .utf8) ?? "").prefix(160)))
+        }
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw SourceError.invalidResponse("Expected JSON object")
+        }
+        return json
+    }
+}

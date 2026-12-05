@@ -1,0 +1,1919 @@
+import AppKit
+import Carbon
+import Combine
+import Foundation
+import SwiftUI
+import UserNotifications
+
+// MARK: - Visual Style (matching CLIProxyAPI-Statusbar & codex-lb-statusbar)
+
+private enum VisualStyle {
+    static let menuWidth: CGFloat = 388
+    static let horizontalInset: CGFloat = 12
+    static let contentWidth: CGFloat = menuWidth - horizontalInset * 2
+    static let cardPadding: CGFloat = 12
+    static let cardRadius: CGFloat = 10
+    static let accountCardHeight: CGFloat = 158
+    static let usageCardHeight: CGFloat = 132
+
+    static let green = NSColor(srgbRed: 0.16, green: 0.78, blue: 0.36, alpha: 1)
+    static let amber = NSColor(srgbRed: 0.98, green: 0.62, blue: 0.12, alpha: 1)
+    static let red = NSColor(srgbRed: 0.94, green: 0.30, blue: 0.28, alpha: 1)
+    static let blue = NSColor(srgbRed: 0.14, green: 0.56, blue: 1.0, alpha: 1)
+
+    static let textPrimary = NSColor.labelColor
+    static let textSecondary = NSColor.secondaryLabelColor
+    static let textMuted = NSColor.tertiaryLabelColor
+
+    static var cardBackground: NSColor {
+        NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(white: 1, alpha: 0.06)
+                : NSColor(white: 0, alpha: 0.04)
+        }
+    }
+
+    static var border: NSColor {
+        NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(white: 1, alpha: 0.12)
+                : NSColor(white: 0, alpha: 0.10)
+        }
+    }
+
+    static var trackBackground: NSColor {
+        NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(white: 1, alpha: 0.12)
+                : NSColor(white: 0, alpha: 0.10)
+        }
+    }
+
+    static var labelWash: NSColor {
+        NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(white: 1, alpha: 0.10)
+                : NSColor(white: 0, alpha: 0.07)
+        }
+    }
+}
+
+private extension NSColor {
+    var resolvedCG: CGColor {
+        var out = cgColor
+        NSAppearance.currentDrawing().performAsCurrentDrawingAppearance {
+            out = self.cgColor
+        }
+        return out
+    }
+}
+
+private extension NSView {
+    static func spacer() -> NSView {
+        let v = NSView()
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return v
+    }
+}
+
+private func quotaColor(_ remaining: Double) -> NSColor {
+    if remaining >= 70 { return VisualStyle.green }
+    if remaining >= 30 { return VisualStyle.amber }
+    return VisualStyle.red
+}
+
+private func menuBarInk() -> NSColor {
+    NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .white : .black
+}
+
+private func makeLabel(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular, color: NSColor = VisualStyle.textPrimary) -> NSTextField {
+    let field = NSTextField(labelWithString: text)
+    field.font = .systemFont(ofSize: size, weight: weight)
+    field.textColor = color
+    field.lineBreakMode = .byTruncatingTail
+    field.translatesAutoresizingMaskIntoConstraints = false
+    return field
+}
+
+private func compactNumber(_ value: Int) -> String {
+    let d = Double(value)
+    if d >= 1_000_000_000 { return String(format: "%.1fB", d / 1_000_000_000) }
+    if d >= 1_000_000 { return String(format: "%.1fM", d / 1_000_000) }
+    if d >= 10_000 { return String(format: "%.1fK", d / 1_000) }
+    return value.formatted()
+}
+
+private func currencyText(_ value: Double) -> String {
+    let f = NumberFormatter()
+    f.numberStyle = .currency
+    f.currencyCode = "USD"
+    f.maximumFractionDigits = value >= 100 ? 2 : 4
+    return f.string(from: NSNumber(value: value)) ?? String(format: "$%.2f", value)
+}
+
+// MARK: - Official Provider SVG Icons
+
+private func providerTint(_ kind: ProviderKind) -> NSColor {
+    switch kind {
+    case .claude: return NSColor(srgbRed: 0xD9 / 255.0, green: 0x77 / 255.0, blue: 0x57 / 255.0, alpha: 1)
+    case .gemini: return NSColor(srgbRed: 0x31 / 255.0, green: 0x86 / 255.0, blue: 0xFF / 255.0, alpha: 1)
+    case .qwen: return NSColor(srgbRed: 0x61 / 255.0, green: 0x5C / 255.0, blue: 0xED / 255.0, alpha: 1)
+    case .kimi: return NSColor(srgbRed: 0x17 / 255.0, green: 0x83 / 255.0, blue: 0xFF / 255.0, alpha: 1)
+    case .codex, .copilot, .grok, .antigravity, .other: return NSColor.labelColor
+    }
+}
+
+private func providerHasBrandColor(_ kind: ProviderKind) -> Bool {
+    switch kind {
+    case .claude, .gemini, .qwen, .kimi: return true
+    case .codex, .copilot, .grok, .antigravity, .other: return false
+    }
+}
+
+private func menuBarProviderColor(_ kind: ProviderKind, mode: MeterColors) -> NSColor {
+    guard mode == .full, providerHasBrandColor(kind) else { return menuBarInk() }
+    return providerTint(kind)
+}
+
+private enum OfficialProviderSVG {
+    static func paths(for kind: ProviderKind) -> [String]? {
+        switch kind {
+        case .claude:
+            return ["M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"]
+        case .codex:
+            return ["M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"]
+        case .copilot:
+            return ["M19.245 5.364c1.322 1.36 1.877 3.216 2.11 5.817.622 0 1.2.135 1.592.654l.73.964c.21.278.323.61.323.955v2.62c0 .339-.173.669-.453.868C20.239 19.602 16.157 21.5 12 21.5c-4.6 0-9.205-2.583-11.547-4.258-.28-.2-.452-.53-.453-.868v-2.62c0-.345.113-.679.321-.956l.73-.963c.392-.517.974-.654 1.593-.654l.029-.297c.25-2.446.81-4.213 2.082-5.52 2.461-2.54 5.71-2.851 7.146-2.864h.198c1.436.013 4.685.323 7.146 2.864zm-7.244 4.328c-.284 0-.613.016-.962.05-.123.447-.305.85-.57 1.108-1.05 1.023-2.316 1.18-2.994 1.18-.638 0-1.306-.13-1.851-.464-.516.165-1.012.403-1.044.996a65.882 65.882 0 00-.063 2.884l-.002.48c-.002.563-.005 1.126-.013 1.69.002.326.204.63.51.765 2.482 1.102 4.83 1.657 6.99 1.657 2.156 0 4.504-.555 6.985-1.657a.854.854 0 00.51-.766c.03-1.682.006-3.372-.076-5.053-.031-.596-.528-.83-1.046-.996-.546.333-1.212.464-1.85.464-.677 0-1.942-.157-2.993-1.18-.266-.258-.447-.661-.57-1.108-.32-.032-.64-.049-.96-.05zm-2.525 4.013c.539 0 .976.426.976.95v1.753c0 .525-.437.95-.976.95a.964.964 0 01-.976-.95v-1.752c0-.525.437-.951.976-.951zm5 0c.539 0 .976.426.976.95v1.753c0 .525-.437.95-.976.95a.964.964 0 01-.976-.95v-1.752c0-.525.437-.951.976-.951zM7.635 5.087c-1.05.102-1.935.438-2.385.906-.975 1.037-.765 3.668-.21 4.224.405.394 1.17.657 1.995.657h.09c.649-.013 1.785-.176 2.73-1.11.435-.41.705-1.433.675-2.47-.03-.834-.27-1.52-.63-1.813-.39-.336-1.275-.482-2.265-.394zm6.465.394c-.36.292-.6.98-.63 1.813-.03 1.037.24 2.06.675 2.47.968.957 2.136 1.104 2.776 1.11h.044c.825 0 1.59-.263 1.995-.657.555-.556.765-3.187-.21-4.224-.45-.468-1.335-.804-2.385-.906-.99-.088-1.875.058-2.265.394zM12 7.615c-.24 0-.525.015-.84.044.03.16.045.336.06.526l-.001.159a2.94 2.94 0 01-.014.25c.225-.022.425-.027.612-.028h.366c.187 0 .387.006.612.028-.015-.146-.015-.277-.015-.409.015-.19.03-.365.06-.526a9.29 9.29 0 00-.84-.044z"]
+        case .gemini:
+            return ["M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z"]
+        case .antigravity:
+            return ["M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"]
+        case .grok:
+            return ["M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815"]
+        case .qwen:
+            return ["M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z"]
+        case .kimi:
+            return [
+                "M21.846 0a1.923 1.923 0 110 3.846H20.15a.226.226 0 01-.227-.226V1.923C19.923.861 20.784 0 21.846 0z",
+                "M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.82c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.77c0 .128.083.23.186.23h2.69c.103 0 .186-.102.186-.23v-3.25c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.06c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z",
+            ]
+        case .other:
+            return nil
+        }
+    }
+
+    private static var cache: [ProviderKind: CGPath] = [:]
+
+    @MainActor
+    static func cgPath(for kind: ProviderKind) -> CGPath? {
+        if let existing = cache[kind] { return existing }
+        guard let dList = paths(for: kind) else { return nil }
+        let combined = CGMutablePath()
+        for d in dList { parseSVGPath(d, into: combined) }
+        cache[kind] = combined
+        return combined
+    }
+
+    private static func parseSVGPath(_ d: String, into path: CGMutablePath) {
+        let chars = Array(d.utf8)
+        let count = chars.count
+        var i = 0
+        func skip() {
+            while i < count && (chars[i] == 0x20 || chars[i] == 0x09 || chars[i] == 0x0A || chars[i] == 0x0D || chars[i] == 0x2C) { i += 1 }
+        }
+        func isLetter(_ c: UInt8) -> Bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+        func readFlag() -> Bool? {
+            skip(); guard i < count else { return nil }
+            if chars[i] == 48 { i += 1; return false }
+            if chars[i] == 49 { i += 1; return true }
+            return nil
+        }
+        func readNumber() -> CGFloat? {
+            skip(); guard i < count else { return nil }
+            let start = i
+            if chars[i] == 43 || chars[i] == 45 { i += 1 }
+            var digits = false
+            while i < count && chars[i] >= 48 && chars[i] <= 57 { digits = true; i += 1 }
+            if i < count && chars[i] == 46 {
+                i += 1
+                while i < count && chars[i] >= 48 && chars[i] <= 57 { digits = true; i += 1 }
+            }
+            guard digits else { i = start; return nil }
+            if i < count && (chars[i] == 101 || chars[i] == 69) {
+                let expStart = i; i += 1
+                if i < count && (chars[i] == 43 || chars[i] == 45) { i += 1 }
+                var ed = false
+                while i < count && chars[i] >= 48 && chars[i] <= 57 { ed = true; i += 1 }
+                if !ed { i = expStart }
+            }
+            return Double(String(decoding: chars[start..<i], as: UTF8.self)).map { CGFloat($0) }
+        }
+        func addArc(from p0: CGPoint, rx rawRx: CGFloat, ry rawRy: CGFloat, rotationDeg: CGFloat, largeArc: Bool, sweep: Bool, to p1: CGPoint) {
+            if p0 == p1 { return }
+            var rx = abs(rawRx), ry = abs(rawRy)
+            if rx == 0 || ry == 0 { path.addLine(to: p1); return }
+            let phi = rotationDeg * .pi / 180
+            let cosPhi = cos(phi), sinPhi = sin(phi)
+            let dx2 = (p0.x - p1.x) / 2, dy2 = (p0.y - p1.y) / 2
+            let x1p = cosPhi * dx2 + sinPhi * dy2, y1p = -sinPhi * dx2 + cosPhi * dy2
+            var rxSq = rx * rx, rySq = ry * ry
+            let lambda = (x1p * x1p) / rxSq + (y1p * y1p) / rySq
+            if lambda > 1 { let s = sqrt(lambda); rx *= s; ry *= s; rxSq = rx * rx; rySq = ry * ry }
+            let num = max(0, rxSq * rySq - rxSq * y1p * y1p - rySq * x1p * x1p)
+            let den = rxSq * y1p * y1p + rySq * x1p * x1p
+            let coef = (largeArc == sweep ? -1.0 : 1.0) * sqrt(den > 0 ? num / den : 0)
+            let cxp = coef * (rx * y1p / ry), cyp = coef * -(ry * x1p / rx)
+            let cx = cosPhi * cxp - sinPhi * cyp + (p0.x + p1.x) / 2
+            let cy = sinPhi * cxp + cosPhi * cyp + (p0.y + p1.y) / 2
+            func angle(_ ux: CGFloat, _ uy: CGFloat, _ vx: CGFloat, _ vy: CGFloat) -> CGFloat {
+                let len = sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy))
+                let ratio = max(-1, min(1, len > 0 ? (ux * vx + uy * vy) / len : 1))
+                return ((ux * vy - uy * vx) < 0 ? -1 : 1) * acos(ratio)
+            }
+            let vx = (x1p - cxp) / rx, vy = (y1p - cyp) / ry
+            let theta1 = angle(1, 0, vx, vy)
+            var dTheta = angle(vx, vy, (-x1p - cxp) / rx, (-y1p - cyp) / ry)
+            if !sweep && dTheta > 0 { dTheta -= 2 * .pi }
+            if sweep && dTheta < 0 { dTheta += 2 * .pi }
+            let segments = max(1, Int(ceil(abs(dTheta) / (.pi / 2))))
+            let delta = dTheta / CGFloat(segments)
+            let alpha = (4.0 / 3.0) * tan(delta / 4.0)
+            var t = theta1
+            for _ in 0..<segments {
+                let t2 = t + delta
+                let c1 = cos(t), s1 = sin(t), c2 = cos(t2), s2 = sin(t2)
+                func mapPt(_ ux: CGFloat, _ uy: CGFloat) -> CGPoint {
+                    CGPoint(x: cx + cosPhi * rx * ux - sinPhi * ry * uy, y: cy + sinPhi * rx * ux + cosPhi * ry * uy)
+                }
+                path.addCurve(to: mapPt(c2, s2), control1: mapPt(c1 - alpha * s1, s1 + alpha * c1), control2: mapPt(c2 + alpha * s2, s2 - alpha * c2))
+                t = t2
+            }
+        }
+        var current = CGPoint.zero, subpathStart = CGPoint.zero, lastControl: CGPoint?, cmd: UInt8 = 0
+        while i < count {
+            skip(); guard i < count else { break }
+            if isLetter(chars[i]) { cmd = chars[i]; i += 1 } else if cmd == 0 { break }
+            switch cmd {
+            case 77, 109:
+                guard let x = readNumber(), let y = readNumber() else { return }
+                let next = cmd == 109 ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                path.move(to: next); current = next; subpathStart = next; lastControl = nil
+                cmd = cmd == 109 ? 108 : 76
+            case 76, 108:
+                guard let x = readNumber(), let y = readNumber() else { return }
+                let next = cmd == 108 ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                path.addLine(to: next); current = next; lastControl = nil
+            case 72, 104:
+                guard let x = readNumber() else { return }
+                let next = CGPoint(x: cmd == 104 ? current.x + x : x, y: current.y)
+                path.addLine(to: next); current = next; lastControl = nil
+            case 86, 118:
+                guard let y = readNumber() else { return }
+                let next = CGPoint(x: current.x, y: cmd == 118 ? current.y + y : y)
+                path.addLine(to: next); current = next; lastControl = nil
+            case 67, 99:
+                guard let x1 = readNumber(), let y1 = readNumber(), let x2 = readNumber(), let y2 = readNumber(), let x = readNumber(), let y = readNumber() else { return }
+                let rel = cmd == 99
+                let c1 = rel ? CGPoint(x: current.x + x1, y: current.y + y1) : CGPoint(x: x1, y: y1)
+                let c2 = rel ? CGPoint(x: current.x + x2, y: current.y + y2) : CGPoint(x: x2, y: y2)
+                let end = rel ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                path.addCurve(to: end, control1: c1, control2: c2); current = end; lastControl = c2
+            case 83, 115:
+                guard let x2 = readNumber(), let y2 = readNumber(), let x = readNumber(), let y = readNumber() else { return }
+                let rel = cmd == 115
+                let c1 = lastControl.map { CGPoint(x: 2 * current.x - $0.x, y: 2 * current.y - $0.y) } ?? current
+                let c2 = rel ? CGPoint(x: current.x + x2, y: current.y + y2) : CGPoint(x: x2, y: y2)
+                let end = rel ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                path.addCurve(to: end, control1: c1, control2: c2); current = end; lastControl = c2
+            case 65, 97:
+                guard let rx = readNumber(), let ry = readNumber(), let rot = readNumber(), let la = readFlag(), let sw = readFlag(), let x = readNumber(), let y = readNumber() else { return }
+                let end = cmd == 97 ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                addArc(from: current, rx: rx, ry: ry, rotationDeg: rot, largeArc: la, sweep: sw, to: end)
+                current = end; lastControl = nil
+            case 90, 122:
+                path.closeSubpath(); current = subpathStart; lastControl = nil; cmd = 0
+            default:
+                return
+            }
+        }
+    }
+}
+
+@MainActor
+private func drawProviderIcon(_ kind: ProviderKind, in rect: NSRect, color: NSColor) {
+    guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+    ctx.saveGState()
+    let side = min(rect.width, rect.height)
+    let ox = rect.midX - side / 2, oy = rect.midY - side / 2
+    let s = side / 24.0
+    if let cgPath = OfficialProviderSVG.cgPath(for: kind) {
+        ctx.translateBy(x: ox, y: oy + side)
+        ctx.scaleBy(x: s, y: -s)
+        color.setFill()
+        ctx.addPath(cgPath)
+        ctx.fillPath(using: .evenOdd)
+    } else {
+        ctx.translateBy(x: ox, y: oy)
+        ctx.scaleBy(x: s, y: s)
+        color.setStroke()
+        let p = NSBezierPath()
+        p.move(to: NSPoint(x: 12, y: 20)); p.line(to: NSPoint(x: 20, y: 12))
+        p.line(to: NSPoint(x: 12, y: 4)); p.line(to: NSPoint(x: 4, y: 12)); p.close()
+        p.lineWidth = 2; p.stroke()
+    }
+    ctx.restoreGState()
+}
+
+private final class ProviderIconView: NSView {
+    private let kind: ProviderKind
+    private let tint: NSColor
+    init(kind: ProviderKind, size: CGFloat = 18) {
+        self.kind = kind; self.tint = providerTint(kind)
+        super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        translatesAutoresizingMaskIntoConstraints = false
+        toolTip = kind.displayName
+        NSLayoutConstraint.activate([widthAnchor.constraint(equalToConstant: size), heightAnchor.constraint(equalToConstant: size)])
+    }
+    override func draw(_ dirtyRect: NSRect) { drawProviderIcon(kind, in: bounds, color: tint) }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
+// MARK: - Reusable Controls (Pills, Tracks, Chips, Reset Buttons)
+
+private final class PlanPillView: NSView {
+    init(text: String, tint: NSColor) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 4
+        layer?.backgroundColor = tint.withAlphaComponent(0.16).resolvedCG
+        let label = makeLabel(text, size: 10, weight: .semibold, color: tint)
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 15),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
+private final class HeaderChipButton: NSButton {
+    private var area: NSTrackingArea?
+    init(title: String?, symbolName: String, active: Bool, target: AnyObject, action: Selector) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        isBordered = false
+        setButtonType(.momentaryChange)
+        self.target = target; self.action = action
+        wantsLayer = true; layer?.cornerRadius = 9
+        let color = active ? VisualStyle.blue : VisualStyle.textSecondary
+        image = NSImage(systemSymbolName: symbolName, accessibilityDescription: title ?? symbolName)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
+        contentTintColor = color
+        if let title {
+            imagePosition = .imageLeading; imageHugsTitle = true
+            attributedTitle = NSAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: color])
+        } else {
+            imagePosition = .imageOnly; self.title = ""
+        }
+        heightAnchor.constraint(equalToConstant: 18).isActive = true
+    }
+    override var intrinsicContentSize: NSSize { NSSize(width: super.intrinsicContentSize.width + 10, height: 18) }
+    override func resetCursorRects() { super.resetCursorRects(); addCursorRect(bounds, cursor: .pointingHand) }
+    override func updateTrackingAreas() {
+        if let area { removeTrackingArea(area) }
+        area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        if let area { addTrackingArea(area) }
+        super.updateTrackingAreas()
+    }
+    override func mouseEntered(with event: NSEvent) { layer?.backgroundColor = VisualStyle.labelWash.resolvedCG }
+    override func mouseExited(with event: NSEvent) { layer?.backgroundColor = nil }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
+private final class BadgeView: NSButton {
+    enum Tone {
+        case active, neutral, warning, danger, preserve
+        var text: NSColor {
+            switch self {
+            case .active: return VisualStyle.green
+            case .neutral: return VisualStyle.textSecondary
+            case .warning: return VisualStyle.amber
+            case .danger: return VisualStyle.red
+            case .preserve: return VisualStyle.blue
+            }
+        }
+        var bg: NSColor { text.withAlphaComponent(self == .neutral ? 0.14 : 0.16) }
+        var border: NSColor { text.withAlphaComponent(0.32) }
+    }
+
+    let accountId: String?
+    let currentValue: String?
+    private let tone: Tone
+    private var area: NSTrackingArea?
+
+    init(text: String, tone: Tone, dot: Bool = false, symbolName: String? = nil, accountId: String? = nil, currentValue: String? = nil, target: AnyObject? = nil, action: Selector? = nil, enabled: Bool = false, busy: Bool = false) {
+        self.accountId = accountId; self.currentValue = currentValue; self.tone = tone
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        isBordered = false; setButtonType(.momentaryChange)
+        self.target = target; self.action = action; isEnabled = enabled
+        wantsLayer = true; layer?.cornerRadius = 11; layer?.borderWidth = 1
+        layer?.borderColor = tone.border.resolvedCG; layer?.backgroundColor = tone.bg.resolvedCG
+        alphaValue = busy ? 0.55 : 1
+        let display = dot ? "● \(text)" : text
+        if let symbolName {
+            image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold))
+            imagePosition = .imageLeading; imageHugsTitle = true; contentTintColor = tone.text
+        }
+        attributedTitle = NSAttributedString(string: display, attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: tone.text])
+        heightAnchor.constraint(equalToConstant: 22).isActive = true
+    }
+    override var intrinsicContentSize: NSSize { NSSize(width: super.intrinsicContentSize.width + 16, height: 22) }
+    override func resetCursorRects() { super.resetCursorRects(); if isEnabled { addCursorRect(bounds, cursor: .pointingHand) } }
+    override func updateTrackingAreas() {
+        if let area { removeTrackingArea(area) }
+        area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        if let area { addTrackingArea(area) }
+        super.updateTrackingAreas()
+    }
+    override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
+        layer?.backgroundColor = tone.text.withAlphaComponent(0.24).resolvedCG
+    }
+    override func mouseExited(with event: NSEvent) {
+        layer?.backgroundColor = tone.bg.resolvedCG
+    }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
+private final class ResetCreditButton: NSButton {
+    let accountId: String
+    let resetOption: QuotaResetOption
+    private var area: NSTrackingArea?
+
+    init(option: QuotaResetOption, accountId: String, target: AnyObject?, action: Selector?, enabled: Bool, busy: Bool) {
+        self.accountId = accountId; self.resetOption = option
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        isBordered = false; setButtonType(.momentaryChange)
+        self.target = target; self.action = action; isEnabled = enabled
+        alphaValue = busy ? 0.55 : 1
+        wantsLayer = true; layer?.cornerRadius = 9
+        let color = enabled ? VisualStyle.blue : VisualStyle.textMuted
+        image = NSImage(systemSymbolName: "arrow.counterclockwise", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold))
+        imagePosition = .imageLeading; imageHugsTitle = true; contentTintColor = color
+        let titleText = busy ? "Resetting..." : option.buttonTitle
+        attributedTitle = NSAttributedString(string: titleText, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: color,
+        ])
+        heightAnchor.constraint(equalToConstant: 18).isActive = true
+    }
+    override var intrinsicContentSize: NSSize { NSSize(width: super.intrinsicContentSize.width + 12, height: 18) }
+    override func resetCursorRects() { super.resetCursorRects(); if isEnabled { addCursorRect(bounds, cursor: .pointingHand) } }
+    override func updateTrackingAreas() {
+        if let area { removeTrackingArea(area) }
+        area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        if let area { addTrackingArea(area) }
+        super.updateTrackingAreas()
+    }
+    override func mouseEntered(with event: NSEvent) { guard isEnabled else { return }; layer?.backgroundColor = VisualStyle.blue.withAlphaComponent(0.16).resolvedCG }
+    override func mouseExited(with event: NSEvent) { layer?.backgroundColor = nil }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
+private final class QuotaTrack: NSView {
+    private let percent: Double?
+    private let expected: Double?
+    init(percent: Double?, expected: Double?) {
+        self.percent = percent; self.expected = expected
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        VisualStyle.trackBackground.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3).fill()
+        if let percent, percent > 0 {
+            quotaColor(percent).setFill()
+            let fill = NSRect(x: 0, y: 0, width: max(6, bounds.width * CGFloat(min(100, percent)) / 100), height: bounds.height)
+            NSBezierPath(roundedRect: fill, xRadius: 3, yRadius: 3).fill()
+        }
+        if let expected {
+            VisualStyle.textPrimary.withAlphaComponent(0.6).setFill()
+            NSRect(x: min(bounds.width - 1, bounds.width * CGFloat(expected) / 100), y: 0, width: 1, height: bounds.height).fill()
+        }
+    }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
+// MARK: - Menu Bar Drawing
+
+private struct StatusBarAccountCell {
+    let accountId: String
+    let value: Double?
+    let windows: [Double?]
+    let label: String?
+    let bottleneckLabel: String?
+}
+
+private struct StatusBarProviderGroup {
+    let provider: ProviderKind?
+    let cells: [StatusBarAccountCell]
+}
+
+private enum AccountMeterMetrics {
+    static let barWidth: CGFloat = 44
+    static let barHeight: CGFloat = 5
+    static let iconSize: CGFloat = 13
+    static let iconGap: CGFloat = 5
+    static let percentGap: CGFloat = 3
+    static let intraGroupGap: CGFloat = 8
+    static let dividerGap: CGFloat = 6
+    static let dividerWidth: CGFloat = 1
+    static let percentFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+    static let labelFont = NSFont.systemFont(ofSize: 9, weight: .semibold)
+    static let windowTagFont = NSFont.systemFont(ofSize: 7.5, weight: .semibold)
+
+    static func labelWidth(_ text: String) -> CGFloat {
+        ceil((text as NSString).size(withAttributes: [.font: labelFont]).width)
+    }
+
+    static func percentColumnWidth(for cell: StatusBarAccountCell) -> CGFloat {
+        guard let v = cell.value else { return 0 }
+        let pw = ceil((formatQuotaPercent(v) as NSString).size(withAttributes: [.font: percentFont]).width)
+        if let tag = cell.bottleneckLabel {
+            let tw = ceil((tag as NSString).size(withAttributes: [.font: windowTagFont]).width)
+            return max(pw, tw)
+        }
+        return pw
+    }
+
+    static func cellWidth(for cell: StatusBarAccountCell, includeLabel: Bool) -> CGFloat {
+        let p = percentColumnWidth(for: cell)
+        return barWidth + (p > 0 ? percentGap + p : 0)
+    }
+
+    static func groupedLayout(groups: [StatusBarProviderGroup], overflow: Int, includeLabel: Bool) -> (width: CGFloat, hitRanges: [(range: Range<CGFloat>, accountId: String)]) {
+        var x: CGFloat = 0
+        var hits: [(Range<CGFloat>, String)] = []
+        for (gi, group) in groups.enumerated() {
+            if gi > 0 { x += dividerGap + dividerWidth + dividerGap }
+            if group.provider != nil { x += iconSize + iconGap }
+            for (ci, cell) in group.cells.enumerated() {
+                if ci > 0 { x += intraGroupGap }
+                let w = cellWidth(for: cell, includeLabel: includeLabel)
+                if !cell.accountId.isEmpty { hits.append((x..<(x + w), cell.accountId)) }
+                x += w
+            }
+        }
+        if overflow > 0 {
+            let extra = ceil(("+\(overflow)" as NSString).size(withAttributes: [.font: labelFont]).width)
+            x += 5 + extra
+        }
+        return (x, hits)
+    }
+}
+
+@MainActor
+private func renderStatusBarImage(
+    groups: [StatusBarProviderGroup],
+    meterValues: [Double?],
+    meterStyle: MeterStyle,
+    colorMode: MeterColors,
+    overflowCount: Int
+) -> NSImage? {
+    let perAccount = meterStyle == .accounts || meterStyle == .named
+    let includeLabel = meterStyle == .named
+    let height: CGFloat = 20
+
+    let width: CGFloat
+    if perAccount {
+        width = AccountMeterMetrics.groupedLayout(groups: groups, overflow: overflowCount, includeLabel: includeLabel).width
+    } else {
+        let bars = max(1, meterValues.count)
+        let pctW: CGFloat = meterStyle == .percent ? 28 : 0
+        width = CGFloat(bars) * 28 + CGFloat(max(0, bars - 1)) * 4 + (pctW > 0 ? 4 + pctW : 0)
+    }
+    guard width > 0 else { return nil }
+
+    let img = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
+        let ink = menuBarInk()
+        func fillColor(for val: Double) -> NSColor {
+            switch colorMode {
+            case .mono: return ink
+            case .warnings: return val < 30 ? VisualStyle.red : (val < 70 ? VisualStyle.amber : ink)
+            case .full, .usage: return quotaColor(val)
+            }
+        }
+        func drawBar(_ r: NSRect, _ v: Double?) {
+            ink.withAlphaComponent(0.24).setFill()
+            NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2).fill()
+            guard let v, v > 0 else { return }
+            var fill = r
+            fill.size.width = max(r.height, r.width * CGFloat(min(100, v)) / 100)
+            fillColor(for: v).setFill()
+            NSBezierPath(roundedRect: fill, xRadius: r.height / 2, yRadius: r.height / 2).fill()
+        }
+
+        if perAccount {
+            var x: CGFloat = 0
+            for (gi, group) in groups.enumerated() {
+                if gi > 0 {
+                    x += AccountMeterMetrics.dividerGap
+                    ink.withAlphaComponent(0.24).setFill()
+                    NSRect(x: x, y: 3, width: AccountMeterMetrics.dividerWidth, height: 14).fill()
+                    x += AccountMeterMetrics.dividerWidth + AccountMeterMetrics.dividerGap
+                }
+                if let kind = group.provider {
+                    let rect = NSRect(x: x, y: (height - AccountMeterMetrics.iconSize) / 2, width: AccountMeterMetrics.iconSize, height: AccountMeterMetrics.iconSize)
+                    drawProviderIcon(kind, in: rect, color: menuBarProviderColor(kind, mode: colorMode))
+                    x += AccountMeterMetrics.iconSize + AccountMeterMetrics.iconGap
+                }
+                for (ci, cell) in group.cells.enumerated() {
+                    if ci > 0 { x += AccountMeterMetrics.intraGroupGap }
+                    let barY: CGFloat = includeLabel ? 2.5 : (height - AccountMeterMetrics.barHeight) / 2
+                    if includeLabel, let lbl = cell.label {
+                        (lbl as NSString).draw(at: NSPoint(x: x, y: 9.5), withAttributes: [.font: AccountMeterMetrics.labelFont, .foregroundColor: ink])
+                    }
+                    let wins = cell.windows.compactMap { $0 }
+                    if wins.count > 1 {
+                        let half = ((AccountMeterMetrics.barWidth - 2) / 2).rounded(.down)
+                        drawBar(NSRect(x: x, y: barY, width: half, height: AccountMeterMetrics.barHeight), wins[0])
+                        drawBar(NSRect(x: x + half + 2, y: barY, width: half, height: AccountMeterMetrics.barHeight), wins[1])
+                    } else {
+                        drawBar(NSRect(x: x, y: barY, width: AccountMeterMetrics.barWidth, height: AccountMeterMetrics.barHeight), cell.value)
+                    }
+                    let colW = AccountMeterMetrics.percentColumnWidth(for: cell)
+                    if let v = cell.value, colW > 0 {
+                        let tx = x + AccountMeterMetrics.barWidth + AccountMeterMetrics.percentGap
+                        let pct = formatQuotaPercent(v) as NSString
+                        let pctSize = pct.size(withAttributes: [.font: AccountMeterMetrics.percentFont])
+                        if let tag = cell.bottleneckLabel {
+                            let t = tag as NSString
+                            let tSize = t.size(withAttributes: [.font: AccountMeterMetrics.windowTagFont])
+                            t.draw(at: NSPoint(x: tx + (colW - tSize.width) / 2, y: 11), withAttributes: [
+                                .font: AccountMeterMetrics.windowTagFont, .foregroundColor: ink.withAlphaComponent(0.72)
+                            ])
+                            pct.draw(at: NSPoint(x: tx + (colW - pctSize.width) / 2, y: 0.5), withAttributes: [
+                                .font: AccountMeterMetrics.percentFont, .foregroundColor: ink
+                            ])
+                        } else {
+                            pct.draw(at: NSPoint(x: tx, y: (height - pctSize.height) / 2), withAttributes: [
+                                .font: AccountMeterMetrics.percentFont, .foregroundColor: ink
+                            ])
+                        }
+                        x = tx + colW
+                    } else {
+                        x += AccountMeterMetrics.barWidth
+                    }
+                }
+            }
+            if overflowCount > 0 {
+                ("+\(overflowCount)" as NSString).draw(at: NSPoint(x: x + 5, y: 4), withAttributes: [
+                    .font: AccountMeterMetrics.labelFont, .foregroundColor: ink.withAlphaComponent(0.7)
+                ])
+            }
+        } else {
+            var x: CGFloat = 0
+            for v in meterValues {
+                drawBar(NSRect(x: x, y: (height - 6) / 2, width: 28, height: 6), v)
+                x += 32
+            }
+            if meterStyle == .percent, let minVal = meterValues.compactMap({ $0 }).min() {
+                let pct = formatQuotaPercent(minVal) as NSString
+                let sz = pct.size(withAttributes: [.font: AccountMeterMetrics.percentFont])
+                pct.draw(at: NSPoint(x: x, y: (height - sz.height) / 2), withAttributes: [
+                    .font: AccountMeterMetrics.percentFont, .foregroundColor: ink
+                ])
+            }
+        }
+        return true
+    }
+    img.isTemplate = (colorMode == .mono)
+    return img
+}
+
+// MARK: - Popover Account Card & Usage Panel
+
+private final class PoolAccountCardView: NSView {
+    static let baseHeight: CGFloat = VisualStyle.accountCardHeight
+    static let extraRowHeight: CGFloat = 38
+    let cardHeight: CGFloat
+    private let accountId: String
+    private let contextMenuProvider: (String) -> Void
+
+    override func rightMouseDown(with event: NSEvent) { contextMenuProvider(accountId) }
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) { contextMenuProvider(accountId) }
+        else { super.mouseDown(with: event) }
+    }
+    func openContextMenu() { contextMenuProvider(accountId) }
+
+    init(
+        account: PoolAccount,
+        accountUsage: AccountUsage?,
+        accountQuota: AccountQuota?,
+        quotaStale: Bool,
+        usagePeriod: UsagePeriod,
+        preferences: PoolPreferences,
+        sourceOffline: Bool,
+        isRefreshing: Bool,
+        mutation: AccountMutationKind?,
+        actionTarget: AnyObject,
+        routingAction: Selector,
+        statusAction: Selector,
+        resetAction: Selector,
+        contextMenuProvider: @escaping (String) -> Void
+    ) {
+        let filteredWindows = (accountQuota?.windows ?? []).filter { w in
+            (w.label != "5h" || preferences.showFiveHours)
+                && (w.label != "Weekly" || preferences.showWeekly)
+                && (w.label != "Fable / Mythos" || preferences.showFable)
+        }
+        let thirdWindow = filteredWindows.count > 2 ? filteredWindows[2] : nil
+        let resetOptions = account.disabled ? [] : (accountQuota?.resetOptions ?? [])
+        self.cardHeight = Self.baseHeight + (thirdWindow == nil ? 0 : Self.extraRowHeight)
+        self.accountId = account.id
+        self.contextMenuProvider = contextMenuProvider
+        super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.contentWidth, height: cardHeight))
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.backgroundColor = VisualStyle.cardBackground.resolvedCG
+        layer?.borderColor = VisualStyle.border.resolvedCG
+        layer?.borderWidth = 1
+        layer?.cornerRadius = VisualStyle.cardRadius
+        if sourceOffline { alphaValue = 0.7 }
+
+        let controlsBusy = mutation != nil
+        let icon = ProviderIconView(kind: account.providerKind, size: 18)
+        let title = makeLabel(account.displayName, size: 13, weight: .semibold)
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let planName = accountQuota?.plan ?? account.plan
+        let subtitle = makeLabel(account.detailSubtitle, size: 11, color: VisualStyle.textMuted)
+        subtitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let subtitleRow: NSView
+        if let planName {
+            let pill = PlanPillView(text: planName, tint: providerTint(account.providerKind))
+            let row = NSStackView(views: [pill, subtitle])
+            row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 6
+            row.translatesAutoresizingMaskIntoConstraints = false
+            subtitleRow = row
+        } else {
+            subtitleRow = subtitle
+        }
+        let identity = NSStackView(views: [title, subtitleRow])
+        identity.orientation = .vertical; identity.alignment = .leading; identity.spacing = 3
+        identity.translatesAutoresizingMaskIntoConstraints = false
+
+        var topViews: [NSView] = [icon, identity]
+
+        if account.securityWorkAuthorized {
+            let shield = NSImageView()
+            shield.image = NSImage(systemSymbolName: "checkmark.shield", accessibilityDescription: "Verified")?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
+            shield.contentTintColor = VisualStyle.green
+            shield.translatesAutoresizingMaskIntoConstraints = false
+            topViews.append(shield)
+        }
+
+        if let rp = account.routingPresentation {
+            let tone: BadgeView.Tone = rp.tone == .burnFirst ? .warning : (rp.tone == .preserve ? .preserve : .neutral)
+            let routingBtn = BadgeView(
+                text: mutation == .routing ? "Updating..." : rp.label,
+                tone: tone,
+                symbolName: mutation == .routing ? "arrow.triangle.2.circlepath" : rp.symbolName,
+                accountId: account.id,
+                target: (!sourceOffline && !controlsBusy && account.capabilities.canCycleRouting) ? actionTarget : nil,
+                action: (!sourceOffline && !controlsBusy && account.capabilities.canCycleRouting) ? routingAction : nil,
+                enabled: !sourceOffline && !controlsBusy && account.capabilities.canCycleRouting,
+                busy: mutation == .routing
+            )
+            topViews.append(routingBtn)
+        }
+
+        let (statusText, statusTone, statusDot, statusSym, statusKind): (String, BadgeView.Tone, Bool, String?, String?) = {
+            if mutation == .status || mutation == .cooldown || mutation == .refresh {
+                return ("Updating...", .neutral, false, "arrow.triangle.2.circlepath", nil)
+            }
+            if mutation == .reauth { return ("Signing in...", .warning, false, "arrow.triangle.2.circlepath", nil) }
+            switch account.state {
+            case .paused: return ("Paused", .neutral, false, nil, account.capabilities.canPauseResume ? "resume" : nil)
+            case .reauthRequired: return ("Re-auth", .danger, false, "person.badge.key", account.capabilities.canReauth ? "reauth" : nil)
+            case .cooling: return ("Cooling", .warning, false, "clock.arrow.circlepath", account.capabilities.canResetCooldown ? "cooldown" : nil)
+            case .quotaExceeded: return ("Quota exceeded", .danger, false, nil, account.capabilities.canPauseResume ? "pause" : nil)
+            case .available: return ("Active", .active, true, nil, account.capabilities.canPauseResume ? "pause" : nil)
+            case .unavailable: return ("Unavailable", .danger, false, nil, nil)
+            case .unknown: return ("Unknown", .warning, false, nil, nil)
+            }
+        }()
+        let statusBtn = BadgeView(
+            text: statusText, tone: statusTone, dot: statusDot, symbolName: statusSym,
+            accountId: account.id, currentValue: statusKind,
+            target: (!sourceOffline && !controlsBusy && statusKind != nil) ? actionTarget : nil,
+            action: (!sourceOffline && !controlsBusy && statusKind != nil) ? statusAction : nil,
+            enabled: !sourceOffline && !controlsBusy && statusKind != nil,
+            busy: mutation == .status || mutation == .reauth
+        )
+        topViews.append(statusBtn)
+
+        let topRow = NSStackView(views: topViews)
+        topRow.orientation = .horizontal; topRow.alignment = .centerY; topRow.spacing = 6
+        topRow.setCustomSpacing(8, after: icon)
+        topRow.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(topRow)
+
+        func column(_ name: String, value text: String, percent: Double?, reset: Date?, pace: (expected: Double, text: String)?, note: String? = nil) -> NSView {
+            let val = makeLabel(text, size: 12, weight: .semibold, color: percent.map(quotaColor) ?? VisualStyle.textPrimary)
+            val.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+            let header = NSStackView(views: [makeLabel(name, size: 12, weight: .medium, color: VisualStyle.textSecondary), NSView.spacer(), val])
+            header.orientation = .horizontal; header.translatesAutoresizingMaskIntoConstraints = false
+            let track = QuotaTrack(percent: percent, expected: pace?.expected)
+            let resetLabel = reset.map { $0 > Date() ? "Resets in \(shortDuration($0.timeIntervalSinceNow))" : "Reset due" }
+            let detail = makeLabel(resetLabel ?? note ?? "", size: 10, color: VisualStyle.textMuted)
+            let paceLabel = makeLabel(pace?.text ?? "", size: 10, color: VisualStyle.textMuted)
+            let col = NSStackView(views: [header, track, detail, paceLabel])
+            col.orientation = .vertical; col.alignment = .leading; col.spacing = 2
+            col.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                header.widthAnchor.constraint(equalTo: col.widthAnchor),
+                track.widthAnchor.constraint(equalTo: col.widthAnchor),
+                track.heightAnchor.constraint(equalToConstant: 6),
+            ])
+            return col
+        }
+
+        var columns = filteredWindows.prefix(2).map { w in
+            column(w.label, value: w.remaining.map { "\(Int($0.rounded()))%" } ?? "—", percent: w.remaining, reset: w.reset, pace: w.pace())
+        }
+        if columns.count < 2 {
+            let count = accountUsage?.requests ?? account.runtimeRequests
+            if let count {
+                columns.append(column("Requests", value: compactNumber(count), percent: nil, reset: nil, pace: nil, note: usagePeriod.rawValue))
+            } else if columns.isEmpty {
+                columns.append(column("Quota", value: "—", percent: nil, reset: nil, pace: nil, note: account.disabled ? "Paused" : "Unavailable"))
+            }
+        }
+        let quotaStack = NSStackView(views: columns)
+        quotaStack.orientation = .horizontal; quotaStack.alignment = .top
+        quotaStack.distribution = .fillEqually; quotaStack.spacing = 16
+        quotaStack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(quotaStack)
+
+        var thirdRowView: NSView? = nil
+        if let thirdWindow {
+            let pct = thirdWindow.remaining.map { "\(Int($0.rounded()))%" } ?? "—"
+            let val = makeLabel(pct, size: 11.5, weight: .semibold, color: thirdWindow.remaining.map(quotaColor) ?? VisualStyle.textPrimary)
+            val.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+            let resetText = thirdWindow.reset.map { $0 > Date() ? "Resets in \(shortDuration($0.timeIntervalSinceNow))" : "Reset due" } ?? ""
+            let header = NSStackView(views: [
+                makeLabel(thirdWindow.label, size: 11.5, weight: .medium, color: VisualStyle.textSecondary),
+                makeLabel(resetText, size: 10, color: VisualStyle.textMuted),
+                NSView.spacer(),
+                val,
+            ])
+            header.orientation = .horizontal; header.alignment = .centerY; header.spacing = 6
+            header.translatesAutoresizingMaskIntoConstraints = false
+            let track = QuotaTrack(percent: thirdWindow.remaining, expected: thirdWindow.pace()?.expected)
+            let stack = NSStackView(views: [header, track])
+            stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 4
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                header.widthAnchor.constraint(equalTo: stack.widthAnchor),
+                track.widthAnchor.constraint(equalTo: stack.widthAnchor),
+                track.heightAnchor.constraint(equalToConstant: 6),
+            ])
+            addSubview(stack)
+            thirdRowView = stack
+        }
+
+        let divider = NSView()
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        divider.wantsLayer = true; divider.layer?.backgroundColor = VisualStyle.border.resolvedCG
+        addSubview(divider)
+
+        let requestInfo = accountUsage.map { "\(compactNumber($0.requests)) req · \(compactNumber($0.tokens)) tokens" }
+        let rightLabelText: String = {
+            if quotaStale { return "Stale quota" }
+            let parts = [account.providerKind.displayName, planName, account.sourceKind == .direct ? "Direct" : account.sourceName]
+                .compactMap { $0 }.filter { !$0.isEmpty }
+            return parts.joined(separator: " · ")
+        }()
+
+        var footerViews: [NSView] = []
+        let footerLeadingOffset: CGFloat
+        if !resetOptions.isEmpty {
+            let canReset = !sourceOffline && !controlsBusy && !isRefreshing
+            for option in resetOptions {
+                let btn = ResetCreditButton(
+                    option: option, accountId: account.id,
+                    target: canReset ? actionTarget : nil,
+                    action: canReset ? resetAction : nil,
+                    enabled: canReset, busy: mutation == .resetCredit
+                )
+                var tips = [option.shortTitle, option.detailText]
+                if let exp = option.expiresAt {
+                    let df = DateFormatter(); df.dateFormat = "MMM d"
+                    tips.append("Expires \(df.string(from: exp))")
+                }
+                if let requestInfo { tips.append(requestInfo) }
+                btn.toolTip = tips.joined(separator: " · ")
+                footerViews.append(btn)
+            }
+            footerLeadingOffset = -5
+        } else {
+            let leftText = [requestInfo, accountQuota?.balance].compactMap { $0 }.joined(separator: " · ")
+            footerViews.append(makeLabel(leftText.isEmpty ? account.sourceName : leftText, size: 11, color: VisualStyle.textMuted))
+            footerLeadingOffset = 0
+        }
+        footerViews.append(NSView.spacer())
+        let rightLbl = makeLabel(rightLabelText, size: 11, color: VisualStyle.textMuted)
+        if let requestInfo, !resetOptions.isEmpty { rightLbl.toolTip = requestInfo }
+        footerViews.append(rightLbl)
+
+        let footer = NSStackView(views: footerViews)
+        footer.orientation = .horizontal; footer.alignment = .centerY; footer.spacing = 4
+        footer.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(footer)
+
+        let pad = VisualStyle.cardPadding
+        var constraints: [NSLayoutConstraint] = [
+            widthAnchor.constraint(equalToConstant: VisualStyle.contentWidth),
+            heightAnchor.constraint(equalToConstant: cardHeight),
+            topRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+            topRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+            topRow.topAnchor.constraint(equalTo: topAnchor, constant: pad),
+            quotaStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+            quotaStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+            quotaStack.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 14),
+            divider.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+            divider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+            divider.heightAnchor.constraint(equalToConstant: 1),
+            divider.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -8),
+            footer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad + footerLeadingOffset),
+            footer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+            footer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            footer.heightAnchor.constraint(equalToConstant: 18),
+        ]
+        if let thirdRowView {
+            constraints.append(contentsOf: [
+                thirdRowView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+                thirdRowView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+                thirdRowView.topAnchor.constraint(equalTo: quotaStack.bottomAnchor, constant: 8),
+            ])
+        }
+        NSLayoutConstraint.activate(constraints)
+    }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
+private final class UsageGraphView: NSView {
+    private let points: [Double]
+    private let style: UsageChartStyle
+    init(points: [Double], style: UsageChartStyle) {
+        self.points = points; self.style = style
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        let maxV = max(points.max() ?? 0, 1)
+        let padY: CGFloat = 6
+        let h = max(1, bounds.height - padY * 2)
+        guard points.count >= 2 else { return }
+        if style == .bar {
+            let step = bounds.width / CGFloat(points.count)
+            VisualStyle.blue.withAlphaComponent(0.75).setFill()
+            for (i, v) in points.enumerated() {
+                let bh = max(2, h * CGFloat(v / maxV))
+                NSBezierPath(roundedRect: NSRect(x: CGFloat(i) * step + 1, y: padY, width: max(2, step - 2), height: bh), xRadius: 2, yRadius: 2).fill()
+            }
+            return
+        }
+        let stepX = bounds.width / CGFloat(points.count - 1)
+        let pts = points.enumerated().map { NSPoint(x: CGFloat($0.offset) * stepX, y: padY + h * CGFloat($0.element / maxV)) }
+        let line = NSBezierPath()
+        line.move(to: pts[0])
+        for i in 1..<pts.count {
+            let prev = pts[i - 1], cur = pts[i]
+            let midX = (prev.x + cur.x) / 2
+            line.curve(to: cur, controlPoint1: NSPoint(x: midX, y: prev.y), controlPoint2: NSPoint(x: midX, y: cur.y))
+        }
+        if style == .area {
+            let fill = line.copy() as! NSBezierPath
+            fill.line(to: NSPoint(x: pts.last!.x, y: 0))
+            fill.line(to: NSPoint(x: pts.first!.x, y: 0))
+            fill.close()
+            NSGradient(starting: VisualStyle.blue.withAlphaComponent(0.28), ending: VisualStyle.blue.withAlphaComponent(0.02))?.draw(in: fill, angle: -90)
+        }
+        VisualStyle.blue.setStroke()
+        line.lineWidth = 2; line.stroke()
+    }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
+private final class PoolUsagePanelView: NSView {
+    init(overview: UsageOverview, period: UsagePeriod, style: UsageChartStyle, fetchedAt: Date) {
+        super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: 156))
+        translatesAutoresizingMaskIntoConstraints = false
+
+        let header = NSStackView(views: [
+            makeLabel("Usage", size: 13, weight: .semibold),
+            NSView.spacer(),
+            makeLabel(period.rawValue, size: 11, color: VisualStyle.textMuted),
+        ])
+        header.orientation = .horizontal; header.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(header)
+
+        let card = NSView()
+        card.translatesAutoresizingMaskIntoConstraints = false
+        card.wantsLayer = true
+        card.layer?.backgroundColor = VisualStyle.cardBackground.resolvedCG
+        card.layer?.borderColor = VisualStyle.border.resolvedCG
+        card.layer?.borderWidth = 1; card.layer?.cornerRadius = VisualStyle.cardRadius
+        addSubview(card)
+
+        func metric(_ title: String, _ value: String) -> NSView {
+            let s = NSStackView(views: [
+                makeLabel(title, size: 10.5, color: VisualStyle.textMuted),
+                makeLabel(value, size: 13, weight: .semibold),
+            ])
+            s.orientation = .vertical; s.alignment = .leading; s.spacing = 2
+            return s
+        }
+        let metrics = NSStackView(views: [
+            metric("Est. cost", overview.estimatedCost.map(currencyText) ?? "—"),
+            metric("Tokens", compactNumber(overview.totalTokens)),
+            metric("Requests", compactNumber(overview.totalRequests)),
+            metric("Error rate", String(format: "%.1f%%", overview.errorRate)),
+        ])
+        metrics.orientation = .horizontal; metrics.distribution = .fillEqually
+        metrics.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(metrics)
+
+        let graph = UsageGraphView(points: overview.tokenSeries(period: period, now: fetchedAt), style: style)
+        card.addSubview(graph)
+
+        let axis = NSStackView(views: [
+            makeLabel("\(period.shortLabel) ago", size: 10, color: VisualStyle.textMuted),
+            NSView.spacer(),
+            makeLabel("Now", size: 10, color: VisualStyle.textMuted),
+        ])
+        axis.orientation = .horizontal; axis.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(axis)
+
+        let pad = VisualStyle.horizontalInset
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: VisualStyle.menuWidth),
+            heightAnchor.constraint(equalToConstant: 156),
+            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+            header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+            header.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            card.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+            card.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+            card.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
+            card.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            metrics.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+            metrics.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+            metrics.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
+            graph.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+            graph.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+            graph.topAnchor.constraint(equalTo: metrics.bottomAnchor, constant: 8),
+            graph.bottomAnchor.constraint(equalTo: axis.topAnchor, constant: -4),
+            axis.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+            axis.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+            axis.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8),
+        ])
+    }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
+private final class PoolAccountsPanelView: NSView {
+    init(
+        cards: [PoolAccountCardView],
+        active: Int,
+        total: Int,
+        fetchedAt: Date,
+        offline: Bool,
+        isRefreshing: Bool,
+        sort: AccountSort,
+        attentionOnly: Bool,
+        providerFilterTitle: String?,
+        providerFilterActive: Bool,
+        sourceFilterTitle: String?,
+        sourceFilterActive: Bool,
+        target: AnyObject,
+        refresh: Selector,
+        sortAction: Selector,
+        filterAction: Selector,
+        providerFilterAction: Selector?,
+        sourceFilterAction: Selector?
+    ) {
+        let gap: CGFloat = 8
+        let chrome: CGFloat = 38
+        let listHeight = cards.isEmpty ? 64 : cards.reduce(CGFloat(0)) { $0 + $1.cardHeight } + CGFloat(max(0, cards.count - 1)) * gap
+        let firstFour = cards.prefix(4)
+        let fourHeight = firstFour.isEmpty ? 64 : firstFour.reduce(CGFloat(0)) { $0 + $1.cardHeight } + CGFloat(max(0, firstFour.count - 1)) * gap
+        let visibleHeight = min(listHeight, fourHeight)
+        super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: chrome + visibleHeight))
+        translatesAutoresizingMaskIntoConstraints = false
+
+        let refreshControl: NSView
+        if isRefreshing {
+            let ind = NSProgressIndicator(); ind.style = .spinning; ind.controlSize = .small
+            ind.translatesAutoresizingMaskIntoConstraints = false; ind.startAnimation(nil)
+            NSLayoutConstraint.activate([ind.widthAnchor.constraint(equalToConstant: 14), ind.heightAnchor.constraint(equalToConstant: 14)])
+            refreshControl = ind
+        } else {
+            let btn = NSButton()
+            btn.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Refresh")?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium))
+            btn.imagePosition = .imageOnly; btn.isBordered = false; btn.setButtonType(.momentaryChange)
+            btn.contentTintColor = VisualStyle.textMuted
+            btn.target = target; btn.action = refresh; btn.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([btn.widthAnchor.constraint(equalToConstant: 20), btn.heightAnchor.constraint(equalToConstant: 20)])
+            refreshControl = btn
+        }
+
+        let timeText = isRefreshing ? "Refreshing…" : (offline ? "Offline" : DateFormatter.localizedString(from: fetchedAt, dateStyle: .none, timeStyle: .short))
+        let meta = makeLabel("\(active)/\(total) · \(timeText)", size: 11, color: offline ? VisualStyle.amber : VisualStyle.textMuted)
+
+        var headerViews: [NSView] = [makeLabel("Accounts", size: 13, weight: .semibold), refreshControl, NSView.spacer(), meta]
+        if let srcTitle = sourceFilterTitle, let srcAction = sourceFilterAction {
+            headerViews.append(HeaderChipButton(title: srcTitle, symbolName: "server.rack", active: sourceFilterActive, target: target, action: srcAction))
+        }
+        if let provTitle = providerFilterTitle, let provAction = providerFilterAction {
+            headerViews.append(HeaderChipButton(title: provTitle, symbolName: "square.grid.2x2", active: providerFilterActive, target: target, action: provAction))
+        }
+        headerViews.append(HeaderChipButton(title: sort.shortLabel, symbolName: "arrow.up.arrow.down", active: sort != .lowest, target: target, action: sortAction))
+        headerViews.append(HeaderChipButton(title: nil, symbolName: "line.3.horizontal.decrease.circle", active: attentionOnly, target: target, action: filterAction))
+
+        let header = NSStackView(views: headerViews)
+        header.orientation = .horizontal; header.alignment = .centerY; header.spacing = 4
+        header.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(header)
+
+        let pad = VisualStyle.horizontalInset
+        if cards.isEmpty {
+            let empty = makeLabel("Open Settings… to sign in directly or connect EasyCLIProxyAPI / codex-lb.", size: 11.5, color: VisualStyle.textSecondary)
+            empty.lineBreakMode = .byWordWrapping; empty.maximumNumberOfLines = 2
+            addSubview(empty)
+            NSLayoutConstraint.activate([
+                empty.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad + 4),
+                empty.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -(pad + 4)),
+                empty.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 14),
+            ])
+        } else {
+            let doc = NSStackView(views: cards)
+            doc.orientation = .vertical; doc.alignment = .leading; doc.spacing = gap
+            doc.translatesAutoresizingMaskIntoConstraints = false
+            if listHeight > visibleHeight {
+                let scroll = NSScrollView()
+                scroll.translatesAutoresizingMaskIntoConstraints = false
+                scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
+                scroll.documentView = doc
+                addSubview(scroll)
+                NSLayoutConstraint.activate([
+                    scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+                    scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+                    scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
+                    scroll.heightAnchor.constraint(equalToConstant: visibleHeight),
+                    doc.widthAnchor.constraint(equalToConstant: VisualStyle.contentWidth),
+                ])
+            } else {
+                addSubview(doc)
+                NSLayoutConstraint.activate([
+                    doc.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+                    doc.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+                    doc.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
+                ])
+            }
+        }
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: VisualStyle.menuWidth),
+            heightAnchor.constraint(equalToConstant: chrome + visibleHeight),
+            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+            header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+            header.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+        ])
+    }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
+private final class StackedPanelView: NSView {
+    init(panels: [NSView]) {
+        let totalHeight = panels.reduce(CGFloat(0)) { $0 + $1.frame.height } + CGFloat(max(0, panels.count - 1)) * 6
+        super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: totalHeight))
+        let stack = NSStackView(views: panels)
+        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
+// MARK: - App Delegate & Menu Controller
+
+@MainActor
+final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let store = PoolBarStore()
+    private let updater = AppUpdater()
+    private var statusItem: NSStatusItem!
+    private var menu = NSMenu()
+    private var settingsWindow: NSWindow?
+    private var cancellables: Set<AnyCancellable> = []
+    private var refreshTimer: Timer?
+    private var trackingMenu = false
+    private var rightClickMonitor: Any?
+    private var statusBarAccountHitRanges: [(range: Range<CGFloat>, accountId: String)] = []
+    private var statusBarMeterWidth: CGFloat = 0
+    private var selectedProviderFilter: ProviderKind?
+    private var selectedSourceFilter: PoolSourceKind?
+    private var hotKeyRef: EventHotKeyRef?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        menu.delegate = self
+        menu.autoenablesItems = false
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+
+        store.objectWillChange
+            .debounce(for: .milliseconds(40), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.applyTheme()
+                self.updateStatusItem()
+                if self.trackingMenu { self.rebuildMenu() }
+            }
+            .store(in: &cancellables)
+
+        applyTheme()
+        updateStatusItem()
+        rebuildMenu()
+
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.store.refresh(forceQuotas: false) }
+        }
+        Task {
+            await store.refresh(forceQuotas: true)
+            updater.checkForUpdates(interactive: false)
+        }
+    }
+
+    private func applyTheme() {
+        switch store.preferences.theme {
+        case .system: NSApp.appearance = nil
+        case .light: NSApp.appearance = NSAppearance(named: .aqua)
+        case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
+        }
+    }
+
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let isRight = event?.type == .rightMouseUp || (event?.modifierFlags.contains(.control) == true)
+        if isRight, let event, let button = statusItem.button {
+            let point = button.convert(event.locationInWindow, from: nil)
+            if let accountId = statusBarAccountId(at: point, in: button),
+               let account = store.accounts.first(where: { $0.id == accountId }) {
+                let cm = accountMenu(account)
+                cm.appearance = NSApp.appearance
+                cm.popUp(positioning: nil, at: NSPoint(x: point.x, y: button.bounds.height + 4), in: button)
+                return
+            }
+        }
+        rebuildMenu()
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        trackingMenu = true
+        installRightClickMonitor()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        trackingMenu = false
+        if let m = rightClickMonitor { NSEvent.removeMonitor(m); rightClickMonitor = nil }
+    }
+
+    private func installRightClickMonitor() {
+        if let m = rightClickMonitor { NSEvent.removeMonitor(m) }
+        rightClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown]) { [weak self] event in
+            guard let self, self.trackingMenu, let contentView = event.window?.contentView else { return event }
+            let pt = contentView.convert(event.locationInWindow, from: nil)
+            var hit = contentView.hitTest(pt)
+            while let v = hit {
+                if let card = v as? PoolAccountCardView {
+                    card.openContextMenu()
+                    return nil
+                }
+                hit = v.superview
+            }
+            return event
+        }
+    }
+
+    private func afterMenuCloses(_ work: @escaping @MainActor () -> Void) {
+        if trackingMenu {
+            menu.cancelTracking()
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(80))
+                work()
+            }
+        } else {
+            work()
+        }
+    }
+
+    private func remaining(_ account: PoolAccount) -> Double? {
+        store.quotas[account.id]?.windows.compactMap(\.remaining).min()
+    }
+
+    private func sorted(_ list: [PoolAccount]) -> [PoolAccount] {
+        let sort = store.preferences.sort
+        if sort == .source { return list }
+        return list.sorted { a, b in
+            switch sort {
+            case .lowest, .highest:
+                if remaining(a) != remaining(b) {
+                    guard let ra = remaining(a) else { return false }
+                    guard let rb = remaining(b) else { return true }
+                    return sort == .lowest ? ra < rb : ra > rb
+                }
+            case .reset:
+                let da = store.quotas[a.id]?.windows.compactMap(\.reset).min() ?? .distantFuture
+                let db = store.quotas[b.id]?.windows.compactMap(\.reset).min() ?? .distantFuture
+                if da != db { return da < db }
+            case .name, .source: break
+            }
+            return a.displayName.localizedStandardCompare(b.displayName) == .orderedAscending
+        }
+    }
+
+    private func statusBarAccountId(at point: NSPoint, in button: NSButton) -> String? {
+        guard store.preferences.showMeter,
+              (store.preferences.meter == .accounts || store.preferences.meter == .named),
+              let cell = button.cell else { return nil }
+        let rect = cell.imageRect(forBounds: button.bounds)
+        guard rect.contains(point) else { return nil }
+        let x = point.x - rect.minX
+        guard x < statusBarMeterWidth else { return nil }
+        return statusBarAccountHitRanges.first { $0.range.contains(x) }?.accountId
+    }
+
+    private func updateStatusItem() {
+        guard let button = statusItem.button else { return }
+        let prefs = store.preferences
+        let accounts = sorted(store.accounts)
+        let counted = accounts.filter(isCountedForQuota)
+        let perAccount = prefs.meter == .accounts || prefs.meter == .named
+
+        var groups: [StatusBarProviderGroup] = []
+        var meterValues: [Double?] = []
+        var overflow = 0
+
+        if prefs.showMeter && !counted.isEmpty {
+            if perAccount {
+                let visible = Array(counted.prefix(10))
+                overflow = max(0, counted.count - visible.count)
+                groups = groupAccountsByProvider(visible).map { group in
+                    let cells = group.accounts.map { acct -> StatusBarAccountCell in
+                        let wins = store.quotas[acct.id]?.windows ?? []
+                        let labeled = selectMenuBarWindows(
+                            from: wins,
+                            showFiveHours: prefs.showFiveHours,
+                            showWeekly: prefs.showWeekly,
+                            showFable: prefs.showFable
+                        )
+                        let tightest = labeled.min { $0.remaining < $1.remaining }
+                        let tag = labeled.count > 1 ? tightest?.tag : nil
+                        let raw = acct.note ?? accountEmailPrefix(acct.displayName) ?? acct.displayName
+                        let label = accountMeterLabel(raw, maxWidth: AccountMeterMetrics.barWidth, width: AccountMeterMetrics.labelWidth)
+                        return StatusBarAccountCell(
+                            accountId: acct.id,
+                            value: tightest?.remaining,
+                            windows: labeled.map { Optional($0.remaining) },
+                            label: label,
+                            bottleneckLabel: tag
+                        )
+                    }
+                    return StatusBarProviderGroup(provider: group.provider, cells: cells)
+                }
+                let layout = AccountMeterMetrics.groupedLayout(groups: groups, overflow: overflow, includeLabel: prefs.meter == .named)
+                statusBarAccountHitRanges = layout.hitRanges
+                statusBarMeterWidth = layout.width
+            } else {
+                statusBarAccountHitRanges = []
+                statusBarMeterWidth = 0
+                let labels = [(prefs.showFiveHours, "5h"), (prefs.showWeekly, "Weekly")].filter(\.0).map(\.1)
+                meterValues = labels.map { label in
+                    let vals = counted.compactMap { store.quotas[$0.id]?.windows.first(where: { $0.label == label })?.remaining }
+                    return vals.isEmpty ? nil : vals.reduce(0, +) / Double(vals.count)
+                }
+            }
+        } else {
+            statusBarAccountHitRanges = []
+            statusBarMeterWidth = 0
+        }
+
+        if let img = renderStatusBarImage(groups: groups, meterValues: meterValues, meterStyle: prefs.meter, colorMode: prefs.colors, overflowCount: overflow) {
+            button.title = ""
+            button.image = img
+            button.imagePosition = .imageOnly
+        } else {
+            button.title = " PoolBar"
+            button.image = NSImage(systemSymbolName: "gauge.with.dots.needle.67percent", accessibilityDescription: "PoolBar")
+            button.image?.isTemplate = true
+            button.imagePosition = .imageLeading
+        }
+        button.alphaValue = store.allSourcesOffline ? 0.55 : 1.0
+        button.toolTip = counted.isEmpty ? "PoolBar — Click to add accounts or servers" : "PoolBar · \(counted.count) active account(s)\nRight-click any bar for quick actions."
+    }
+
+    private func rebuildMenu() {
+        menu.removeAllItems()
+        let prefs = store.preferences
+        let all = store.accounts
+
+        let distinctProviders = Array(NSOrderedSet(array: all.map(\.providerKind))) as? [ProviderKind] ?? []
+        let distinctSources = Array(NSOrderedSet(array: all.map(\.sourceKind))) as? [PoolSourceKind] ?? []
+        if let pf = selectedProviderFilter, !distinctProviders.contains(pf) { selectedProviderFilter = nil }
+        if let sf = selectedSourceFilter, !distinctSources.contains(sf) { selectedSourceFilter = nil }
+
+        var filtered = all
+        if let pf = selectedProviderFilter { filtered = filtered.filter { $0.providerKind == pf } }
+        if let sf = selectedSourceFilter { filtered = filtered.filter { $0.sourceKind == sf } }
+        if prefs.attentionOnly {
+            filtered = filtered.filter {
+                $0.state != .available || $0.inCooldown || (remaining($0).map { $0 < 30 } ?? false) || store.quotaErrors.contains($0.id)
+            }
+        }
+
+        let cards = sorted(filtered).map { acct in
+            let health = store.sourceHealth[acct.sourceID]
+            return PoolAccountCardView(
+                account: acct,
+                accountUsage: store.accountUsage[acct.id],
+                accountQuota: store.quotas[acct.id],
+                quotaStale: store.quotaErrors.contains(acct.id) && store.quotas[acct.id] != nil,
+                usagePeriod: prefs.period,
+                preferences: prefs,
+                sourceOffline: health?.ok == false,
+                isRefreshing: store.refreshing,
+                mutation: store.mutatingAccounts[acct.id],
+                actionTarget: self,
+                routingAction: #selector(cycleRoutingAction(_:)),
+                statusAction: #selector(statusPillAction(_:)),
+                resetAction: #selector(triggerResetFromButton(_:)),
+                contextMenuProvider: { [weak self] id in self?.showAccountMenu(id) }
+            )
+        }
+
+        let accountsPanel = PoolAccountsPanelView(
+            cards: cards,
+            active: all.filter { $0.state == .available }.count,
+            total: all.count,
+            fetchedAt: store.fetchedAt,
+            offline: store.allSourcesOffline,
+            isRefreshing: store.refreshing,
+            sort: prefs.sort,
+            attentionOnly: prefs.attentionOnly,
+            providerFilterTitle: distinctProviders.count > 1 ? (selectedProviderFilter?.displayName ?? "All") : nil,
+            providerFilterActive: selectedProviderFilter != nil,
+            sourceFilterTitle: distinctSources.count > 1 ? (selectedSourceFilter?.displayName ?? "All") : nil,
+            sourceFilterActive: selectedSourceFilter != nil,
+            target: self,
+            refresh: #selector(refreshNow),
+            sortAction: #selector(cycleSort),
+            filterAction: #selector(toggleAttentionOnly),
+            providerFilterAction: distinctProviders.count > 1 ? #selector(cycleProviderFilter) : nil,
+            sourceFilterAction: distinctSources.count > 1 ? #selector(cycleSourceFilter) : nil
+        )
+
+        var panels: [NSView] = [accountsPanel]
+        if prefs.showUsage, let ov = store.overview {
+            panels.append(PoolUsagePanelView(overview: ov, period: prefs.period, style: prefs.chart, fetchedAt: store.fetchedAt))
+        }
+        let mainItem = NSMenuItem()
+        mainItem.view = StackedPanelView(panels: panels)
+        menu.addItem(mainItem)
+        menu.addItem(.separator())
+
+        menu.addItem(menuAction("Refresh", "arrow.clockwise", #selector(refreshNow)))
+        menu.addItem(menuAction("Add Account / Server…", "plus.circle", #selector(openSettings)))
+        menu.addItem(menuAction("Settings…", "gearshape", #selector(openSettings), key: ","))
+        menu.addItem(menuAction("Check for Updates…", "arrow.triangle.2.circlepath", #selector(checkUpdates)))
+        menu.addItem(.separator())
+        menu.addItem(menuAction("Quit PoolBar", "power", #selector(quitApp), key: "q"))
+
+        let foot = NSMenuItem()
+        let footView = NSView(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: 22))
+        let lbl = makeLabel("PoolBar v\(updater.currentVersion) · \(store.footerSummaryText)", size: 10.5, color: VisualStyle.textMuted)
+        footView.addSubview(lbl)
+        NSLayoutConstraint.activate([
+            lbl.centerXAnchor.constraint(equalTo: footView.centerXAnchor),
+            lbl.centerYAnchor.constraint(equalTo: footView.centerYAnchor),
+        ])
+        foot.view = footView
+        menu.addItem(foot)
+    }
+
+    private func menuAction(_ title: String, _ symbol: String, _ selector: Selector, key: String = "", payload: Any? = nil, enabled: Bool = true) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: enabled ? selector : nil, keyEquivalent: key)
+        item.target = self
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        item.representedObject = payload
+        item.isEnabled = enabled
+        return item
+    }
+
+    private func accountMenu(_ account: PoolAccount) -> NSMenu {
+        let m = NSMenu()
+        let header = NSMenuItem(title: "\(account.displayName) (\(account.sourceName))", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        m.addItem(header)
+        m.addItem(menuAction("Account Details", "list.bullet.rectangle", #selector(showAccountDetails(_:)), payload: account))
+        if let url = account.capabilities.dashboardURL {
+            m.addItem(menuAction("Open Dashboard", "safari", #selector(openURLAction(_:)), payload: url))
+        }
+        m.addItem(menuAction("Copy Account", "doc.on.doc", #selector(copyText(_:)), payload: account.displayName))
+
+        let busy = store.mutatingAccounts[account.id] != nil
+        let resetOptions = account.disabled ? [] : (store.quotas[account.id]?.resetOptions ?? [])
+        if !resetOptions.isEmpty {
+            m.addItem(.separator())
+            for opt in resetOptions {
+                m.addItem(menuAction("\(opt.shortTitle) (\(opt.remainingCount))…", "arrow.counterclockwise",
+                                     #selector(triggerResetFromMenu(_:)), payload: (account, opt), enabled: !busy))
+            }
+        }
+        m.addItem(.separator())
+        if account.capabilities.canPauseResume {
+            m.addItem(menuAction(account.disabled ? "Resume" : "Pause", account.disabled ? "play" : "pause",
+                                 #selector(togglePauseAction(_:)), payload: account, enabled: !busy))
+        }
+        if account.capabilities.canRefreshToken {
+            m.addItem(menuAction("Refresh Token", "arrow.clockwise", #selector(refreshTokenAction(_:)), payload: account, enabled: !busy && !account.disabled))
+        }
+        if account.capabilities.canResetCooldown {
+            m.addItem(menuAction(account.inCooldown ? "Clear Cooldown" : "Reset Cooldown", "clock.arrow.circlepath",
+                                 #selector(resetCooldownAction(_:)), payload: account, enabled: !busy))
+        }
+        if account.capabilities.canToggleWarmup {
+            let on = account.limitWarmupEnabled ?? false
+            m.addItem(menuAction(on ? "Disable Limit Warm-up" : "Enable Limit Warm-up", "flame",
+                                 #selector(toggleWarmupAction(_:)), payload: account, enabled: !busy))
+        }
+        if account.capabilities.canEditNote {
+            m.addItem(menuAction(account.sourceKind == .codexLB ? "Edit Alias…" : "Edit Note…", "pencil",
+                                 #selector(editNoteAction(_:)), payload: account, enabled: !busy))
+        }
+        if account.capabilities.canEditPriority {
+            m.addItem(menuAction("Set Routing Priority…", "arrow.up.arrow.down", #selector(editPriorityAction(_:)), payload: account, enabled: !busy))
+        }
+        if account.capabilities.canReauth {
+            m.addItem(menuAction("Sign In Again…", "person.badge.key", #selector(reauthDirectAction(_:)), payload: account, enabled: !busy))
+        }
+        if account.capabilities.canRemove {
+            m.addItem(.separator())
+            m.addItem(menuAction("Remove Direct Account", "trash", #selector(removeDirectAction(_:)), payload: account, enabled: !busy))
+        }
+        return m
+    }
+
+    private func showAccountMenu(_ accountId: String) {
+        afterMenuCloses { [weak self] in
+            guard let self, let acct = self.store.accounts.first(where: { $0.id == accountId }), let btn = self.statusItem.button else { return }
+            let cm = self.accountMenu(acct)
+            cm.appearance = NSApp.appearance
+            cm.popUp(positioning: nil, at: NSPoint(x: 0, y: btn.bounds.height + 4), in: btn)
+        }
+    }
+
+    // MARK: - Actions
+
+    @objc private func refreshNow() { Task { await store.refresh(forceQuotas: true) } }
+    @objc private func checkUpdates() { updater.checkForUpdates(interactive: true) }
+    @objc private func quitApp() { NSApp.terminate(nil) }
+    @objc private func cycleSort() { store.preferences.sortRaw = store.preferences.sort.next.rawValue }
+    @objc private func toggleAttentionOnly() { store.preferences.attentionOnly.toggle() }
+
+    @objc private func cycleProviderFilter() {
+        let providers = Array(NSOrderedSet(array: store.accounts.map(\.providerKind))) as? [ProviderKind] ?? []
+        guard providers.count > 1 else { selectedProviderFilter = nil; return }
+        if let cur = selectedProviderFilter, let idx = providers.firstIndex(of: cur) {
+            selectedProviderFilter = idx + 1 < providers.count ? providers[idx + 1] : nil
+        } else {
+            selectedProviderFilter = providers.first
+        }
+        if trackingMenu { rebuildMenu() }
+    }
+
+    @objc private func cycleSourceFilter() {
+        let sources = Array(NSOrderedSet(array: store.accounts.map(\.sourceKind))) as? [PoolSourceKind] ?? []
+        guard sources.count > 1 else { selectedSourceFilter = nil; return }
+        if let cur = selectedSourceFilter, let idx = sources.firstIndex(of: cur) {
+            selectedSourceFilter = idx + 1 < sources.count ? sources[idx + 1] : nil
+        } else {
+            selectedSourceFilter = sources.first
+        }
+        if trackingMenu { rebuildMenu() }
+    }
+
+    @objc private func cycleRoutingAction(_ sender: BadgeView) {
+        guard let id = sender.accountId, let acct = store.accounts.first(where: { $0.id == id }) else { return }
+        Task {
+            do { try await store.cycleRouting(acct) }
+            catch { showMessage("Routing update failed", error.localizedDescription) }
+        }
+    }
+
+    @objc private func statusPillAction(_ sender: BadgeView) {
+        guard let id = sender.accountId, let acct = store.accounts.first(where: { $0.id == id }), let kind = sender.currentValue else { return }
+        switch kind {
+        case "pause", "resume":
+            Task {
+                do { try await store.togglePause(acct) }
+                catch { showMessage("Account update failed", error.localizedDescription) }
+            }
+        case "cooldown":
+            Task {
+                do { try await store.resetCooldown(acct) }
+                catch { showMessage("Cooldown reset failed", error.localizedDescription) }
+            }
+        case "reauth":
+            afterMenuCloses { [weak self] in self?.startDirectLogin(provider: acct.providerKind) }
+        default: break
+        }
+    }
+
+    @objc private func togglePauseAction(_ sender: NSMenuItem) {
+        guard let acct = sender.representedObject as? PoolAccount else { return }
+        Task {
+            do { try await store.togglePause(acct) }
+            catch { showMessage("Account update failed", error.localizedDescription) }
+        }
+    }
+
+    @objc private func refreshTokenAction(_ sender: NSMenuItem) {
+        guard let acct = sender.representedObject as? PoolAccount else { return }
+        Task {
+            do { try await store.refreshToken(acct) }
+            catch { showMessage("Token refresh failed", error.localizedDescription) }
+        }
+    }
+
+    @objc private func resetCooldownAction(_ sender: NSMenuItem) {
+        guard let acct = sender.representedObject as? PoolAccount else { return }
+        Task {
+            do { try await store.resetCooldown(acct) }
+            catch { showMessage("Cooldown reset failed", error.localizedDescription) }
+        }
+    }
+
+    @objc private func toggleWarmupAction(_ sender: NSMenuItem) {
+        guard let acct = sender.representedObject as? PoolAccount else { return }
+        Task {
+            do { try await store.toggleWarmup(acct) }
+            catch { showMessage("Warm-up toggle failed", error.localizedDescription) }
+        }
+    }
+
+    @objc private func editNoteAction(_ sender: NSMenuItem) {
+        guard let acct = sender.representedObject as? PoolAccount else { return }
+        afterMenuCloses { [weak self] in
+            guard let self, let val = self.prompt(acct.sourceKind == .codexLB ? "Account Alias" : "Account Note", detail: acct.displayName, value: acct.note ?? "") else { return }
+            Task {
+                do { try await self.store.editNote(acct, value: val) }
+                catch { self.showMessage("Update failed", error.localizedDescription) }
+            }
+        }
+    }
+
+    @objc private func editPriorityAction(_ sender: NSMenuItem) {
+        guard let acct = sender.representedObject as? PoolAccount else { return }
+        afterMenuCloses { [weak self] in
+            guard let self, let val = self.prompt("Routing Priority", detail: "Higher numbers route first.", value: String(acct.priority ?? 0)) else { return }
+            guard let p = Int(val.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                self.showMessage("Invalid priority", "Enter a whole number."); return
+            }
+            Task {
+                do { try await self.store.setPriority(acct, priority: p) }
+                catch { self.showMessage("Priority update failed", error.localizedDescription) }
+            }
+        }
+    }
+
+    @objc private func reauthDirectAction(_ sender: NSMenuItem) {
+        guard let acct = sender.representedObject as? PoolAccount else { return }
+        afterMenuCloses { [weak self] in self?.startDirectLogin(provider: acct.providerKind) }
+    }
+
+    @objc private func removeDirectAction(_ sender: NSMenuItem) {
+        guard let acct = sender.representedObject as? PoolAccount else { return }
+        afterMenuCloses { [weak self] in
+            guard let self else { return }
+            if self.confirmAction(title: "Remove \(acct.displayName)?", detail: "Removes the saved OAuth tokens from Keychain.", confirmTitle: "Remove") {
+                self.store.removeDirectAccount(id: acct.rawAccountID)
+            }
+        }
+    }
+
+    @objc private func showAccountDetails(_ sender: NSMenuItem) {
+        guard let acct = sender.representedObject as? PoolAccount else { return }
+        let q = store.quotas[acct.id]
+        var lines = [
+            "Source: \(acct.sourceName) (\(acct.sourceKind.displayName))",
+            "Provider: \(acct.providerKind.displayName)" + ((q?.plan ?? acct.plan).map { " · \($0)" } ?? ""),
+        ]
+        if let u = store.accountUsage[acct.id] {
+            lines.append("Usage: \(compactNumber(u.requests)) req · \(compactNumber(u.tokens)) tokens · \(compactNumber(u.failures)) errors")
+        }
+        for w in q?.windows ?? [] {
+            let p = w.remaining.map { "\(Int($0.rounded()))% remaining" } ?? "Unavailable"
+            let r = w.reset.map { " · resets \(DateFormatter.localizedString(from: $0, dateStyle: .medium, timeStyle: .short))" } ?? ""
+            lines.append("\(w.label): \(p)\(r)")
+        }
+        if let exp = q?.creditExpiry {
+            lines.append("Reset credit expires: \(DateFormatter.localizedString(from: exp, dateStyle: .medium, timeStyle: .short))")
+        }
+        showMessage(acct.displayName, lines.joined(separator: "\n"))
+    }
+
+    @objc private func openURLAction(_ sender: NSMenuItem) {
+        if let url = sender.representedObject as? URL { NSWorkspace.shared.open(url) }
+    }
+
+    @objc private func copyText(_ sender: NSMenuItem) {
+        guard let str = sender.representedObject as? String else { return }
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(str, forType: .string)
+    }
+
+    // MARK: - Quota Reset Flow
+
+    @objc private func triggerResetFromButton(_ sender: ResetCreditButton) {
+        guard let acct = store.accounts.first(where: { $0.id == sender.accountId }) else { return }
+        let opt = sender.resetOption
+        afterMenuCloses { [weak self] in self?.confirmAndConsumeReset(account: acct, option: opt) }
+    }
+
+    @objc private func triggerResetFromMenu(_ sender: NSMenuItem) {
+        guard let (acct, opt) = sender.representedObject as? (PoolAccount, QuotaResetOption) else { return }
+        afterMenuCloses { [weak self] in self?.confirmAndConsumeReset(account: acct, option: opt) }
+    }
+
+    private func confirmAndConsumeReset(account: PoolAccount, option: QuotaResetOption) {
+        var lines = [option.detailText, "Remaining: \(option.remainingCount) credit\(option.remainingCount == 1 ? "" : "s")"]
+        if let exp = option.expiresAt {
+            lines.append("Expires: \(DateFormatter.localizedString(from: exp, dateStyle: .medium, timeStyle: .short))")
+        }
+        lines.append("\nSpending a reset credit cannot be undone.")
+        guard confirmAction(title: "\(option.shortTitle) for \(account.displayName)?", detail: lines.joined(separator: "\n"), confirmTitle: option.shortTitle) else { return }
+        let requestID = UUID().uuidString
+        Task { await redeemReset(account: account, option: option, requestID: requestID) }
+    }
+
+    private func redeemReset(account: PoolAccount, option: QuotaResetOption, requestID: String) async {
+        do {
+            let msg = try await store.consumeQuotaReset(account, option: option, requestID: requestID)
+            showMessage("\(option.shortTitle) complete", "\(account.displayName)\n\(msg)")
+        } catch {
+            if confirmAction(title: "\(option.shortTitle) failed", detail: "\(error.localizedDescription)\n\nRetry safely with the same request ID?", confirmTitle: "Retry") {
+                await redeemReset(account: account, option: option, requestID: requestID)
+            }
+        }
+    }
+
+    // MARK: - Direct OAuth Login Flows
+
+    private func startDirectLogin(provider: ProviderKind) {
+        if provider == .copilot { startCopilotDeviceLogin(); return }
+        do {
+            let pending = try store.directService.beginBrowserOAuth(provider: provider)
+            NSWorkspace.shared.open(pending.authURL)
+            if pending.server != nil {
+                Task {
+                    do {
+                        let (record, tokens) = try await store.directService.completeBrowserOAuth(pending)
+                        store.upsertDirectAccount(record, tokens: tokens)
+                        showMessage("Connected \(provider.displayName)", "Signed in as \(record.email).")
+                    } catch {
+                        showMessage("\(provider.displayName) sign-in failed", error.localizedDescription)
+                    }
+                }
+            } else if let manual = prompt("Paste OAuth Callback URL", detail: "Complete sign-in in your browser, then paste the redirected localhost URL here.") {
+                Task {
+                    do {
+                        let (record, tokens) = try await store.directService.completeBrowserOAuth(pending, manualCallbackURL: manual)
+                        store.upsertDirectAccount(record, tokens: tokens)
+                        showMessage("Connected \(provider.displayName)", "Signed in as \(record.email).")
+                    } catch {
+                        showMessage("\(provider.displayName) sign-in failed", error.localizedDescription)
+                    }
+                }
+            }
+        } catch {
+            showMessage("Sign-in error", error.localizedDescription)
+        }
+    }
+
+    private func startCopilotDeviceLogin() {
+        Task {
+            do {
+                let promptInfo = try await store.directService.startCopilotDeviceFlow()
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(promptInfo.userCode, forType: .string)
+                NSWorkspace.shared.open(promptInfo.verificationURL)
+                showMessage("GitHub Copilot Sign-In", "Code \(promptInfo.userCode) was copied to your clipboard.\nPaste it in the browser tab that just opened — PoolBar will finish automatically.")
+                let (record, tokens) = try await store.directService.pollCopilotDeviceFlow(promptInfo)
+                store.upsertDirectAccount(record, tokens: tokens)
+                showMessage("Connected GitHub Copilot", "Signed in as \(record.email).")
+            } catch {
+                showMessage("GitHub Copilot sign-in failed", error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - Settings & Dialog Helpers
+
+    @objc private func openSettings() {
+        if settingsWindow == nil {
+            let view = PoolBarSettingsView(
+                store: store,
+                onStartBrowserOAuth: { [weak self] provider in self?.startDirectLogin(provider: provider) },
+                onStartCopilotLogin: { [weak self] in self?.startCopilotDeviceLogin() },
+                onImportLocalCLI: { [weak self] in
+                    guard let self else { return }
+                    let count = self.store.importLocalCLIAccounts()
+                    self.showMessage("Local CLI Import", count > 0 ? "Imported \(count) local account(s)." : "No local Codex CLI or Copilot credentials were found.")
+                },
+                onCheckUpdates: { [weak self] in self?.updater.checkForUpdates(interactive: true) }
+            )
+            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 520),
+                               styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+            win.title = "PoolBar Settings"
+            win.isReleasedWhenClosed = false
+            win.center()
+            win.contentView = NSHostingView(rootView: view)
+            settingsWindow = win
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    private func prompt(_ title: String, detail: String, value: String = "", save: String = "Save") -> String? {
+        let alert = NSAlert()
+        alert.messageText = title; alert.informativeText = detail
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        field.stringValue = value
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: save); alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil
+    }
+
+    private func confirmAction(title: String, detail: String, confirmTitle: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title; alert.informativeText = detail
+        alert.addButton(withTitle: confirmTitle); alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func showMessage(_ title: String, _ detail: String) {
+        let alert = NSAlert()
+        alert.messageText = title; alert.informativeText = detail
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+}
+
+@main
+struct PoolBarMain {
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = PoolBarAppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+APP="$ROOT/build/PoolBar.app"
+VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
+UNIVERSAL=false
+
+for arg in "$@"; do
+  case "$arg" in
+    --universal) UNIVERSAL=true ;;
+  esac
+done
+
+SOURCES=(
+  "$ROOT/PoolBarCore.swift"
+  "$ROOT/DirectAuthService.swift"
+  "$ROOT/SourceClients.swift"
+  "$ROOT/PoolBarStore.swift"
+  "$ROOT/PoolBarUpdater.swift"
+  "$ROOT/PoolBarSettings.swift"
+  "$ROOT/PoolBarUI.swift"
+)
+
+FRAMEWORKS=(
+  -framework AppKit
+  -framework SwiftUI
+  -framework Combine
+  -framework Security
+  -framework ServiceManagement
+  -framework Carbon
+  -framework UserNotifications
+  -framework CryptoKit
+)
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+if [[ "$UNIVERSAL" == "true" ]]; then
+  xcrun swiftc -O -parse-as-library -target arm64-apple-macos13.0 "${SOURCES[@]}" "${FRAMEWORKS[@]}" -o "$ROOT/build/PoolBar-arm64"
+  xcrun swiftc -O -parse-as-library -target x86_64-apple-macos13.0 "${SOURCES[@]}" "${FRAMEWORKS[@]}" -o "$ROOT/build/PoolBar-x86_64"
+  lipo -create "$ROOT/build/PoolBar-arm64" "$ROOT/build/PoolBar-x86_64" -output "$APP/Contents/MacOS/PoolBar"
+  rm -f "$ROOT/build/PoolBar-arm64" "$ROOT/build/PoolBar-x86_64"
+else
+  ARCH="$(uname -m)"
+  xcrun swiftc -O -parse-as-library -target "${ARCH}-apple-macos13.0" "${SOURCES[@]}" "${FRAMEWORKS[@]}" -o "$APP/Contents/MacOS/PoolBar"
+fi
+
+sed "s/<string>0\.1\.0<\/string>/<string>${VERSION}<\/string>/g" "$ROOT/Info.plist" > "$APP/Contents/Info.plist"
+codesign --force --deep --sign - "$APP"
+echo "Built $APP ($VERSION)"

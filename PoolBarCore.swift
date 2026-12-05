@@ -1,0 +1,988 @@
+import CryptoKit
+import Foundation
+
+// MARK: - Providers & Sources
+
+enum ProviderKind: Hashable, Codable {
+    case claude
+    case codex
+    case copilot
+    case gemini
+    case antigravity
+    case grok
+    case qwen
+    case kimi
+    case other(String)
+
+    init(rawProvider: String) {
+        let lower = rawProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "claude", "anthropic":
+            self = .claude
+        case "codex", "openai", "chatgpt":
+            self = .codex
+        case "copilot", "github", "github-copilot", "github_copilot":
+            self = .copilot
+        case "gemini", "gemini-cli", "gemini_cli", "google", "aistudio", "vertex":
+            self = .gemini
+        case "antigravity":
+            self = .antigravity
+        case "grok", "xai":
+            self = .grok
+        case "qwen":
+            self = .qwen
+        case "kimi", "moonshot":
+            self = .kimi
+        default:
+            self = .other(lower.isEmpty ? "other" : lower)
+        }
+    }
+
+    var rawIdentifier: String {
+        switch self {
+        case .claude: return "claude"
+        case .codex: return "codex"
+        case .copilot: return "copilot"
+        case .gemini: return "gemini"
+        case .antigravity: return "antigravity"
+        case .grok: return "grok"
+        case .qwen: return "qwen"
+        case .kimi: return "kimi"
+        case .other(let raw): return raw
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .claude: return "Claude"
+        case .codex: return "Codex"
+        case .copilot: return "Copilot"
+        case .gemini: return "Gemini"
+        case .antigravity: return "Antigravity"
+        case .grok: return "Grok"
+        case .qwen: return "Qwen"
+        case .kimi: return "Kimi"
+        case .other(let raw):
+            return raw.isEmpty ? "Other" : raw.replacingOccurrences(of: "-", with: " ").capitalized
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = ProviderKind(rawProvider: raw)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawIdentifier)
+    }
+}
+
+enum PoolSourceKind: String, Codable, CaseIterable, Identifiable {
+    case direct = "direct"
+    case easyCLIProxyAPI = "easycliproxyapi"
+    case codexLB = "codex-lb"
+
+    var id: Self { self }
+
+    var displayName: String {
+        switch self {
+        case .direct: return "Direct"
+        case .easyCLIProxyAPI: return "CLIProxyAPI"
+        case .codexLB: return "codex-lb"
+        }
+    }
+}
+
+struct PoolServerSourceConfig: Codable, Equatable, Identifiable {
+    let id: String
+    var kind: PoolSourceKind // .easyCLIProxyAPI or .codexLB
+    var name: String
+    var baseURL: String
+    var enabled: Bool
+    var loginRole: String? // "admin" or "guest" for codex-lb
+
+    init(id: String = UUID().uuidString, kind: PoolSourceKind, name: String, baseURL: String, enabled: Bool = true, loginRole: String? = "admin") {
+        self.id = id
+        self.kind = kind
+        self.name = name
+        self.baseURL = baseURL
+        self.enabled = enabled
+        self.loginRole = loginRole
+    }
+}
+
+struct DirectAccountRecord: Codable, Equatable, Identifiable {
+    let id: String
+    var provider: ProviderKind
+    var email: String
+    var accountID: String?
+    var organizationID: String?
+    var note: String?
+    var disabled: Bool
+    var cachedPlan: String?
+
+    init(
+        id: String = UUID().uuidString,
+        provider: ProviderKind,
+        email: String,
+        accountID: String? = nil,
+        organizationID: String? = nil,
+        note: String? = nil,
+        disabled: Bool = false,
+        cachedPlan: String? = nil
+    ) {
+        self.id = id
+        self.provider = provider
+        self.email = email
+        self.accountID = accountID
+        self.organizationID = organizationID
+        self.note = note
+        self.disabled = disabled
+        self.cachedPlan = cachedPlan
+    }
+}
+
+// MARK: - Unified Account & Quota Models
+
+enum PoolAccountState: Equatable {
+    case available
+    case cooling
+    case quotaExceeded
+    case paused
+    case reauthRequired
+    case unavailable
+    case unknown
+}
+
+enum RoutingPriorityTone: Equatable {
+    case neutral
+    case burnFirst
+    case preserve
+}
+
+struct RoutingPriorityPresentation: Equatable {
+    let label: String
+    let tone: RoutingPriorityTone
+    let symbolName: String?
+}
+
+struct PoolAccountCapabilities: Equatable {
+    var canPauseResume: Bool = false
+    var canCycleRouting: Bool = false
+    var canEditPriority: Bool = false
+    var canEditNote: Bool = false
+    var canResetCooldown: Bool = false
+    var canRefreshToken: Bool = false
+    var canReauth: Bool = false
+    var canRemove: Bool = false
+    var canToggleWarmup: Bool = false
+    var dashboardURL: URL? = nil
+}
+
+struct PoolAccount: Equatable, Identifiable {
+    let id: String
+    let sourceID: String
+    let sourceKind: PoolSourceKind
+    let sourceName: String
+    let rawAccountID: String
+    let authIndex: String?
+    let accountID: String?
+    let providerKind: ProviderKind
+    let displayName: String
+    let detailSubtitle: String
+    let note: String?
+    let disabled: Bool
+    let requiresLogin: Bool
+    let inCooldown: Bool
+    let cooldownCount: Int
+    let state: PoolAccountState
+    let plan: String?
+    let priority: Int?
+    let routingPolicy: String?
+    let securityWorkAuthorized: Bool
+    let limitWarmupEnabled: Bool?
+    let quotaPlugin: String?
+    let runtimeRequests: Int?
+    let capabilities: PoolAccountCapabilities
+
+    var routingPresentation: RoutingPriorityPresentation? {
+        if let policy = routingPolicy?.lowercased() {
+            switch policy {
+            case "burn_first", "burn-first":
+                return RoutingPriorityPresentation(label: "Burn first", tone: .burnFirst, symbolName: "flame.fill")
+            case "preserve":
+                return RoutingPriorityPresentation(label: "Preserve", tone: .preserve, symbolName: "shield")
+            default:
+                return RoutingPriorityPresentation(label: "Normal", tone: .neutral, symbolName: nil)
+            }
+        }
+        if capabilities.canCycleRouting {
+            return routingPriorityPresentation(priority)
+        }
+        return nil
+    }
+}
+
+struct AccountUsage: Equatable {
+    let requests: Int
+    let failures: Int
+    let tokens: Int
+
+    init(requests: Int, failures: Int, tokens: Int) {
+        self.requests = requests
+        self.failures = failures
+        self.tokens = tokens
+    }
+
+    init?(json: [String: Any]) {
+        guard let requests = json["requests"] as? Int else { return nil }
+        self.requests = requests
+        self.failures = json["failures"] as? Int ?? 0
+        self.tokens = json["tokens"] as? Int ?? 0
+    }
+}
+
+struct UsageOverview: Equatable {
+    let totalRequests: Int
+    let successCount: Int
+    let failureCount: Int
+    let canceledCount: Int
+    let totalTokens: Int
+    let estimatedCost: Double?
+    let pricedRequests: Int?
+    let timeline: [(date: Date, tokens: Double)]
+
+    static func == (lhs: UsageOverview, rhs: UsageOverview) -> Bool {
+        lhs.totalRequests == rhs.totalRequests && lhs.successCount == rhs.successCount
+            && lhs.failureCount == rhs.failureCount && lhs.totalTokens == rhs.totalTokens
+            && lhs.estimatedCost == rhs.estimatedCost && lhs.timeline.count == rhs.timeline.count
+    }
+
+    var errorRate: Double {
+        totalRequests > 0 ? Double(failureCount) / Double(totalRequests) * 100 : 0
+    }
+
+    func tokenSeries(period: UsagePeriod, now: Date = Date()) -> [Double] {
+        let bucket = period.bucketSeconds
+        let start = now.addingTimeInterval(-period.seconds).timeIntervalSince1970
+        let count = Int(period.seconds / bucket)
+        var bins = Array(repeating: 0.0, count: count)
+        for point in timeline {
+            let index = Int(floor((point.date.timeIntervalSince1970 - start) / bucket))
+            if index >= 0 && index < count { bins[index] += point.tokens }
+        }
+        return bins
+    }
+
+    static func merge(_ items: [UsageOverview]) -> UsageOverview? {
+        guard !items.isEmpty else { return nil }
+        if items.count == 1 { return items[0] }
+        let totalReq = items.reduce(0) { $0 + $1.totalRequests }
+        let totalSuccess = items.reduce(0) { $0 + $1.successCount }
+        let totalFail = items.reduce(0) { $0 + $1.failureCount }
+        let totalCancel = items.reduce(0) { $0 + $1.canceledCount }
+        let totalTok = items.reduce(0) { $0 + $1.totalTokens }
+        let costs = items.compactMap(\.estimatedCost)
+        let totalCost = costs.isEmpty ? nil : costs.reduce(0, +)
+        let priced = items.compactMap(\.pricedRequests)
+        let totalPriced = priced.isEmpty ? nil : priced.reduce(0, +)
+        let allTimeline = items.flatMap(\.timeline).sorted { $0.date < $1.date }
+        return UsageOverview(
+            totalRequests: totalReq,
+            successCount: totalSuccess,
+            failureCount: totalFail,
+            canceledCount: totalCancel,
+            totalTokens: totalTok,
+            estimatedCost: totalCost,
+            pricedRequests: totalPriced,
+            timeline: allTimeline
+        )
+    }
+}
+
+enum UsagePeriod: String, CaseIterable, Identifiable, Codable {
+    case day = "Last 24 hours"
+    case week = "Last 7 days"
+    case month = "Last 30 days"
+    var id: Self { self }
+    var shortLabel: String { self == .day ? "24h" : self == .week ? "7d" : "30d" }
+    var seconds: TimeInterval { self == .day ? 86_400 : self == .week ? 604_800 : 2_592_000 }
+    var bucketSeconds: TimeInterval { self == .day ? 3_600 : self == .week ? 43_200 : 86_400 }
+    var codexLBTimeframe: String { self == .day ? "24h" : self == .week ? "7d" : "30d" }
+
+    func easyCPAQuery(ending end: Date = Date()) -> [String: Any] {
+        [
+            "startMs": Int64(end.addingTimeInterval(-seconds).timeIntervalSince1970 * 1000),
+            "endMs": Int64(end.timeIntervalSince1970 * 1000),
+            "bucket": self == .day ? "hour" : "day",
+            "timezoneOffsetMinutes": -TimeZone.current.secondsFromGMT(for: end) / 60,
+        ]
+    }
+}
+
+// MARK: - Quota Windows & Reset Credits
+
+struct QuotaWindow: Equatable {
+    let label: String
+    let remaining: Double?
+    let reset: Date?
+    let duration: TimeInterval?
+
+    func pace(now: Date = Date()) -> (expected: Double, text: String)? {
+        guard let remaining, let reset, let duration, duration > 0 else { return nil }
+        let until = reset.timeIntervalSince(now)
+        guard until > 0, until < duration else { return nil }
+        let expected = min(100, max(0, until / duration * 100))
+        let elapsed = duration - until
+        let used = 100 - remaining
+        guard elapsed >= max(300, duration * 0.05) else { return nil }
+        if used <= 0.1 { return (expected, "Unused") }
+        let rate = used / elapsed
+        let remainingTime = remaining / rate
+        if remainingTime < until - 60 {
+            return (expected, "Runs out in \(shortDuration(remainingTime))")
+        }
+        let reserve = Int((remaining - rate * until).rounded())
+        if reserve >= 5 { return (expected, "\(reserve)% in reserve") }
+        return (expected, "On pace")
+    }
+}
+
+enum QuotaResetKind: Equatable {
+    case claudeGrant(grantID: String, organizationID: String?, clears: [String], label: String)
+    case codexCredit(creditID: String?)
+    case codexLBCredit
+}
+
+struct QuotaResetOption: Equatable {
+    let id: String
+    let buttonTitle: String
+    let shortTitle: String
+    let detailText: String
+    let remainingCount: Int
+    let expiresAt: Date?
+    let kind: QuotaResetKind
+}
+
+struct AccountQuota: Equatable {
+    let windows: [QuotaWindow]
+    let plan: String?
+    let balance: String?
+    let resetCredits: Int?
+    let creditExpiry: Date?
+    let resetOptions: [QuotaResetOption]
+
+    init(
+        windows: [QuotaWindow],
+        plan: String? = nil,
+        balance: String? = nil,
+        resetCredits: Int? = nil,
+        creditExpiry: Date? = nil,
+        resetOptions: [QuotaResetOption] = []
+    ) {
+        self.windows = windows
+        self.plan = plan
+        self.balance = balance
+        self.resetCredits = resetCredits
+        self.creditExpiry = creditExpiry
+        self.resetOptions = resetOptions
+    }
+
+    init(provider: String, json: [String: Any], now: Date = Date()) {
+        var rows: [QuotaWindow] = []
+        func remaining(_ value: Any?) -> Double? {
+            guard let used = quotaNumber(value) else { return nil }
+            return min(100, max(0, 100 - used))
+        }
+        let lowerProvider = provider.lowercased()
+        if lowerProvider == "claude" || lowerProvider == "anthropic" {
+            for (key, label, duration) in [
+                ("five_hour", "5h", 18_000.0), ("seven_day", "Weekly", 604_800.0),
+                ("seven_day_opus", "Opus", 604_800.0), ("seven_day_sonnet", "Sonnet", 604_800.0),
+                ("seven_day_cowork", "Cowork", 604_800.0), ("seven_day_oauth_apps", "OAuth apps", 604_800.0),
+                ("iguana_necktie", "Fable / Mythos", 604_800.0)
+            ] {
+                guard let row = json[key] as? [String: Any] else { continue }
+                let left = remaining(row["utilization"])
+                let reset = quotaDate(row["resets_at"] ?? row["resetsAt"])
+                if left != nil || reset != nil {
+                    rows.append(QuotaWindow(label: label, remaining: left, reset: reset, duration: duration))
+                }
+            }
+            for entry in json["limits"] as? [[String: Any]] ?? [] {
+                let kind = (entry["kind"] as? String ?? "").lowercased()
+                let group = (entry["group"] as? String ?? "").lowercased()
+                let scope = entry["scope"] as? [String: Any]
+                let model = scope?["model"] as? [String: Any]
+                let rawModelName = ((model?["display_name"] ?? model?["displayName"] ?? model?["id"]) as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let label: String?
+                let duration: Double?
+                if let rawModelName, !rawModelName.isEmpty {
+                    label = rawModelName.lowercased() == "fable" ? "Fable / Mythos" : rawModelName
+                    duration = (group == "weekly" || kind.contains("weekly")) ? 604_800.0
+                        : (group == "session" || kind.contains("session")) ? 18_000.0 : nil
+                } else if kind == "session" && !rows.contains(where: { $0.label == "5h" }) {
+                    label = "5h"
+                    duration = 18_000.0
+                } else if kind == "weekly_all" && !rows.contains(where: { $0.label == "Weekly" }) {
+                    label = "Weekly"
+                    duration = 604_800.0
+                } else {
+                    label = nil
+                    duration = nil
+                }
+                guard let label, !rows.contains(where: { $0.label.lowercased() == label.lowercased() }) else { continue }
+                let left = remaining(entry["percent_precise"] ?? entry["percentPrecise"] ?? entry["percent"])
+                let reset = quotaDate(entry["resets_at"] ?? entry["resetsAt"])
+                if left != nil || reset != nil {
+                    rows.append(QuotaWindow(label: label, remaining: left, reset: reset, duration: duration))
+                }
+            }
+            if let extra = (json["extra_usage"] ?? json["extraUsage"]) as? [String: Any], extra["is_enabled"] as? Bool == true,
+               let left = remaining(extra["utilization"]) {
+                rows.append(QuotaWindow(label: "Extra usage", remaining: left, reset: nil, duration: nil))
+            }
+        } else if lowerProvider == "codex" || lowerProvider == "openai" {
+            func addLimits(_ value: Any?, prefix: String = "") {
+                guard let limit = value as? [String: Any] else { return }
+                for (snake, camel, fallback) in [("primary_window", "primaryWindow", "Primary"), ("secondary_window", "secondaryWindow", "Secondary")] {
+                    guard let row = (limit[snake] ?? limit[camel]) as? [String: Any] else { continue }
+                    let duration = quotaNumber(row["limit_window_seconds"] ?? row["limitWindowSeconds"])
+                    let label = duration == 18_000 ? "5h" : duration == 604_800 ? "Weekly" : fallback
+                    let reset = quotaDate(row["reset_at"] ?? row["resetAt"])
+                        ?? quotaNumber(row["reset_after_seconds"] ?? row["resetAfterSeconds"]).map { now.addingTimeInterval($0) }
+                    let reached = limit["limit_reached"] as? Bool == true || limit["allowed"] as? Bool == false
+                    let left = remaining(row["used_percent"] ?? row["usedPercent"]) ?? (reached && reset != nil ? 0 : nil)
+                    rows.append(QuotaWindow(label: prefix + label, remaining: left, reset: reset, duration: duration))
+                }
+            }
+            addLimits(json["rate_limit"] ?? json["rateLimit"])
+            addLimits(json["code_review_rate_limit"] ?? json["codeReviewRateLimit"], prefix: "Review ")
+            for entry in (json["additional_rate_limits"] ?? json["additionalRateLimits"]) as? [[String: Any]] ?? [] {
+                let label = (entry["limit_name"] ?? entry["limitName"]) as? String ?? "Additional"
+                addLimits(entry["rate_limit"] ?? entry["rateLimit"], prefix: label + " ")
+            }
+        } else if lowerProvider == "plugin" {
+            for group in json["groups"] as? [[String: Any]] ?? [] {
+                let title = (group["displayName"] ?? group["display_name"]) as? String
+                for bucket in group["buckets"] as? [[String: Any]] ?? [] {
+                    let window = bucket["window"] as? String
+                    let left = quotaNumber(bucket["remainingFraction"] ?? bucket["remaining_fraction"]).map { min(100, max(0, $0 * 100)) }
+                    let reset = quotaDate(bucket["resetTime"] ?? bucket["reset_time"])
+                    let label = [title, window].compactMap { $0 }.joined(separator: " · ")
+                    rows.append(QuotaWindow(label: label.isEmpty ? "Quota" : label, remaining: left, reset: reset, duration: nil))
+                }
+            }
+        } else if lowerProvider == "copilot",
+                  let snapshots = json["quota_snapshots"] as? [String: Any] {
+            for (key, label) in [("premium_interactions", "Premium"), ("chat", "Chat"), ("completions", "Completions")] {
+                guard let row = snapshots[key] as? [String: Any] else { continue }
+                let left = row["unlimited"] as? Bool == true ? 100 : quotaNumber(row["percent_remaining"]).map { min(100, max(0, $0)) }
+                rows.append(QuotaWindow(label: label, remaining: left, reset: quotaDate(json["quota_reset_date"]), duration: nil))
+            }
+        }
+        windows = rows
+        let subscription = json["subscription"] as? [String: Any]
+        let claudeProfile = json["claude_profile"] as? [String: Any]
+        let rawPlan = parseClaudeProfilePlan(claudeProfile)
+            ?? (json["plan_type"] ?? json["planType"] ?? json["copilot_plan"]
+                ?? subscription?["plan"] ?? subscription?["tierName"] ?? subscription?["tier_name"]) as? String
+        plan = formatPlanName(rawPlan)
+        let credits = json["credits"] as? [String: Any]
+        balance = credits?["unlimited"] as? Bool == true ? "Unlimited"
+            : quotaNumber(credits?["balance"]).map { "\($0.formatted()) credits" }
+
+        let claudeOrgID = ((claudeProfile?["organization"] as? [String: Any])?["uuid"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedClaudeResets = (lowerProvider == "claude" || lowerProvider == "anthropic")
+            ? parseClaudeResetOptions(json["cedar_ember"] as? [String: Any], organizationID: claudeOrgID, now: now)
+            : []
+        let parsedCodexReset = (lowerProvider == "codex" || lowerProvider == "openai")
+            ? parseCodexResetOption((json["rate_limit_reset_credits"] ?? json["rateLimitResetCredits"]) as? [String: Any], now: now)
+            : nil
+
+        resetOptions = parsedClaudeResets + (parsedCodexReset.map { [$0] } ?? [])
+
+        let reset = (json["rate_limit_reset_credits"] ?? json["rateLimitResetCredits"]) as? [String: Any]
+        let codexCount = (reset?["applicable_available_count"] ?? reset?["applicableAvailableCount"]
+            ?? reset?["available_count"] ?? reset?["availableCount"]).flatMap(quotaInt)
+        let claudeCount = parsedClaudeResets.isEmpty ? nil : parsedClaudeResets.reduce(0) { $0 + $1.remainingCount }
+        resetCredits = claudeCount ?? codexCount
+
+        let items = (reset?["credits"] ?? reset?["items"]) as? [[String: Any]] ?? []
+        let codexExpiry = items.filter { ($0["status"] as? String ?? "available") == "available" }
+            .compactMap { quotaDate($0["expires_at"] ?? $0["expiresAt"]) }
+            .filter { $0 > now }.min()
+        let claudeExpiry = parsedClaudeResets.compactMap(\.expiresAt).filter { $0 > now }.min()
+        creditExpiry = claudeExpiry ?? codexExpiry
+    }
+}
+
+// MARK: - Parsing & Formatting Helpers
+
+func shortDuration(_ seconds: TimeInterval) -> String {
+    let minutes = max(0, Int((seconds / 60).rounded()))
+    if minutes >= 1_440 { return "\(minutes / 1_440)d \((minutes % 1_440) / 60)h" }
+    if minutes >= 60 { return "\(minutes / 60)h \(minutes % 60)m" }
+    return "\(minutes)m"
+}
+
+func quotaNumber(_ value: Any?) -> Double? {
+    let result: Double?
+    if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+        result = number.doubleValue
+    } else {
+        result = (value as? String).flatMap(Double.init)
+    }
+    return result?.isFinite == true ? result : nil
+}
+
+func quotaInt(_ value: Any?) -> Int? {
+    if let i = value as? Int { return i }
+    if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+        return number.intValue
+    }
+    if let str = value as? String { return Int(str.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    return nil
+}
+
+func quotaBool(_ value: Any?) -> Bool? {
+    if let flag = value as? Bool { return flag }
+    if let str = value as? String {
+        switch str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "true", "1", "yes": return true
+        case "false", "0", "no": return false
+        default: return nil
+        }
+    }
+    return nil
+}
+
+func quotaDate(_ value: Any?) -> Date? {
+    if let raw = value as? String, let date = ISO8601DateFormatter.fractional.date(from: raw)
+        ?? ISO8601DateFormatter.standard.date(from: raw) { return date }
+    guard let number = quotaNumber(value), number > 0 else { return nil }
+    return Date(timeIntervalSince1970: number > 100_000_000_000 ? number / 1000 : number)
+}
+
+func formatPlanName(_ raw: String?) -> String? {
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+    let lower = trimmed.lowercased().replacingOccurrences(of: "-", with: "_")
+    if lower.contains("ultra") || lower.contains("max_20x") || lower.contains("max 20x") { return "Ultra" }
+    if lower.contains("max_5x") || lower.contains("max 5x") { return "Max" }
+    switch lower {
+    case "max", "claude_max": return "Max"
+    case "pro", "claude_pro": return "Pro"
+    case "prolite": return "Prolite"
+    case "promax": return "Promax"
+    case "plus": return "Plus"
+    case "team", "claude_team": return "Team"
+    case "enterprise", "claude_enterprise": return "Enterprise"
+    case "free": return "Free"
+    case "business": return "Business"
+    case "individual": return "Individual"
+    default:
+        return trimmed.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+}
+
+func parseClaudeProfilePlan(_ profile: [String: Any]?) -> String? {
+    guard let profile else { return nil }
+    let account = profile["account"] as? [String: Any]
+    let org = profile["organization"] as? [String: Any]
+    if let displayName = (org?["plan_display_name"] ?? org?["planDisplayName"]) as? String,
+       let formatted = formatPlanName(displayName) {
+        return formatted
+    }
+    if quotaBool(account?["has_claude_ultra"] ?? account?["hasClaudeUltra"]) == true {
+        return "Ultra"
+    }
+    if let tier = (org?["rate_limit_tier"] ?? org?["rateLimitTier"]) as? String {
+        let lower = tier.lowercased()
+        if lower.contains("ultra") || lower.contains("20x") { return "Ultra" }
+        if lower.contains("5x") { return "Max" }
+    }
+    let orgType = ((org?["organization_type"] ?? org?["organizationType"]) as? String ?? "").lowercased()
+    if orgType.contains("ultra") { return "Ultra" }
+    let hasMax = quotaBool(account?["has_claude_max"] ?? account?["hasClaudeMax"])
+    let hasPro = quotaBool(account?["has_claude_pro"] ?? account?["hasClaudePro"])
+    if hasMax == true { return "Max" }
+    if hasPro == true { return "Pro" }
+    let subStatus = ((org?["subscription_status"] ?? org?["subscriptionStatus"]) as? String ?? "").lowercased()
+    if orgType == "claude_enterprise" && (subStatus.isEmpty || subStatus == "active") { return "Enterprise" }
+    if orgType == "claude_team" && (subStatus.isEmpty || subStatus == "active") { return "Team" }
+    if hasMax == false && hasPro == false { return "Free" }
+    return nil
+}
+
+func parseClaudeResetOptions(_ block: [String: Any]?, organizationID: String?, now: Date = Date()) -> [QuotaResetOption] {
+    guard let block, quotaBool(block["eligible"]) == true else { return [] }
+    if let cooldown = quotaDate(block["cooldown_until"] ?? block["cooldownUntil"]), cooldown > now {
+        return []
+    }
+    let atLimit = quotaBool(block["at_limit"] ?? block["atLimit"]) ?? false
+    let nextGrantID = (block["next_grant_id"] ?? block["nextGrantId"]) as? String
+    let rawGrants = block["grants"] as? [[String: Any]] ?? []
+
+    struct UsableGrant {
+        let id: String
+        let label: String
+        let resetsLeft: Int
+        let clears: [String]
+        let endsAt: Date?
+        let shortTitle: String
+        let detailText: String
+        let sortRank: Int
+    }
+
+    var usable: [UsableGrant] = []
+    for raw in rawGrants {
+        guard let id = (raw["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { continue }
+        guard let left = quotaInt(raw["resets_left"] ?? raw["resetsLeft"]), left > 0 else { continue }
+        if quotaBool(raw["paused"]) == true { continue }
+        guard quotaBool(raw["usable_now"] ?? raw["usableNow"]) == true else { continue }
+        let requiresLimit = quotaBool(raw["use_requires_limit"] ?? raw["useRequiresLimit"]) ?? true
+        if requiresLimit && !atLimit { continue }
+        if let starts = quotaDate(raw["starts_at"] ?? raw["startsAt"]), starts > now { continue }
+        let ends = quotaDate(raw["ends_at"] ?? raw["endsAt"])
+        if let ends, ends <= now { continue }
+
+        let clears = (raw["clears"] as? [String] ?? []).map { $0.lowercased() }
+        let label = ((raw["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let clearsWeekly = clears.contains("seven_day")
+        let clearsFable = clears.contains("seven_day_overage_included")
+        let clearsFiveHour = clears.contains("five_hour")
+
+        let shortTitle: String
+        let detailText: String
+        let rank: Int
+        if clearsWeekly && clearsFable {
+            shortTitle = "Reset Full"
+            detailText = "Clears Weekly + Fable / Mythos limits"
+            rank = 0
+        } else if clearsWeekly {
+            shortTitle = "Reset Weekly"
+            detailText = clearsFiveHour ? "Clears 5h + Weekly limits" : "Clears Weekly limit"
+            rank = 1
+        } else if clearsFable {
+            shortTitle = "Reset Fable"
+            detailText = "Clears Fable / Mythos cap"
+            rank = 2
+        } else if clearsFiveHour {
+            shortTitle = "Reset 5h"
+            detailText = "Clears 5h session limit"
+            rank = 3
+        } else {
+            shortTitle = "Reset Quota"
+            detailText = label.isEmpty ? "Resets active rate limit" : label
+            rank = 4
+        }
+        usable.append(UsableGrant(
+            id: id, label: label, resetsLeft: left, clears: clears,
+            endsAt: ends, shortTitle: shortTitle, detailText: detailText, sortRank: rank
+        ))
+    }
+
+    var grouped: [String: [UsableGrant]] = [:]
+    var order: [String] = []
+    for grant in usable.sorted(by: { lhs, rhs in
+        if lhs.sortRank != rhs.sortRank { return lhs.sortRank < rhs.sortRank }
+        if lhs.id == nextGrantID { return true }
+        if rhs.id == nextGrantID { return false }
+        let a = lhs.endsAt ?? .distantFuture
+        let b = rhs.endsAt ?? .distantFuture
+        if a != b { return a < b }
+        return lhs.id < rhs.id
+    }) {
+        if grouped[grant.shortTitle] == nil {
+            order.append(grant.shortTitle)
+            grouped[grant.shortTitle] = []
+        }
+        grouped[grant.shortTitle]?.append(grant)
+    }
+
+    return order.compactMap { title in
+        guard let list = grouped[title], let chosen = list.first else { return nil }
+        let totalLeft = list.reduce(0) { $0 + $1.resetsLeft }
+        let earliestExpiry = list.compactMap(\.endsAt).min()
+        let compactLabel: String
+        switch chosen.shortTitle {
+        case "Reset Full": compactLabel = "\(totalLeft) full"
+        case "Reset Weekly": compactLabel = "\(totalLeft) weekly"
+        case "Reset Fable": compactLabel = "\(totalLeft) fable"
+        case "Reset 5h": compactLabel = "\(totalLeft) 5h"
+        default: compactLabel = totalLeft == 1 ? "1 reset" : "\(totalLeft) resets"
+        }
+        return QuotaResetOption(
+            id: "claude:\(chosen.id)",
+            buttonTitle: compactLabel,
+            shortTitle: chosen.shortTitle,
+            detailText: chosen.detailText,
+            remainingCount: totalLeft,
+            expiresAt: earliestExpiry,
+            kind: .claudeGrant(
+                grantID: chosen.id,
+                organizationID: organizationID,
+                clears: chosen.clears,
+                label: chosen.label
+            )
+        )
+    }
+}
+
+func parseCodexResetOption(_ payload: [String: Any]?, now: Date = Date()) -> QuotaResetOption? {
+    guard let payload else { return nil }
+    let items = (payload["credits"] ?? payload["items"]) as? [[String: Any]] ?? []
+    var availableItems: [(id: String?, expiry: Date?)] = []
+    for item in items {
+        let status = ((item["status"] as? String) ?? "available").lowercased()
+        guard status == "available" else { continue }
+        let expiry = quotaDate(item["expires_at"] ?? item["expiresAt"])
+        if let expiry, expiry <= now { continue }
+        let creditID = ((item["credit_id"] ?? item["creditId"] ?? item["id"]) as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        availableItems.append((creditID?.isEmpty == true ? nil : creditID, expiry))
+    }
+    availableItems.sort { ($0.expiry ?? .distantFuture) < ($1.expiry ?? .distantFuture) }
+    let count = quotaInt(payload["applicable_available_count"] ?? payload["applicableAvailableCount"]
+        ?? payload["available_count"] ?? payload["availableCount"]) ?? availableItems.count
+    guard count > 0 else { return nil }
+    let earliest = availableItems.first
+    return QuotaResetOption(
+        id: "codex",
+        buttonTitle: count == 1 ? "1 reset" : "\(count) resets",
+        shortTitle: "Reset Quota",
+        detailText: "Consumes 1 ChatGPT / Codex rate-limit reset credit",
+        remainingCount: count,
+        expiresAt: earliest?.expiry,
+        kind: .codexCredit(creditID: earliest?.id)
+    )
+}
+
+func menuBarWindowTag(for label: String) -> String {
+    switch label {
+    case "5h": return "5h"
+    case "Weekly": return "W"
+    case "Fable / Mythos", "Fable": return "F"
+    default: return label
+    }
+}
+
+func selectMenuBarWindows(
+    from windows: [QuotaWindow],
+    showFiveHours: Bool,
+    showWeekly: Bool,
+    showFable: Bool
+) -> [(tag: String, remaining: Double)] {
+    let preferredLabels = [
+        (showFiveHours, "5h"),
+        (showWeekly, "Weekly"),
+        (showFable, "Fable / Mythos"),
+    ].filter(\.0).map(\.1)
+
+    var selected: [(tag: String, remaining: Double)] = []
+    for label in preferredLabels {
+        guard selected.count < 2 else { break }
+        if let remaining = windows.first(where: { $0.label == label })?.remaining {
+            selected.append((menuBarWindowTag(for: label), remaining))
+        }
+    }
+    if selected.isEmpty {
+        selected = Array(windows.compactMap { w in
+            w.remaining.map { (menuBarWindowTag(for: w.label), $0) }
+        }.prefix(2))
+    }
+    return selected
+}
+
+func groupAccountsByProvider(_ accounts: [PoolAccount]) -> [(provider: ProviderKind, accounts: [PoolAccount])] {
+    var order: [ProviderKind] = []
+    var grouped: [ProviderKind: [PoolAccount]] = [:]
+    for account in accounts {
+        let kind = account.providerKind
+        if grouped[kind] == nil {
+            order.append(kind)
+            grouped[kind] = []
+        }
+        grouped[kind]?.append(account)
+    }
+    return order.compactMap { kind in
+        grouped[kind].map { (kind, $0) }
+    }
+}
+
+func isCountedForQuota(_ account: PoolAccount) -> Bool {
+    !account.disabled && !account.requiresLogin
+}
+
+func formatQuotaPercent(_ value: Double) -> String {
+    guard value.isFinite else { return "0%" }
+    return "\(Int(min(max(value.rounded(), 0), 100)))%"
+}
+
+func accountEmailPrefix(_ value: String?) -> String? {
+    guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+    if let at = value.firstIndex(of: "@") {
+        let prefix = String(value[..<at])
+        return prefix.isEmpty ? value : prefix
+    }
+    if value.hasSuffix(".json") {
+        return String(value.dropLast(5))
+    }
+    return value
+}
+
+func accountMeterLabel(_ value: String?, maxWidth: CGFloat, width: (String) -> CGFloat) -> String? {
+    guard let value, !value.isEmpty else { return nil }
+    guard width(value) > maxWidth else { return value }
+    let marker = ".."
+    var kept = ""
+    for character in value {
+        let candidate = kept + String(character)
+        guard width(candidate + marker) <= maxWidth else { break }
+        kept = candidate
+    }
+    while kept.hasSuffix(".") { kept.removeLast() }
+    return kept + marker
+}
+
+func nextRoutingPriority(after priority: Int?) -> Int {
+    let current = priority ?? 0
+    if current == 0 { return 1 }
+    if current > 0 { return -1 }
+    return 0
+}
+
+func nextCodexLBRoutingPolicy(after policy: String?) -> String {
+    switch (policy ?? "normal").lowercased() {
+    case "normal": return "burn_first"
+    case "burn_first", "burn-first": return "preserve"
+    default: return "normal"
+    }
+}
+
+func routingPriorityPresentation(_ priority: Int?) -> RoutingPriorityPresentation {
+    let value = priority ?? 0
+    if value > 0 {
+        return RoutingPriorityPresentation(label: value == 1 ? "Priority +1" : "Priority +\(value)", tone: .burnFirst, symbolName: "flame.fill")
+    }
+    if value < 0 {
+        return RoutingPriorityPresentation(label: "Priority \(value)", tone: .preserve, symbolName: "shield")
+    }
+    return RoutingPriorityPresentation(label: "Normal", tone: .neutral, symbolName: nil)
+}
+
+func normalizeServerURL(_ raw: String) -> String? {
+    var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if !trimmed.contains("://") { trimmed = "http://" + trimmed }
+    guard let url = URL(string: trimmed),
+          let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+          url.host != nil else { return nil }
+    var text = url.absoluteString
+    while text.hasSuffix("/") { text.removeLast() }
+    return text
+}
+
+// MARK: - PKCE & JWT Helpers
+
+func base64URLEncode(_ data: Data) -> String {
+    data.base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-")
+        .replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "=", with: "")
+}
+
+func generatePKCEPair() -> (verifier: String, challenge: String) {
+    var bytes = [UInt8](repeating: 0, count: 32)
+    _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+    let verifier = base64URLEncode(Data(bytes))
+    let challenge = pkceChallenge(for: verifier)
+    return (verifier, challenge)
+}
+
+func pkceChallenge(for verifier: String) -> String {
+    let hash = SHA256.hash(data: Data(verifier.utf8))
+    return base64URLEncode(Data(hash))
+}
+
+func decodeJWTPayload(_ jwt: String) -> [String: Any]? {
+    let parts = jwt.split(separator: ".")
+    guard parts.count >= 2 else { return nil }
+    var base64 = String(parts[1])
+        .replacingOccurrences(of: "-", with: "+")
+        .replacingOccurrences(of: "_", with: "/")
+    let rem = base64.count % 4
+    if rem > 0 { base64 += String(repeating: "=", count: 4 - rem) }
+    guard let data = Data(base64Encoded: base64) else { return nil }
+    return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+}
+
+// MARK: - App Versions & Self-Update Verification
+
+func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+    func split(_ value: String) -> (core: [Int], pre: [String]) {
+        var text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("v") || text.hasPrefix("V") { text.removeFirst() }
+        text = String(text.split(separator: "+", maxSplits: 1).first ?? "")
+        let parts = text.split(separator: "-", maxSplits: 1).map(String.init)
+        let core = (parts.first ?? "").split(separator: ".").map { Int($0) ?? 0 }
+        let pre = parts.count > 1 ? parts[1].split(separator: ".").map(String.init) : []
+        return (core, pre)
+    }
+    let a = split(lhs), b = split(rhs)
+    for index in 0..<max(a.core.count, b.core.count, 3) {
+        let x = index < a.core.count ? a.core[index] : 0
+        let y = index < b.core.count ? b.core[index] : 0
+        if x != y { return x < y ? .orderedAscending : .orderedDescending }
+    }
+    switch (a.pre.isEmpty, b.pre.isEmpty) {
+    case (true, true): return .orderedSame
+    case (true, false): return .orderedDescending
+    case (false, true): return .orderedAscending
+    case (false, false):
+        for index in 0..<max(a.pre.count, b.pre.count) {
+            guard index < a.pre.count else { return .orderedAscending }
+            guard index < b.pre.count else { return .orderedDescending }
+            let x = a.pre[index], y = b.pre[index]
+            if x == y { continue }
+            if let xi = Int(x), let yi = Int(y) { return xi < yi ? .orderedAscending : .orderedDescending }
+            return x < y ? .orderedAscending : .orderedDescending
+        }
+        return .orderedSame
+    }
+}
+
+func isNewerVersion(_ candidate: String, than current: String) -> Bool {
+    compareVersions(candidate, current) == .orderedDescending
+}
+
+func isAppUpdateAsset(_ name: String) -> Bool {
+    name.hasPrefix("PoolBar-") && name.hasSuffix(".dmg")
+}
+
+func sha256FromDigest(_ digest: String?) -> String? {
+    guard let digest, digest.lowercased().hasPrefix("sha256:") else { return nil }
+    let hex = String(digest.dropFirst(7)).lowercased()
+    return hex.count == 64 && hex.allSatisfy(\.isHexDigit) ? hex : nil
+}
+
+func canSelfUpdate(bundlePath: String) -> Bool {
+    bundlePath.hasSuffix(".app") && !bundlePath.hasPrefix("/Volumes/") && !bundlePath.contains("/AppTranslocation/")
+}
+
+extension ISO8601DateFormatter {
+    static let fractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    static let standard: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+}

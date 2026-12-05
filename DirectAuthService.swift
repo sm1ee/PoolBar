@@ -1,0 +1,808 @@
+import AppKit
+import Darwin
+import Foundation
+import Security
+
+// MARK: - Keychain Storage
+
+enum PoolBarKeychain {
+    private static let service = "io.smlee.poolbar"
+
+    static func save(_ value: String, account: String) {
+        let data = Data(value.utf8)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+        var add = query
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    static func read(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let value = String(data: data, encoding: .utf8) else { return nil }
+        return value
+    }
+
+    static func delete(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    static func saveJSON<T: Encodable>(_ object: T, account: String) {
+        guard let data = try? JSONEncoder().encode(object),
+              let string = String(data: data, encoding: .utf8) else { return }
+        save(string, account: account)
+    }
+
+    static func readJSON<T: Decodable>(_ type: T.Type, account: String) -> T? {
+        guard let string = read(account: account),
+              let data = string.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+}
+
+struct DirectOAuthTokens: Codable, Equatable {
+    var accessToken: String
+    var refreshToken: String?
+    var idToken: String?
+    var expiresAt: Date?
+    var clientID: String?
+}
+
+// MARK: - Loopback OAuth Callback Listener
+
+final class LoopbackOAuthServer: @unchecked Sendable {
+    private let listenFD: Int32
+    let port: UInt16
+    private let lock = NSLock()
+    private var closed = false
+
+    init(port: UInt16) throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: "PoolBar.OAuth", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to open local callback socket."])
+        }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else {
+            Darwin.close(fd)
+            throw NSError(domain: "PoolBar.OAuth", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Local callback port \(port) is busy."])
+        }
+        guard Darwin.listen(fd, 4) == 0 else {
+            Darwin.close(fd)
+            throw NSError(domain: "PoolBar.OAuth", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to listen on port \(port)."])
+        }
+        self.listenFD = fd
+        self.port = port
+    }
+
+    func waitForCallback(expectedPath: String, timeout: TimeInterval = 180) async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let deadline = Date().addingTimeInterval(timeout)
+                while Date() < deadline {
+                    if self.isClosed {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    var pfd = pollfd(fd: self.listenFD, events: Int16(POLLIN), revents: 0)
+                    let ready = Darwin.poll(&pfd, 1, 250)
+                    if ready <= 0 { continue }
+                    let clientFD = Darwin.accept(self.listenFD, nil, nil)
+                    if clientFD < 0 { continue }
+                    var buffer = [UInt8](repeating: 0, count: 8192)
+                    let n = Darwin.recv(clientFD, &buffer, buffer.count, 0)
+                    guard n > 0, let requestText = String(bytes: buffer[0..<n], encoding: .utf8),
+                          let firstLine = requestText.components(separatedBy: "\r\n").first else {
+                        Darwin.close(clientFD)
+                        continue
+                    }
+                    let parts = firstLine.split(separator: " ")
+                    guard parts.count >= 2 else {
+                        Darwin.close(clientFD)
+                        continue
+                    }
+                    let rawTarget = String(parts[1])
+                    let fullURL = URL(string: "http://localhost:\(self.port)\(rawTarget)")
+                    let matchesPath = fullURL?.path == expectedPath
+                    let html = matchesPath
+                        ? "<!doctype html><html><body style='font-family:-apple-system,sans-serif;text-align:center;padding:48px;background:#111418;color:#f3f4f6'><h2>Signed in to PoolBar</h2><p style='color:#9ca3af'>You can close this tab and return to PoolBar.</p></body></html>"
+                        : "<!doctype html><html><body>Not found</body></html>"
+                    let statusLine = matchesPath ? "HTTP/1.1 200 OK" : "HTTP/1.1 404 Not Found"
+                    let response = "\(statusLine)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(html.utf8.count)\r\nConnection: close\r\n\r\n\(html)"
+                    _ = response.withCString { Darwin.send(clientFD, $0, strlen($0), 0) }
+                    Darwin.close(clientFD)
+                    if matchesPath, let fullURL {
+                        self.close()
+                        continuation.resume(returning: fullURL)
+                        return
+                    }
+                }
+                self.close()
+                continuation.resume(throwing: NSError(domain: "PoolBar.OAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for browser sign-in."]))
+            }
+        }
+    }
+
+    private var isClosed: Bool {
+        lock.withLock { closed }
+    }
+
+    func close() {
+        lock.withLock {
+            guard !closed else { return }
+            closed = true
+            Darwin.close(listenFD)
+        }
+    }
+
+    deinit { close() }
+}
+
+// MARK: - Direct Provider Auth & Quota Service
+
+enum DirectAuthError: LocalizedError {
+    case missingTokens
+    case authExpired(String)
+    case http(Int, String)
+    case invalidResponse(String)
+    case cancelled
+
+    var errorDescription: String? {
+        switch self {
+        case .missingTokens: return "Missing saved credentials — please sign in again."
+        case .authExpired(let msg): return msg
+        case .http(let code, let msg): return "HTTP \(code): \(msg)"
+        case .invalidResponse(let msg): return msg
+        case .cancelled: return "Sign-in cancelled."
+        }
+    }
+}
+
+struct CopilotDevicePrompt {
+    let deviceCode: String
+    let userCode: String
+    let verificationURL: URL
+    let interval: Int
+    let expiresIn: Int
+}
+
+final class DirectProviderService: @unchecked Sendable {
+    private let session: URLSession
+
+    // Official public CLI OAuth parameters (same public clients used by Claude Code, Codex CLI, Copilot CLI)
+    private static let claudeClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+    private static let claudeAuthURL = "https://claude.ai/oauth/authorize"
+    private static let claudeTokenURL = "https://platform.claude.com/v1/oauth/token"
+    private static let claudeRedirectPort: UInt16 = 54545
+    private static let claudeRedirectPath = "/callback"
+    private static let claudeScope = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+
+    private static let codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
+    private static let codexAuthURL = "https://auth.openai.com/oauth/authorize"
+    private static let codexTokenURL = "https://auth.openai.com/oauth/token"
+    private static let codexRedirectPort: UInt16 = 1455
+    private static let codexRedirectPath = "/auth/callback"
+    private static let codexScope = "openid email profile offline_access"
+
+    private static let copilotClientID = "Iv1.b507a08c87ecfe98"
+
+    init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 30
+        cfg.httpMaximumConnectionsPerHost = 6
+        self.session = URLSession(configuration: cfg)
+    }
+
+    static func tokenKey(for accountID: String) -> String { "direct.oauth.\(accountID)" }
+
+    func saveTokens(_ tokens: DirectOAuthTokens, for accountID: String) {
+        PoolBarKeychain.saveJSON(tokens, account: Self.tokenKey(for: accountID))
+    }
+
+    func loadTokens(for accountID: String) -> DirectOAuthTokens? {
+        PoolBarKeychain.readJSON(DirectOAuthTokens.self, account: Self.tokenKey(for: accountID))
+    }
+
+    func deleteTokens(for accountID: String) {
+        PoolBarKeychain.delete(account: Self.tokenKey(for: accountID))
+    }
+
+    // MARK: - Interactive Browser OAuth (Claude & Codex)
+
+    struct PendingBrowserOAuth {
+        let provider: ProviderKind
+        let authURL: URL
+        let state: String
+        let verifier: String
+        let redirectURI: String
+        let expectedPath: String
+        let server: LoopbackOAuthServer?
+    }
+
+    func beginBrowserOAuth(provider: ProviderKind) throws -> PendingBrowserOAuth {
+        let pkce = generatePKCEPair()
+        var stateBytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, stateBytes.count, &stateBytes)
+        let state = base64URLEncode(Data(stateBytes))
+
+        switch provider {
+        case .claude:
+            let server = try? LoopbackOAuthServer(port: Self.claudeRedirectPort)
+            let redirectURI = "http://localhost:\(Self.claudeRedirectPort)\(Self.claudeRedirectPath)"
+            var comps = URLComponents(string: Self.claudeAuthURL)!
+            comps.queryItems = [
+                URLQueryItem(name: "code", value: "true"),
+                URLQueryItem(name: "client_id", value: Self.claudeClientID),
+                URLQueryItem(name: "response_type", value: "code"),
+                URLQueryItem(name: "redirect_uri", value: redirectURI),
+                URLQueryItem(name: "scope", value: Self.claudeScope),
+                URLQueryItem(name: "code_challenge", value: pkce.challenge),
+                URLQueryItem(name: "code_challenge_method", value: "S256"),
+                URLQueryItem(name: "state", value: state),
+            ]
+            return PendingBrowserOAuth(
+                provider: .claude,
+                authURL: comps.url!,
+                state: state,
+                verifier: pkce.verifier,
+                redirectURI: redirectURI,
+                expectedPath: Self.claudeRedirectPath,
+                server: server
+            )
+        case .codex:
+            let server = try? LoopbackOAuthServer(port: Self.codexRedirectPort)
+            let redirectURI = "http://localhost:\(Self.codexRedirectPort)\(Self.codexRedirectPath)"
+            var comps = URLComponents(string: Self.codexAuthURL)!
+            comps.queryItems = [
+                URLQueryItem(name: "client_id", value: Self.codexClientID),
+                URLQueryItem(name: "response_type", value: "code"),
+                URLQueryItem(name: "redirect_uri", value: redirectURI),
+                URLQueryItem(name: "scope", value: Self.codexScope),
+                URLQueryItem(name: "state", value: state),
+                URLQueryItem(name: "code_challenge", value: pkce.challenge),
+                URLQueryItem(name: "code_challenge_method", value: "S256"),
+                URLQueryItem(name: "prompt", value: "login"),
+                URLQueryItem(name: "id_token_add_organizations", value: "true"),
+                URLQueryItem(name: "codex_cli_simplified_flow", value: "true"),
+            ]
+            return PendingBrowserOAuth(
+                provider: .codex,
+                authURL: comps.url!,
+                state: state,
+                verifier: pkce.verifier,
+                redirectURI: redirectURI,
+                expectedPath: Self.codexRedirectPath,
+                server: server
+            )
+        default:
+            throw DirectAuthError.invalidResponse("Browser OAuth is supported for Claude and Codex.")
+        }
+    }
+
+    func completeBrowserOAuth(_ pending: PendingBrowserOAuth, manualCallbackURL: String? = nil) async throws -> (record: DirectAccountRecord, tokens: DirectOAuthTokens) {
+        let callbackURL: URL
+        if let manual = manualCallbackURL?.trimmingCharacters(in: .whitespacesAndNewlines), !manual.isEmpty {
+            pending.server?.close()
+            guard let parsed = URL(string: manual) else {
+                throw DirectAuthError.invalidResponse("Invalid callback URL.")
+            }
+            callbackURL = parsed
+        } else if let server = pending.server {
+            callbackURL = try await server.waitForCallback(expectedPath: pending.expectedPath)
+        } else {
+            throw DirectAuthError.invalidResponse("Local callback port was busy — please paste the callback URL.")
+        }
+
+        let items = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        if let err = items.first(where: { $0.name == "error" })?.value {
+            let desc = items.first(where: { $0.name == "error_description" })?.value ?? err
+            throw DirectAuthError.invalidResponse("OAuth error: \(desc)")
+        }
+        guard let code = items.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
+            throw DirectAuthError.invalidResponse("Missing authorization code in callback URL.")
+        }
+        if let returnedState = items.first(where: { $0.name == "state" })?.value, returnedState != pending.state {
+            throw DirectAuthError.invalidResponse("OAuth state mismatch.")
+        }
+
+        switch pending.provider {
+        case .claude:
+            let tokens = try await exchangeClaudeCode(code: code, state: pending.state, verifier: pending.verifier, redirectURI: pending.redirectURI)
+            let profile = try await fetchClaudeProfile(accessToken: tokens.accessToken)
+            let account = profile["account"] as? [String: Any]
+            let org = profile["organization"] as? [String: Any]
+            let email = (account?["email"] as? String) ?? "claude-account"
+            let orgUUID = (org?["uuid"] as? String)?.lowercased()
+            let plan = parseClaudeProfilePlan(profile)
+            let record = DirectAccountRecord(provider: .claude, email: email, organizationID: orgUUID, cachedPlan: plan)
+            return (record, tokens)
+
+        case .codex:
+            let tokens = try await exchangeCodexCode(code: code, verifier: pending.verifier, redirectURI: pending.redirectURI)
+            let (email, accountID, plan) = extractCodexIdentity(from: tokens)
+            let record = DirectAccountRecord(provider: .codex, email: email ?? "codex-account", accountID: accountID, cachedPlan: plan)
+            return (record, tokens)
+
+        default:
+            throw DirectAuthError.invalidResponse("Unsupported browser OAuth provider.")
+        }
+    }
+
+    private func exchangeClaudeCode(code: String, state: String, verifier: String, redirectURI: String) async throws -> DirectOAuthTokens {
+        var req = URLRequest(url: URL(string: Self.claudeTokenURL)!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "grant_type": "authorization_code",
+            "code": code,
+            "state": state,
+            "client_id": Self.claudeClientID,
+            "redirect_uri": redirectURI,
+            "code_verifier": verifier,
+        ])
+        let (data, resp) = try await session.data(for: req)
+        let codeStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(codeStatus),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let access = json["access_token"] as? String, !access.isEmpty else {
+            let msg = String(data: data, encoding: .utf8) ?? "Token exchange failed"
+            throw DirectAuthError.http(codeStatus, String(msg.prefix(200)))
+        }
+        let expiresIn = quotaNumber(json["expires_in"])
+        return DirectOAuthTokens(
+            accessToken: access,
+            refreshToken: json["refresh_token"] as? String,
+            idToken: nil,
+            expiresAt: expiresIn.map { Date().addingTimeInterval($0) },
+            clientID: Self.claudeClientID
+        )
+    }
+
+    private func exchangeCodexCode(code: String, verifier: String, redirectURI: String) async throws -> DirectOAuthTokens {
+        var req = URLRequest(url: URL(string: Self.codexTokenURL)!)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        var form = URLComponents()
+        form.queryItems = [
+            URLQueryItem(name: "grant_type", value: "authorization_code"),
+            URLQueryItem(name: "client_id", value: Self.codexClientID),
+            URLQueryItem(name: "code", value: code),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "code_verifier", value: verifier),
+        ]
+        req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
+        let (data, resp) = try await session.data(for: req)
+        let codeStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(codeStatus),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let access = json["access_token"] as? String, !access.isEmpty else {
+            let msg = String(data: data, encoding: .utf8) ?? "Token exchange failed"
+            throw DirectAuthError.http(codeStatus, String(msg.prefix(200)))
+        }
+        let expiresIn = quotaNumber(json["expires_in"])
+        return DirectOAuthTokens(
+            accessToken: access,
+            refreshToken: json["refresh_token"] as? String,
+            idToken: json["id_token"] as? String,
+            expiresAt: expiresIn.map { Date().addingTimeInterval($0) },
+            clientID: Self.codexClientID
+        )
+    }
+
+    // MARK: - GitHub Copilot Device Flow
+
+    func startCopilotDeviceFlow() async throws -> CopilotDevicePrompt {
+        var req = URLRequest(url: URL(string: "https://github.com/login/device/code")!)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.httpBody = Data("client_id=\(Self.copilotClientID)&scope=read%3Auser".utf8)
+        let (data, resp) = try await session.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let deviceCode = json["device_code"] as? String,
+              let userCode = json["user_code"] as? String,
+              let uri = json["verification_uri"] as? String,
+              let url = URL(string: uri) else {
+            throw DirectAuthError.invalidResponse("Failed to start GitHub device login.")
+        }
+        return CopilotDevicePrompt(
+            deviceCode: deviceCode,
+            userCode: userCode,
+            verificationURL: url,
+            interval: max(5, quotaInt(json["interval"]) ?? 5),
+            expiresIn: quotaInt(json["expires_in"]) ?? 900
+        )
+    }
+
+    func pollCopilotDeviceFlow(_ prompt: CopilotDevicePrompt) async throws -> (record: DirectAccountRecord, tokens: DirectOAuthTokens) {
+        let deadline = Date().addingTimeInterval(TimeInterval(min(prompt.expiresIn, 300)))
+        var interval = TimeInterval(prompt.interval)
+        while Date() < deadline {
+            try await Task.sleep(for: .seconds(interval))
+            var req = URLRequest(url: URL(string: "https://github.com/login/oauth/access_token")!)
+            req.httpMethod = "POST"
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.httpBody = Data("client_id=\(Self.copilotClientID)&device_code=\(prompt.deviceCode)&grant_type=urn:ietf:params:oauth:grant-type:device_code".utf8)
+            let (data, _) = try await session.data(for: req)
+            guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+            if let token = json["access_token"] as? String, !token.isEmpty {
+                let login = (try? await fetchGitHubLogin(token: token)) ?? "copilot-user"
+                let tokens = DirectOAuthTokens(accessToken: token, refreshToken: nil, idToken: nil, expiresAt: nil, clientID: Self.copilotClientID)
+                let record = DirectAccountRecord(provider: .copilot, email: login)
+                return (record, tokens)
+            }
+            let err = json["error"] as? String ?? ""
+            if err == "authorization_pending" { continue }
+            if err == "slow_down" { interval += 5; continue }
+            throw DirectAuthError.invalidResponse("GitHub login failed: \(err)")
+        }
+        throw DirectAuthError.invalidResponse("GitHub device login timed out.")
+    }
+
+    private func fetchGitHubLogin(token: String) async throws -> String {
+        var req = URLRequest(url: URL(string: "https://api.github.com/user")!)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("copilot/1.0.117", forHTTPHeaderField: "User-Agent")
+        let (data, _) = try await session.data(for: req)
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return (json?["login"] as? String) ?? (json?["email"] as? String) ?? "copilot-user"
+    }
+
+    // MARK: - Local CLI Auto-Import (Codex CLI & GitHub Copilot)
+
+    func importLocalCLIAccounts() -> [(record: DirectAccountRecord, tokens: DirectOAuthTokens)] {
+        var imported: [(DirectAccountRecord, DirectOAuthTokens)] = []
+        let home = FileManager.default.homeDirectoryForCurrentUser
+
+        // 1. Codex CLI (~/.codex/auth.json)
+        let codexPath = home.appendingPathComponent(".codex/auth.json")
+        if let data = try? Data(contentsOf: codexPath),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            let tokObj = (json["tokens"] as? [String: Any]) ?? json
+            if let access = (tokObj["access_token"] ?? tokObj["accessToken"]) as? String, !access.isEmpty {
+                let tokens = DirectOAuthTokens(
+                    accessToken: access,
+                    refreshToken: (tokObj["refresh_token"] ?? tokObj["refreshToken"]) as? String,
+                    idToken: (tokObj["id_token"] ?? tokObj["idToken"]) as? String,
+                    expiresAt: nil,
+                    clientID: Self.codexClientID
+                )
+                let (email, acctID, plan) = extractCodexIdentity(from: tokens)
+                let finalAcctID = acctID ?? (tokObj["account_id"] ?? tokObj["accountId"]) as? String
+                let record = DirectAccountRecord(
+                    provider: .codex,
+                    email: email ?? "codex-local",
+                    accountID: finalAcctID,
+                    note: "Imported from Codex CLI",
+                    cachedPlan: plan
+                )
+                imported.append((record, tokens))
+            }
+        }
+
+        // 2. GitHub Copilot (~/.config/github-copilot/hosts.json or apps.json)
+        for rel in [".config/github-copilot/hosts.json", ".config/github-copilot/apps.json"] {
+            let path = home.appendingPathComponent(rel)
+            guard let data = try? Data(contentsOf: path),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+            for (hostKey, value) in json {
+                guard hostKey.contains("github.com"),
+                      let entry = value as? [String: Any],
+                      let oauthToken = entry["oauth_token"] as? String, !oauthToken.isEmpty else { continue }
+                let user = (entry["user"] as? String) ?? "copilot-local"
+                let tokens = DirectOAuthTokens(accessToken: oauthToken, refreshToken: nil, idToken: nil, expiresAt: nil, clientID: Self.copilotClientID)
+                let record = DirectAccountRecord(provider: .copilot, email: user, note: "Imported from Copilot")
+                imported.append((record, tokens))
+                break
+            }
+            if imported.contains(where: { $0.0.provider == .copilot }) { break }
+        }
+        return imported
+    }
+
+    // MARK: - Token Refresh
+
+    func validTokens(for record: DirectAccountRecord, forceRefresh: Bool = false) async throws -> DirectOAuthTokens {
+        guard let current = loadTokens(for: record.id) else { throw DirectAuthError.missingTokens }
+        let needsRefresh = forceRefresh || (current.expiresAt.map { $0.timeIntervalSinceNow < 300 } ?? false)
+        guard needsRefresh, let refresh = current.refreshToken, !refresh.isEmpty else { return current }
+        let refreshed = try await refreshTokens(provider: record.provider, refreshToken: refresh, clientID: current.clientID)
+        let merged = DirectOAuthTokens(
+            accessToken: refreshed.accessToken,
+            refreshToken: refreshed.refreshToken ?? refresh,
+            idToken: refreshed.idToken ?? current.idToken,
+            expiresAt: refreshed.expiresAt,
+            clientID: refreshed.clientID ?? current.clientID
+        )
+        saveTokens(merged, for: record.id)
+        return merged
+    }
+
+    private func refreshTokens(provider: ProviderKind, refreshToken: String, clientID: String?) async throws -> DirectOAuthTokens {
+        switch provider {
+        case .claude:
+            var req = URLRequest(url: URL(string: Self.claudeTokenURL)!)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "grant_type": "refresh_token",
+                "refresh_token": refreshToken,
+                "client_id": clientID ?? Self.claudeClientID,
+            ])
+            let (data, resp) = try await session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(status),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let access = json["access_token"] as? String, !access.isEmpty else {
+                throw DirectAuthError.authExpired("Claude session expired — sign in again.")
+            }
+            return DirectOAuthTokens(
+                accessToken: access,
+                refreshToken: json["refresh_token"] as? String,
+                idToken: nil,
+                expiresAt: quotaNumber(json["expires_in"]).map { Date().addingTimeInterval($0) },
+                clientID: clientID ?? Self.claudeClientID
+            )
+        case .codex:
+            var req = URLRequest(url: URL(string: Self.codexTokenURL)!)
+            req.httpMethod = "POST"
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            var form = URLComponents()
+            form.queryItems = [
+                URLQueryItem(name: "grant_type", value: "refresh_token"),
+                URLQueryItem(name: "refresh_token", value: refreshToken),
+                URLQueryItem(name: "client_id", value: clientID ?? Self.codexClientID),
+            ]
+            req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
+            let (data, resp) = try await session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(status),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let access = json["access_token"] as? String, !access.isEmpty else {
+                throw DirectAuthError.authExpired("Codex session expired — sign in again.")
+            }
+            return DirectOAuthTokens(
+                accessToken: access,
+                refreshToken: json["refresh_token"] as? String,
+                idToken: json["id_token"] as? String,
+                expiresAt: quotaNumber(json["expires_in"]).map { Date().addingTimeInterval($0) },
+                clientID: clientID ?? Self.codexClientID
+            )
+        default:
+            throw DirectAuthError.authExpired("Token refresh unsupported for \(provider.displayName).")
+        }
+    }
+
+    // MARK: - Direct Quota & Reset Credit Execution
+
+    func fetchQuota(for record: DirectAccountRecord) async throws -> (quota: AccountQuota, updatedOrgID: String?, updatedEmail: String?) {
+        let tokens = try await validTokens(for: record)
+        do {
+            return try await fetchQuotaWithTokens(record: record, tokens: tokens)
+        } catch DirectAuthError.http(let code, _) where code == 401 && tokens.refreshToken != nil {
+            let refreshed = try await validTokens(for: record, forceRefresh: true)
+            return try await fetchQuotaWithTokens(record: record, tokens: refreshed)
+        }
+    }
+
+    private func fetchQuotaWithTokens(record: DirectAccountRecord, tokens: DirectOAuthTokens) async throws -> (AccountQuota, String?, String?) {
+        switch record.provider {
+        case .claude:
+            let headers = [
+                "Authorization": "Bearer \(tokens.accessToken)",
+                "Accept": "application/json",
+                "anthropic-beta": "oauth-2025-04-20",
+                "User-Agent": "claude-cli/2.1.321 (external, cli)",
+            ]
+            async let usageTask = getJSON("https://api.anthropic.com/api/oauth/usage?cedar_ember=1", headers: headers)
+            async let profileTask = try? getJSON("https://api.anthropic.com/api/oauth/profile", headers: headers)
+            var json = try await usageTask
+            var orgUUID = record.organizationID
+            var updatedEmail: String? = nil
+            if let profile = await profileTask {
+                json["claude_profile"] = profile
+                if let uuid = ((profile["organization"] as? [String: Any])?["uuid"] as? String)?.lowercased(), !uuid.isEmpty {
+                    orgUUID = uuid
+                }
+                if let email = ((profile["account"] as? [String: Any])?["email"] as? String), !email.isEmpty {
+                    updatedEmail = email
+                }
+            }
+            let quota = AccountQuota(provider: "claude", json: json)
+            return (quota, orgUUID, updatedEmail)
+
+        case .codex:
+            var headers = [
+                "Authorization": "Bearer \(tokens.accessToken)",
+                "Accept": "application/json",
+                "User-Agent": "codex-tui",
+            ]
+            if let accountID = record.accountID, !accountID.isEmpty {
+                headers["ChatGPT-Account-Id"] = accountID
+            }
+            var creditHeaders = headers
+            creditHeaders["OpenAI-Beta"] = "codex-1"
+            creditHeaders["Originator"] = "Codex Desktop"
+            let finalHeaders = headers
+            let finalCreditHeaders = creditHeaders
+            async let usageTask = getJSON("https://chatgpt.com/backend-api/wham/usage", headers: finalHeaders)
+            async let creditTask = try? getJSON("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", headers: finalCreditHeaders)
+            var json = try await usageTask
+            if let credits = await creditTask {
+                json["rate_limit_reset_credits"] = credits
+            }
+            let quota = AccountQuota(provider: "codex", json: json)
+            return (quota, nil, nil)
+
+        case .copilot:
+            let headers = [
+                "Authorization": "Bearer \(tokens.accessToken)",
+                "Accept": "application/json",
+                "User-Agent": "copilot/1.0.117",
+            ]
+            let json = try await getJSON("https://api.github.com/copilot_internal/user", headers: headers)
+            let quota = AccountQuota(provider: "copilot", json: json)
+            return (quota, nil, nil)
+
+        default:
+            throw DirectAuthError.invalidResponse("Direct quota not yet supported for \(record.provider.displayName).")
+        }
+    }
+
+    func consumeResetCredit(for record: DirectAccountRecord, option: QuotaResetOption, requestID: String) async throws -> String {
+        let tokens = try await validTokens(for: record)
+        switch option.kind {
+        case .claudeGrant(let grantID, let cachedOrgID, _, _):
+            let headers = [
+                "Authorization": "Bearer \(tokens.accessToken)",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "anthropic-beta": "oauth-2025-04-20",
+                "User-Agent": "claude-cli/2.1.321 (external, cli)",
+            ]
+            let orgID: String
+            if let id = (cachedOrgID ?? record.organizationID), !id.isEmpty {
+                orgID = id.lowercased()
+            } else {
+                let profile = try await fetchClaudeProfile(accessToken: tokens.accessToken)
+                guard let uuid = ((profile["organization"] as? [String: Any])?["uuid"] as? String)?.lowercased(), !uuid.isEmpty else {
+                    throw DirectAuthError.invalidResponse("Missing Claude organization UUID.")
+                }
+                orgID = uuid
+            }
+            let body = try JSONSerialization.data(withJSONObject: [
+                "program": "cedar_ember",
+                "grant_id": grantID,
+                "request_id": requestID,
+            ])
+            let (status, json) = try await postJSON("https://api.anthropic.com/api/organizations/\(orgID)/reset_rate_limits", headers: headers, body: body)
+            if status == 429 { throw DirectAuthError.http(429, "Rate limited by Anthropic — try again shortly.") }
+            if status == 401 || status == 403 { throw DirectAuthError.authExpired("Authentication rejected by Anthropic.") }
+            guard (200..<300).contains(status) else {
+                throw DirectAuthError.http(status, "Reset failed")
+            }
+            let result = (json?["result"] as? String ?? "").lowercased()
+            switch result {
+            case "reset": return "\(option.shortTitle) applied (\(option.detailText))."
+            case "already_used": return "This reset grant was already redeemed."
+            default: throw DirectAuthError.invalidResponse("Reset returned: \(result.isEmpty ? "unknown" : result)")
+            }
+
+        case .codexCredit(let cachedCreditID):
+            var headers = [
+                "Authorization": "Bearer \(tokens.accessToken)",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": "codex-tui",
+                "OpenAI-Beta": "codex-1",
+                "Originator": "Codex Desktop",
+            ]
+            if let accountID = record.accountID, !accountID.isEmpty {
+                headers["ChatGPT-Account-Id"] = accountID
+            }
+            var creditID = cachedCreditID
+            if let latest = try? await getJSON("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", headers: headers),
+               let parsed = parseCodexResetOption(latest), case .codexCredit(let freshID) = parsed.kind, freshID != nil {
+                creditID = freshID
+            }
+            var payload: [String: Any] = ["redeem_request_id": requestID]
+            if let creditID, !creditID.isEmpty { payload["credit_id"] = creditID }
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            let (status, json) = try await postJSON("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume", headers: headers, body: body)
+            guard (200..<300).contains(status) else {
+                throw DirectAuthError.http(status, "Codex reset credit failed")
+            }
+            if let n = (json?["windows_reset"] ?? json?["windowsReset"]) as? Int {
+                return n == 1 ? "Reset 1 quota window." : "Reset \(n) quota windows."
+            }
+            return "Codex reset credit redeemed."
+
+        case .codexLBCredit:
+            throw DirectAuthError.invalidResponse("Unsupported reset kind for direct account.")
+        }
+    }
+
+    private func fetchClaudeProfile(accessToken: String) async throws -> [String: Any] {
+        try await getJSON("https://api.anthropic.com/api/oauth/profile", headers: [
+            "Authorization": "Bearer \(accessToken)",
+            "Accept": "application/json",
+            "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": "claude-cli/2.1.321 (external, cli)",
+        ])
+    }
+
+    private func extractCodexIdentity(from tokens: DirectOAuthTokens) -> (email: String?, accountID: String?, plan: String?) {
+        let payload = tokens.idToken.flatMap(decodeJWTPayload) ?? decodeJWTPayload(tokens.accessToken)
+        let authClaim = payload?["https://api.openai.com/auth"] as? [String: Any]
+        let email = (payload?["email"] as? String) ?? (authClaim?["email"] as? String)
+        let accountID = (authClaim?["chatgpt_account_id"] as? String) ?? (payload?["chatgpt_account_id"] as? String)
+        let plan = formatPlanName((authClaim?["chatgpt_plan_type"] as? String) ?? (payload?["chatgpt_plan_type"] as? String))
+        return (email, accountID, plan)
+    }
+
+    private func getJSON(_ urlString: String, headers: [String: String]) async throws -> [String: Any] {
+        guard let url = URL(string: urlString) else { throw DirectAuthError.invalidResponse("Invalid URL") }
+        var req = URLRequest(url: url)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let (data, resp) = try await session.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            throw DirectAuthError.http(status, String((String(data: data, encoding: .utf8) ?? "").prefix(160)))
+        }
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw DirectAuthError.invalidResponse("Expected JSON object")
+        }
+        return json
+    }
+
+    private func postJSON(_ urlString: String, headers: [String: String], body: Data) async throws -> (Int, [String: Any]?) {
+        guard let url = URL(string: urlString) else { throw DirectAuthError.invalidResponse("Invalid URL") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 25
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        req.httpBody = body
+        let (data, resp) = try await session.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return (status, json)
+    }
+}
