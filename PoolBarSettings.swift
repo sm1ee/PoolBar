@@ -5,6 +5,7 @@ import SwiftUI
 struct PoolBarSettingsView: View {
     @ObservedObject var store: PoolBarStore
     let onStartDirectLogin: (ProviderKind) -> Void
+    let onAutoDetectAll: () -> Void
     let onImportLocalCLI: () -> Void
     let onImportLegacyServers: () -> Void
     let onPromptTotp: (PoolServerSourceConfig) -> Void
@@ -14,7 +15,7 @@ struct PoolBarSettingsView: View {
     @State private var loginEnabled = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
 
-    // Add server form state
+    // Smart Add Server form state
     @State private var showingAddServer = false
     @State private var newServerKind: PoolSourceKind = .easyCLIProxyAPI
     @State private var newServerName = ""
@@ -25,6 +26,8 @@ struct PoolBarSettingsView: View {
     @State private var newServerTestMessage: String?
     @State private var newServerTestOK = false
     @State private var testingNewServer = false
+    @State private var detectingServer = false
+    @State private var detectedInfo: DetectedServerInfo?
 
     // Edit server form state
     @State private var editingServerID: String?
@@ -71,20 +74,36 @@ struct PoolBarSettingsView: View {
                 .padding(20)
             }
         }
-        .frame(width: 580, height: 560)
+        .frame(width: 580, height: 580)
     }
 
     // MARK: - Sources Tab
 
     @ViewBuilder
     private var sourcesTab: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Zero-Input Quick Setup").font(.system(size: 12.5, weight: .bold))
+                Text("Auto-detects local CLI logins (Codex, Copilot, Gemini, Kimi, Qwen, Claude) and live local servers.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Auto-Detect All") { onAutoDetectAll() }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+        }
+        .padding(10)
+        .background(Color.accentColor.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Direct Accounts").font(.system(size: 13, weight: .bold))
                 Spacer()
                 Button("Import Local CLI") { onImportLocalCLI() }
                     .controlSize(.small)
-                    .help("Imports Codex CLI (~/.codex/auth.json), GitHub Copilot, and Gemini CLI (~/.gemini/oauth_creds.json)")
+                    .help("Imports local Codex, Copilot, Gemini, Kimi, Qwen, and Claude CLI credentials")
             }
             Text("Sign in directly with OAuth (stored locally in macOS Keychain) — no proxy or load balancer required.")
                 .font(.caption)
@@ -153,10 +172,11 @@ struct PoolBarSettingsView: View {
                     showingAddServer.toggle()
                     formError = nil
                     newServerTestMessage = nil
+                    detectedInfo = nil
                 }
                 .controlSize(.small)
             }
-            Text("Optionally connect EasyCLIProxyAPI and/or codex-lb servers to monitor and manage pooled accounts together in one menu bar.")
+            Text("Paste any EasyCLIProxyAPI or codex-lb URL — PoolBar auto-detects the server type and auth mode.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -183,6 +203,16 @@ struct PoolBarSettingsView: View {
     private var addServerForm: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
+                Text("URL:").frame(width: 72, alignment: .trailing)
+                TextField("Paste server URL (e.g. 127.0.0.1:9317 or :2455)", text: $newServerURL)
+                    .onChange(of: newServerURL) { _ in detectedInfo = nil }
+                Button(detectingServer ? "Detecting…" : "Detect") {
+                    detectNewServer()
+                }
+                .controlSize(.small)
+                .disabled(detectingServer)
+            }
+            HStack {
                 Text("Type:").frame(width: 72, alignment: .trailing)
                 Picker("", selection: $newServerKind) {
                     Text("EasyCLIProxyAPI").tag(PoolSourceKind.easyCLIProxyAPI)
@@ -197,14 +227,15 @@ struct PoolBarSettingsView: View {
                     }
                     newServerTestMessage = nil
                 }
+                if let info = detectedInfo {
+                    Text(info.authRequired ? "Detected · Auth required" : "Detected · Open")
+                        .font(.caption2)
+                        .foregroundStyle(.green)
+                }
             }
             HStack {
                 Text("Name:").frame(width: 72, alignment: .trailing)
-                TextField("Optional label (e.g. Home Server)", text: $newServerName)
-            }
-            HStack {
-                Text("URL:").frame(width: 72, alignment: .trailing)
-                TextField("http://127.0.0.1:9317", text: $newServerURL)
+                TextField("Auto-named from host if left blank", text: $newServerName)
             }
             if newServerKind == .codexLB {
                 HStack {
@@ -218,9 +249,11 @@ struct PoolBarSettingsView: View {
                     .frame(width: 160)
                 }
             }
-            HStack {
-                Text("Password:").frame(width: 72, alignment: .trailing)
-                SecureField("Dashboard password (saved in Keychain)", text: $newServerPassword)
+            if detectedInfo == nil || detectedInfo?.authRequired == true {
+                HStack {
+                    Text("Password:").frame(width: 72, alignment: .trailing)
+                    SecureField("Dashboard password (optional if open)", text: $newServerPassword)
+                }
             }
             if let formError {
                 Text(formError).font(.caption).foregroundStyle(.red)
@@ -235,29 +268,82 @@ struct PoolBarSettingsView: View {
                 .disabled(testingNewServer)
                 Spacer()
                 Button("Connect") {
-                    do {
-                        try store.addServerSource(
-                            kind: newServerKind,
-                            name: newServerName,
-                            rawURL: newServerURL,
-                            password: newServerPassword.isEmpty ? nil : newServerPassword,
-                            loginRole: newServerRole
-                        )
-                        newServerName = ""
-                        newServerPassword = ""
-                        formError = nil
-                        newServerTestMessage = nil
-                        showingAddServer = false
-                    } catch {
-                        formError = error.localizedDescription
-                    }
+                    connectNewServerSmart()
                 }
                 .keyboardShortcut(.defaultAction)
+                .disabled(detectingServer)
             }
         }
         .padding(12)
         .background(Color.primary.opacity(0.05))
         .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func detectNewServer() {
+        detectingServer = true
+        formError = nil
+        newServerTestMessage = nil
+        let raw = newServerURL
+        Task {
+            defer { detectingServer = false }
+            if let info = await store.probeServer(rawURL: raw) {
+                detectedInfo = info
+                newServerKind = info.kind
+                newServerURL = info.baseURL
+                if newServerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    newServerName = info.suggestedName
+                }
+                let ver = info.version.map { " v\($0)" } ?? ""
+                newServerTestOK = true
+                newServerTestMessage = "Detected \(info.kind.displayName)\(ver)" + (info.authRequired ? " (password required)" : " (no password required)")
+            } else {
+                detectedInfo = nil
+                newServerTestOK = false
+                newServerTestMessage = "Could not auto-detect server type — choose Type manually or check the URL."
+            }
+        }
+    }
+
+    private func connectNewServerSmart() {
+        formError = nil
+        if detectedInfo != nil {
+            commitNewServer(kind: newServerKind, name: newServerName, url: newServerURL)
+            return
+        }
+        detectingServer = true
+        let raw = newServerURL
+        Task {
+            defer { detectingServer = false }
+            if let info = await store.probeServer(rawURL: raw) {
+                newServerKind = info.kind
+                newServerURL = info.baseURL
+                let finalName = newServerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? info.suggestedName : newServerName
+                commitNewServer(kind: info.kind, name: finalName, url: info.baseURL)
+            } else {
+                commitNewServer(kind: newServerKind, name: newServerName, url: raw)
+            }
+        }
+    }
+
+    private func commitNewServer(kind: PoolSourceKind, name: String, url: String) {
+        do {
+            try store.addServerSource(
+                kind: kind,
+                name: name,
+                rawURL: url,
+                password: newServerPassword.isEmpty ? nil : newServerPassword,
+                loginRole: newServerRole
+            )
+            newServerName = ""
+            newServerPassword = ""
+            formError = nil
+            newServerTestMessage = nil
+            detectedInfo = nil
+            showingAddServer = false
+        } catch {
+            formError = error.localizedDescription
+        }
     }
 
     @ViewBuilder
@@ -406,12 +492,17 @@ struct PoolBarSettingsView: View {
         testingNewServer = true
         newServerTestMessage = nil
         formError = nil
-        let kind = newServerKind
         let rawURL = newServerURL
         let pw = newServerPassword.isEmpty ? nil : newServerPassword
         let role = newServerRole
         Task {
             defer { testingNewServer = false }
+            var kind = newServerKind
+            if detectedInfo == nil, let info = await store.probeServer(rawURL: rawURL) {
+                detectedInfo = info
+                kind = info.kind
+                newServerKind = info.kind
+            }
             do {
                 let res = try await store.testServerConnection(kind: kind, rawURL: rawURL, password: pw, loginRole: role)
                 newServerTestOK = true
@@ -452,6 +543,19 @@ struct PoolBarSettingsView: View {
     @ViewBuilder
     private var statusBarTab: some View {
         VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Quick Presets").font(.system(size: 13, weight: .bold))
+                Spacer()
+                HStack(spacing: 6) {
+                    ForEach(PoolDisplayPreset.allCases) { preset in
+                        Button(preset.rawValue) { store.applyPreset(preset) }
+                            .controlSize(.small)
+                    }
+                }
+            }
+
+            Divider()
+
             Text("Menu Bar").font(.system(size: 13, weight: .bold))
             row("Display:") {
                 Toggle("Usage meter", isOn: $store.preferences.showMeter)
@@ -538,7 +642,13 @@ struct PoolBarSettingsView: View {
                 row("") { Text(loginError).font(.caption).foregroundStyle(.secondary) }
             }
             row("Shortcut:") { Toggle("Open menu with ⌥⌘P", isOn: $store.preferences.shortcut) }
-            row("Notifications:") { Toggle("Quota and reset credit alerts", isOn: $store.preferences.alerts) }
+            row("Notifications:") { Toggle("Quota, reset credit, and outage alerts", isOn: $store.preferences.alerts) }
+            row("Local usage:") {
+                Toggle("Scan local Claude / Codex CLI logs when no server is connected", isOn: $store.preferences.localUsageScan)
+            }
+            row("Status check:") {
+                Toggle("Monitor Claude / OpenAI / GitHub service status pages", isOn: $store.preferences.providerStatusAlerts)
+            }
             row("Updates:") {
                 Button("Check for Updates…") { onCheckUpdates() }
             }

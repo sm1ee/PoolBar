@@ -37,8 +37,27 @@ enum PoolTheme: String, CaseIterable, Identifiable, Codable {
 }
 
 enum MeterStyle: String, CaseIterable, Identifiable, Codable {
-    case combined = "Combined", percent = "Combined + percent", accounts = "Per account", named = "Per account + name"
+    case compact = "Compact (per provider)"
+    case combined = "Combined"
+    case percent = "Combined + percent"
+    case accounts = "Per account"
+    case named = "Per account + name"
     var id: Self { self }
+}
+
+enum PoolDisplayPreset: String, CaseIterable, Identifiable {
+    case minimal = "Minimal"
+    case balanced = "Balanced"
+    case power = "Power User"
+    var id: Self { self }
+}
+
+struct AutoDetectSummary: Equatable {
+    let cliImported: Int
+    let legacyServersAdded: [LegacyServerCandidate]
+    let liveLocalServersAdded: [DetectedServerInfo]
+
+    var totalAdded: Int { cliImported + legacyServersAdded.count + liveLocalServersAdded.count }
 }
 
 enum MeterColors: String, CaseIterable, Identifiable, Codable {
@@ -74,6 +93,8 @@ struct PoolPreferences: Codable, Equatable {
     var shortcut = false
     var alerts = true
     var deduplicateAccounts = true
+    var localUsageScan = true
+    var providerStatusAlerts = true
     var hiddenMenuBarAccountIDs: Set<String> = []
     var hiddenMenuBarProviders: Set<String> = []
 
@@ -105,6 +126,8 @@ struct PoolPreferences: Codable, Equatable {
         shortcut = try c.decodeIfPresent(Bool.self, forKey: .shortcut) ?? false
         alerts = try c.decodeIfPresent(Bool.self, forKey: .alerts) ?? true
         deduplicateAccounts = try c.decodeIfPresent(Bool.self, forKey: .deduplicateAccounts) ?? true
+        localUsageScan = try c.decodeIfPresent(Bool.self, forKey: .localUsageScan) ?? true
+        providerStatusAlerts = try c.decodeIfPresent(Bool.self, forKey: .providerStatusAlerts) ?? true
         hiddenMenuBarAccountIDs = try c.decodeIfPresent(Set<String>.self, forKey: .hiddenMenuBarAccountIDs) ?? []
         hiddenMenuBarProviders = try c.decodeIfPresent(Set<String>.self, forKey: .hiddenMenuBarProviders) ?? []
     }
@@ -140,6 +163,8 @@ final class PoolBarStore: ObservableObject {
     @Published private(set) var quotaErrors: Set<String> = []
     @Published private(set) var accountUsage: [String: AccountUsage] = [:]
     @Published private(set) var overview: UsageOverview?
+    @Published private(set) var overviewIsLocalCLI = false
+    @Published private(set) var providerIncidents: [ProviderKind: ProviderIncident] = [:]
     @Published private(set) var sourceHealth: [String: SourceHealth] = [:]
     @Published private(set) var fetchedAt = Date()
     @Published private(set) var refreshing = false
@@ -148,10 +173,14 @@ final class PoolBarStore: ObservableObject {
     @Published var pendingTotpSource: PoolServerSourceConfig?
 
     let directService = DirectProviderService()
+    private let statusMonitor = ProviderStatusMonitor()
     private var cpaClients: [String: EasyCLIProxyAPIClient] = [:]
     private var codexLBClients: [String: CodexLBClient] = [:]
     private var lastDirectQuotaFetch: Date?
     private var lastCPAQuotaFetch: Date?
+    private var lastStatusFetch: Date?
+    private var lastLocalUsageScan: (period: UsagePeriod, date: Date)?
+    private var cachedLocalOverview: UsageOverview?
     private var refreshTask: Task<Void, Never>?
 
     init() {
@@ -206,6 +235,90 @@ final class PoolBarStore: ObservableObject {
     func resetHiddenMenuBarAccounts() {
         preferences.hiddenMenuBarAccountIDs.removeAll()
         preferences.hiddenMenuBarProviders.removeAll()
+    }
+
+    func applyPreset(_ preset: PoolDisplayPreset) {
+        switch preset {
+        case .minimal:
+            preferences.meterRaw = MeterStyle.compact.rawValue
+            preferences.colorsRaw = MeterColors.warnings.rawValue
+            preferences.showMeter = true
+            preferences.showSparkline = false
+            preferences.showUsage = true
+        case .balanced:
+            preferences.meterRaw = MeterStyle.named.rawValue
+            preferences.colorsRaw = MeterColors.full.rawValue
+            preferences.showMeter = true
+            preferences.showSparkline = false
+            preferences.showUsage = true
+            preferences.showFiveHours = true
+            preferences.showWeekly = true
+            preferences.showFable = true
+        case .power:
+            preferences.meterRaw = MeterStyle.named.rawValue
+            preferences.colorsRaw = MeterColors.full.rawValue
+            preferences.showMeter = true
+            preferences.showSparkline = true
+            preferences.showUsage = true
+            preferences.shortcut = true
+            preferences.alerts = true
+        }
+    }
+
+    func cycleUsagePeriod() {
+        preferences.periodRaw = preferences.period.next.rawValue
+        lastLocalUsageScan = nil
+        Task { await refresh(forceQuotas: false) }
+    }
+
+    func probeServer(rawURL: String) async -> DetectedServerInfo? {
+        await directService.probeServerURL(rawURL)
+    }
+
+    /// Zero-typing 1-click onboarding: imports local CLI accounts, migrates legacy statusbar configs,
+    /// and auto-discovers live local EasyCLIProxyAPI / codex-lb servers on loopback ports.
+    func autoDetectEverything() async -> AutoDetectSummary {
+        let cliCount = importLocalCLIAccounts()
+        let legacy = importLegacyServerConfigs()
+        let liveLocal = await directService.scanLocalLoopbackServers()
+        var addedLocal: [DetectedServerInfo] = []
+        for info in liveLocal {
+            let exists = serverSources.contains {
+                $0.kind == info.kind && (normalizeServerURL($0.baseURL) ?? $0.baseURL) == info.baseURL
+            }
+            guard !exists else { continue }
+            let role = (info.kind == .codexLB && info.guestAvailable && info.authRequired) ? "guest" : "admin"
+            let config = PoolServerSourceConfig(
+                kind: info.kind,
+                name: info.suggestedName,
+                baseURL: info.baseURL,
+                enabled: true,
+                loginRole: role
+            )
+            serverSources.append(config)
+            addedLocal.append(info)
+        }
+        await refresh(forceQuotas: true)
+        return AutoDetectSummary(
+            cliImported: cliCount,
+            legacyServersAdded: legacy,
+            liveLocalServersAdded: addedLocal
+        )
+    }
+
+    func resetAllCooldowns() async -> (succeeded: Int, failed: Int) {
+        let cooling = visibleAccounts.filter { $0.inCooldown && $0.capabilities.canResetCooldown }
+        var ok = 0
+        var fail = 0
+        for acct in cooling {
+            do {
+                try await resetCooldown(acct)
+                ok += 1
+            } catch {
+                fail += 1
+            }
+        }
+        return (ok, fail)
     }
 
     // MARK: - Persistence
@@ -545,7 +658,42 @@ final class PoolBarStore: ObservableObject {
         quotas = mergedQuotas
         quotaErrors = mergedErrors
         accountUsage = mergedUsage
-        overview = UsageOverview.merge(overviews)
+        if let serverOverview = UsageOverview.merge(overviews) {
+            overview = serverOverview
+            overviewIsLocalCLI = false
+        } else if preferences.localUsageScan {
+            let needsScan = forceQuotas
+                || lastLocalUsageScan == nil
+                || lastLocalUsageScan?.period != period
+                || Date().timeIntervalSince(lastLocalUsageScan!.date) >= 180
+            if needsScan {
+                let scanned = await LocalUsageScanner.scan(period: period, now: now)
+                cachedLocalOverview = scanned
+                lastLocalUsageScan = (period, Date())
+            }
+            overview = cachedLocalOverview
+            overviewIsLocalCLI = (cachedLocalOverview != nil)
+        } else {
+            overview = nil
+            overviewIsLocalCLI = false
+        }
+
+        if preferences.providerStatusAlerts {
+            let activeProviders = Set(mergedAccounts.map(\.providerKind))
+            let needsStatusCheck = forceQuotas
+                || lastStatusFetch == nil
+                || Date().timeIntervalSince(lastStatusFetch!) >= 300
+            if needsStatusCheck && !activeProviders.isEmpty {
+                let monitor = self.statusMonitor
+                providerIncidents = await monitor.fetchIncidents(for: activeProviders)
+                lastStatusFetch = Date()
+            } else if activeProviders.isEmpty {
+                providerIncidents = [:]
+            }
+        } else {
+            providerIncidents = [:]
+        }
+
         sourceHealth = healthMap
         fetchedAt = Date()
     }

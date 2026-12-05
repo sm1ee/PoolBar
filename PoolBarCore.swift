@@ -121,6 +121,15 @@ struct LegacyServerCandidate: Equatable {
     let sourceApp: String
 }
 
+struct DetectedServerInfo: Equatable {
+    let kind: PoolSourceKind
+    let baseURL: String
+    let suggestedName: String
+    let authRequired: Bool
+    let guestAvailable: Bool
+    let version: String?
+}
+
 struct DirectAccountRecord: Codable, Equatable, Identifiable {
     let id: String
     var provider: ProviderKind
@@ -358,6 +367,14 @@ enum UsagePeriod: String, CaseIterable, Identifiable, Codable {
     var seconds: TimeInterval { self == .day ? 86_400 : self == .week ? 604_800 : 2_592_000 }
     var bucketSeconds: TimeInterval { self == .day ? 3_600 : self == .week ? 43_200 : 86_400 }
     var codexLBTimeframe: String { self == .day ? "24h" : self == .week ? "7d" : "30d" }
+
+    var next: UsagePeriod {
+        switch self {
+        case .day: return .week
+        case .week: return .month
+        case .month: return .day
+        }
+    }
 
     func easyCPAQuery(ending end: Date = Date()) -> [String: Any] {
         [
@@ -995,6 +1012,33 @@ func deduplicatePoolAccounts(_ accounts: [PoolAccount], enabled: Bool) -> [PoolA
         }
         return true
     }
+}
+
+func formatStatusSummaryReport(
+    accounts: [PoolAccount],
+    quotas: [String: AccountQuota],
+    incidentLines: [String] = [],
+    now: Date = Date()
+) -> String {
+    var lines: [String] = ["PoolBar Status (\(accounts.filter { $0.state == .available }.count)/\(accounts.count) active)"]
+    for inc in incidentLines {
+        lines.append("⚠ \(inc)")
+    }
+    for acct in accounts {
+        let q = quotas[acct.id]
+        let plan = (q?.plan ?? acct.plan).map { " \($0)" } ?? ""
+        let header = "[\(acct.providerKind.displayName)\(plan)] \(acct.displayName) (\(acct.sourceName))"
+        let winSummary = (q?.windows ?? []).compactMap { w -> String? in
+            guard let r = w.remaining else { return nil }
+            let reset = w.reset.flatMap { $0 > now ? " (\(shortDuration($0.timeIntervalSince(now))))" : nil } ?? ""
+            return "\(menuBarWindowTag(for: w.label)) \(Int(r.rounded()))%\(reset)"
+        }.joined(separator: " · ")
+        let statusTag = acct.disabled ? " [Paused]" : acct.inCooldown ? " [Cooling]" : acct.requiresLogin ? " [Re-auth]" : ""
+        let resets = (q?.resetOptions ?? []).map(\.buttonTitle).joined(separator: ", ")
+        let resetPart = resets.isEmpty ? "" : " · resets: \(resets)"
+        lines.append("- \(header): \(winSummary.isEmpty ? "—" : winSummary)\(statusTag)\(resetPart)")
+    }
+    return lines.joined(separator: "\n")
 }
 
 func formatQuotaPercent(_ value: Double) -> String {

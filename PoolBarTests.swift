@@ -154,6 +154,39 @@ struct PoolBarTests {
         let mutated = lbAccount.updating(disabled: true, state: .paused, routingPolicy: .some("burn_first"))
         assert(mutated.disabled == true && mutated.state == .paused && mutated.routingPolicy == "burn_first")
 
+        // Local CLI JSONL usage scanner (Claude streaming dedup + Codex token_count)
+        let claudeJSONL = """
+        {"timestamp":"2026-12-05T22:00:00Z","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":1000,"cache_creation_input_tokens":200}}}
+        {"timestamp":"2026-12-05T22:00:01Z","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":100,"output_tokens":300,"cache_read_input_tokens":1000,"cache_creation_input_tokens":200}}}
+        {"timestamp":"2026-12-05T23:00:00Z","message":{"id":"msg_2","model":"claude-opus-4-6","usage":{"input_tokens":500,"output_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+        """
+        let claudeRecs = LocalUsageScanner.parseClaudeJSONL(claudeJSONL, since: now.addingTimeInterval(-86_400))
+        assert(claudeRecs.count == 2)
+        let claudeAgg = LocalUsageScanner.aggregate(claudeRecs)!
+        assert(claudeAgg.totalRequests == 2)
+        assert(claudeAgg.totalTokens == (100 + 300 + 1000 + 200) + (500 + 1000))
+        assert((claudeAgg.estimatedCost ?? 0) > 0.08)
+
+        let codexJSONL = """
+        {"timestamp":"2026-12-05T22:10:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":12000,"cached_input_tokens":10000,"output_tokens":500,"reasoning_output_tokens":100}}}}
+        """
+        let codexRecs = LocalUsageScanner.parseCodexJSONL(codexJSONL, since: now.addingTimeInterval(-86_400))
+        assert(codexRecs.count == 1)
+        assert(codexRecs[0].inputTokens == 2000 && codexRecs[0].cacheReadTokens == 10000 && codexRecs[0].outputTokens == 600)
+
+        // Provider status page parser
+        let okStatus = Data("{\"status\":{\"indicator\":\"none\",\"description\":\"All Systems Operational\"},\"page\":{\"url\":\"https://status.claude.com\"}}".utf8)
+        assert(ProviderStatusMonitor.parseStatusPage(provider: .claude, data: okStatus, fallbackPageURL: URL(string: "https://status.claude.com")!) == nil)
+
+        let badStatus = Data("{\"status\":{\"indicator\":\"minor\",\"description\":\"Elevated API errors\"},\"page\":{\"url\":\"https://status.openai.com\"}}".utf8)
+        let inc = ProviderStatusMonitor.parseStatusPage(provider: .codex, data: badStatus, fallbackPageURL: URL(string: "https://status.openai.com")!)
+        assert(inc != nil && inc?.severity == .minor && inc?.description == "Elevated API errors")
+
+        // UsagePeriod cycle & status summary formatting
+        assert(UsagePeriod.day.next == .week && UsagePeriod.week.next == .month && UsagePeriod.month.next == .day)
+        let summary = formatStatusSummaryReport(accounts: [lbAccount], quotas: [lbAccount.id: codex], incidentLines: ["OpenAI: Elevated API errors"], now: now)
+        assert(summary.contains("PoolBar Status (1/1 active)") && summary.contains("⚠ OpenAI: Elevated API errors") && summary.contains("user@example.com"))
+
         // Routing, PKCE, URL, and update checks
         assert(nextRoutingPriority(after: 0) == 1)
         assert(nextRoutingPriority(after: 1) == -1)
@@ -162,8 +195,8 @@ struct PoolBarTests {
         assert(normalizeServerURL("127.0.0.1:9317/") == "http://127.0.0.1:9317")
         let pkce = generatePKCEPair()
         assert(!pkce.verifier.isEmpty && pkceChallenge(for: pkce.verifier) == pkce.challenge)
-        assert(isNewerVersion("v0.2.0", than: "0.1.1"))
-        assert(isAppUpdateAsset("PoolBar-0.2.0.dmg"))
+        assert(isNewerVersion("v0.3.0", than: "0.2.0"))
+        assert(isAppUpdateAsset("PoolBar-0.3.0.dmg"))
         assert(!isAppUpdateAsset("SHA256SUMS"))
         assert(canSelfUpdate(bundlePath: "/Applications/PoolBar.app"))
 

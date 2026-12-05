@@ -663,6 +663,67 @@ final class DirectProviderService: @unchecked Sendable {
             let record = DirectAccountRecord(provider: .gemini, email: email, note: "Imported from Gemini CLI")
             imported.append((record, tokens))
         }
+
+        // 4. Claude Code file fallback (~/.claude/.credentials.json)
+        let claudeCredPath = home.appendingPathComponent(".claude/.credentials.json")
+        if let data = try? Data(contentsOf: claudeCredPath),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            let oauth = (json["claudeAiOauth"] as? [String: Any]) ?? json
+            if let access = (oauth["accessToken"] ?? oauth["access_token"]) as? String, !access.isEmpty {
+                let tokens = DirectOAuthTokens(
+                    accessToken: access,
+                    refreshToken: (oauth["refreshToken"] ?? oauth["refresh_token"]) as? String,
+                    idToken: nil,
+                    expiresAt: quotaDate(oauth["expiresAt"] ?? oauth["expires_at"]),
+                    clientID: Self.claudeClientID
+                )
+                let email = (oauth["email"] as? String) ?? "claude-local"
+                let record = DirectAccountRecord(provider: .claude, email: email, note: "Imported from Claude CLI")
+                imported.append((record, tokens))
+            }
+        }
+
+        // 5. Kimi Code CLI (~/.kimi/credentials/kimi-code.json or ~/.kimi-code/credentials.json)
+        for rel in [".kimi/credentials/kimi-code.json", ".kimi-code/credentials.json", ".kimi/credentials.json"] {
+            let path = home.appendingPathComponent(rel)
+            guard let data = try? Data(contentsOf: path),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let access = (json["access_token"] ?? json["accessToken"]) as? String, !access.isEmpty else { continue }
+            let tokens = DirectOAuthTokens(
+                accessToken: access,
+                refreshToken: (json["refresh_token"] ?? json["refreshToken"]) as? String,
+                idToken: (json["id_token"] ?? json["idToken"]) as? String,
+                expiresAt: quotaDate(json["expires_at"] ?? json["expiresAt"]),
+                clientID: Self.kimiClientID,
+                tokenEndpoint: Self.kimiTokenURL
+            )
+            let payload = tokens.idToken.flatMap(decodeJWTPayload) ?? decodeJWTPayload(access)
+            let email = (payload?["email"] as? String) ?? (payload?["sub"] as? String) ?? "kimi-local"
+            let record = DirectAccountRecord(provider: .kimi, email: email, note: "Imported from Kimi CLI")
+            imported.append((record, tokens))
+            break
+        }
+
+        // 6. Qwen CLI (~/.qwen/oauth_creds.json or ~/.qwen/credentials.json)
+        for rel in [".qwen/oauth_creds.json", ".qwen/credentials.json"] {
+            let path = home.appendingPathComponent(rel)
+            guard let data = try? Data(contentsOf: path),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let access = (json["access_token"] ?? json["accessToken"]) as? String, !access.isEmpty else { continue }
+            let tokens = DirectOAuthTokens(
+                accessToken: access,
+                refreshToken: (json["refresh_token"] ?? json["refreshToken"]) as? String,
+                idToken: (json["id_token"] ?? json["idToken"]) as? String,
+                expiresAt: quotaDate(json["expiry_date"] ?? json["expiryDate"] ?? json["expires_at"]),
+                clientID: nil
+            )
+            let payload = tokens.idToken.flatMap(decodeJWTPayload) ?? decodeJWTPayload(access)
+            let email = (payload?["email"] as? String) ?? "qwen-local"
+            let record = DirectAccountRecord(provider: .qwen, email: email, note: "Imported from Qwen CLI")
+            imported.append((record, tokens))
+            break
+        }
+
         return imported
     }
 
@@ -701,6 +762,92 @@ final class DirectProviderService: @unchecked Sendable {
         }
 
         return found
+    }
+
+    // MARK: - Smart Server Auto-Detection (Zero-Guessing URL Probe)
+
+    /// Probes a URL to automatically detect whether it hosts EasyCLIProxyAPI or codex-lb,
+    /// whether authentication is required, and a clean suggested display name.
+    func probeServerURL(_ rawURL: String, timeout: TimeInterval = 2.5) async -> DetectedServerInfo? {
+        guard let normalized = normalizeServerURL(rawURL), let base = URL(string: normalized) else { return nil }
+        let host = base.host ?? "Server"
+        let isLocal = ["127.0.0.1", "localhost", "::1"].contains(host.lowercased())
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout + 1
+        let probeSession = URLSession(configuration: cfg)
+        defer { probeSession.invalidateAndCancel() }
+
+        @Sendable func fetch(_ path: String) async -> (Int, Data?, HTTPURLResponse?) {
+            guard let url = URL(string: path, relativeTo: base)?.absoluteURL else { return (0, nil, nil) }
+            var req = URLRequest(url: url)
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            guard let (data, resp) = try? await probeSession.data(for: req),
+                  let http = resp as? HTTPURLResponse else { return (0, nil, nil) }
+            return (http.statusCode, data, http)
+        }
+
+        async let cpaCheck = fetch("/api/auth/status")
+        async let lbCheck = fetch("/api/dashboard-auth/session")
+
+        let (cpaCode, cpaData, _) = await cpaCheck
+        if (200..<300).contains(cpaCode),
+           let cpaData,
+           let cpaJSON = (try? JSONSerialization.jsonObject(with: cpaData)) as? [String: Any],
+           (cpaJSON["authRequired"] != nil || cpaJSON["authenticated"] != nil) {
+            let authReq = cpaJSON["authRequired"] as? Bool ?? true
+            let ver = cpaJSON["version"] as? String
+            let name = isLocal ? "Local CLIProxyAPI" : "CLIProxyAPI (\(host))"
+            return DetectedServerInfo(
+                kind: .easyCLIProxyAPI,
+                baseURL: normalized,
+                suggestedName: name,
+                authRequired: authReq,
+                guestAvailable: false,
+                version: ver
+            )
+        }
+
+        let (lbCode, lbData, lbHTTP) = await lbCheck
+        if (200..<300).contains(lbCode),
+           let lbData,
+           let lbJSON = (try? JSONSerialization.jsonObject(with: lbData)) as? [String: Any],
+           (lbJSON["authenticated"] != nil || lbJSON["guestAccessEnabled"] != nil || lbJSON["passwordRequired"] != nil) {
+            let alreadyAuthed = lbJSON["authenticated"] as? Bool == true
+            let guest = lbJSON["guestAccessEnabled"] as? Bool == true
+            let authReq = !alreadyAuthed
+            let ver = lbHTTP?.value(forHTTPHeaderField: "X-App-Version")
+            let name = isLocal ? "Local codex-lb" : "codex-lb (\(host))"
+            return DetectedServerInfo(
+                kind: .codexLB,
+                baseURL: normalized,
+                suggestedName: name,
+                authRequired: authReq,
+                guestAvailable: guest,
+                version: ver
+            )
+        }
+        return nil
+    }
+
+    /// Quickly scans standard local loopback ports for live EasyCLIProxyAPI and codex-lb instances.
+    func scanLocalLoopbackServers() async -> [DetectedServerInfo] {
+        let candidates = [
+            "http://127.0.0.1:9317",
+            "http://127.0.0.1:2455",
+            "http://127.0.0.1:8000",
+        ]
+        var detected: [DetectedServerInfo] = []
+        await withTaskGroup(of: DetectedServerInfo?.self) { group in
+            for url in candidates {
+                group.addTask { await self.probeServerURL(url, timeout: 1.2) }
+            }
+            for await item in group {
+                if let item { detected.append(item) }
+            }
+        }
+        return detected.sorted { $0.baseURL < $1.baseURL }
     }
 
     // MARK: - Token Refresh

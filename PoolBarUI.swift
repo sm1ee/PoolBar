@@ -616,7 +616,7 @@ private func renderStatusBarImage(
     chartStyle: UsageChartStyle,
     brightness: Double
 ) -> NSImage? {
-    let perAccount = meterStyle == .accounts || meterStyle == .named
+    let perAccount = meterStyle == .compact || meterStyle == .accounts || meterStyle == .named
     let includeLabel = meterStyle == .named
     let height: CGFloat = 20
 
@@ -1104,17 +1104,92 @@ private final class UsageGraphView: NSView {
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
 }
 
+private final class IncidentRowButton: NSButton {
+    let pageURL: URL
+    init(incident: ProviderIncident, target: AnyObject, action: Selector) {
+        self.pageURL = incident.pageURL
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        isBordered = false
+        setButtonType(.momentaryChange)
+        self.target = target
+        self.action = action
+        wantsLayer = true
+        let tint: NSColor = (incident.severity == .major || incident.severity == .critical) ? VisualStyle.red : VisualStyle.amber
+        layer?.cornerRadius = 7
+        layer?.borderWidth = 1
+        layer?.borderColor = tint.withAlphaComponent(0.38).resolvedCG
+        layer?.backgroundColor = tint.withAlphaComponent(0.14).resolvedCG
+        image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Incident")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold))
+        imagePosition = .imageLeading
+        imageHugsTitle = true
+        contentTintColor = tint
+        attributedTitle = NSAttributedString(
+            string: " \(incident.provider.displayName): \(incident.description)",
+            attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: tint]
+        )
+        toolTip = "Open \(incident.pageURL.absoluteString)"
+        heightAnchor.constraint(equalToConstant: 26).isActive = true
+    }
+    override func resetCursorRects() { super.resetCursorRects(); addCursorRect(bounds, cursor: .pointingHand) }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
+private final class ProviderIncidentsPanelView: NSView {
+    init(incidents: [ProviderIncident], target: AnyObject, action: Selector) {
+        let rowH: CGFloat = 26
+        let gap: CGFloat = 6
+        let totalH = CGFloat(incidents.count) * rowH + CGFloat(max(0, incidents.count - 1)) * gap + 8
+        super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: totalH))
+        translatesAutoresizingMaskIntoConstraints = false
+        let rows = incidents.map { IncidentRowButton(incident: $0, target: target, action: action) }
+        let stack = NSStackView(views: rows)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = gap
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        let pad = VisualStyle.horizontalInset
+        var constraints: [NSLayoutConstraint] = [
+            widthAnchor.constraint(equalToConstant: VisualStyle.menuWidth),
+            heightAnchor.constraint(equalToConstant: totalH),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+        ]
+        for r in rows {
+            constraints.append(r.widthAnchor.constraint(equalTo: stack.widthAnchor))
+        }
+        NSLayoutConstraint.activate(constraints)
+    }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
 private final class PoolUsagePanelView: NSView {
-    init(overview: UsageOverview, period: UsagePeriod, style: UsageChartStyle, fetchedAt: Date) {
+    init(
+        overview: UsageOverview,
+        period: UsagePeriod,
+        style: UsageChartStyle,
+        fetchedAt: Date,
+        isLocalCLI: Bool = false,
+        periodTarget: AnyObject? = nil,
+        periodAction: Selector? = nil
+    ) {
         super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: 156))
         translatesAutoresizingMaskIntoConstraints = false
 
-        let header = NSStackView(views: [
-            makeLabel("Usage", size: 13, weight: .semibold),
-            NSView.spacer(),
-            makeLabel(period.rawValue, size: 11, color: VisualStyle.textMuted),
-        ])
-        header.orientation = .horizontal; header.translatesAutoresizingMaskIntoConstraints = false
+        let titleView = makeLabel(isLocalCLI ? "Usage · Local CLI" : "Usage", size: 13, weight: .semibold)
+        let periodView: NSView
+        if let periodTarget, let periodAction {
+            let chip = HeaderChipButton(title: period.rawValue, symbolName: "calendar", active: false, target: periodTarget, action: periodAction)
+            chip.toolTip = "Click to switch between 24h, 7d, and 30d"
+            periodView = chip
+        } else {
+            periodView = makeLabel(period.rawValue, size: 11, color: VisualStyle.textMuted)
+        }
+        let header = NSStackView(views: [titleView, NSView.spacer(), periodView])
+        header.orientation = .horizontal; header.alignment = .centerY; header.translatesAutoresizingMaskIntoConstraints = false
         addSubview(header)
 
         let card = NSView()
@@ -1199,13 +1274,19 @@ private final class PoolAccountsPanelView: NSView {
         sortAction: Selector,
         filterAction: Selector,
         providerFilterAction: Selector?,
-        sourceFilterAction: Selector?
+        sourceFilterAction: Selector?,
+        autoDetectAction: Selector? = nil,
+        quickClaudeAction: Selector? = nil,
+        quickCodexAction: Selector? = nil,
+        openSettingsAction: Selector? = nil
     ) {
         let gap: CGFloat = 8
         let chrome: CGFloat = 38
-        let listHeight = cards.isEmpty ? 64 : cards.reduce(CGFloat(0)) { $0 + $1.cardHeight } + CGFloat(max(0, cards.count - 1)) * gap
+        let showOnboarding = cards.isEmpty && total == 0 && autoDetectAction != nil
+        let emptyHeight: CGFloat = showOnboarding ? 114 : 64
+        let listHeight = cards.isEmpty ? emptyHeight : cards.reduce(CGFloat(0)) { $0 + $1.cardHeight } + CGFloat(max(0, cards.count - 1)) * gap
         let firstFour = cards.prefix(4)
-        let fourHeight = firstFour.isEmpty ? 64 : firstFour.reduce(CGFloat(0)) { $0 + $1.cardHeight } + CGFloat(max(0, firstFour.count - 1)) * gap
+        let fourHeight = firstFour.isEmpty ? emptyHeight : firstFour.reduce(CGFloat(0)) { $0 + $1.cardHeight } + CGFloat(max(0, firstFour.count - 1)) * gap
         let visibleHeight = min(listHeight, fourHeight)
         super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: chrome + visibleHeight))
         translatesAutoresizingMaskIntoConstraints = false
@@ -1247,14 +1328,68 @@ private final class PoolAccountsPanelView: NSView {
 
         let pad = VisualStyle.horizontalInset
         if cards.isEmpty {
-            let empty = makeLabel("Open Settings… to sign in directly or connect EasyCLIProxyAPI / codex-lb.", size: 11.5, color: VisualStyle.textSecondary)
-            empty.lineBreakMode = .byWordWrapping; empty.maximumNumberOfLines = 2
-            addSubview(empty)
-            NSLayoutConstraint.activate([
-                empty.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad + 4),
-                empty.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -(pad + 4)),
-                empty.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 14),
-            ])
+            if showOnboarding, let autoDetectAction, let quickClaudeAction, let quickCodexAction, let openSettingsAction {
+                let card = NSView()
+                card.translatesAutoresizingMaskIntoConstraints = false
+                card.wantsLayer = true
+                card.layer?.backgroundColor = VisualStyle.cardBackground.resolvedCG
+                card.layer?.borderColor = VisualStyle.border.resolvedCG
+                card.layer?.borderWidth = 1
+                card.layer?.cornerRadius = VisualStyle.cardRadius
+                addSubview(card)
+
+                let titleLbl = makeLabel("Get started in one click", size: 12.5, weight: .semibold)
+                let subLbl = makeLabel("Auto-detect local CLI logins & running servers, or sign in directly:", size: 11, color: VisualStyle.textSecondary)
+                subLbl.lineBreakMode = .byWordWrapping; subLbl.maximumNumberOfLines = 2
+
+                let autoBtn = BadgeView(
+                    text: "Auto-Detect Local Tools", tone: .preserve, symbolName: "sparkles",
+                    target: target, action: autoDetectAction, enabled: true
+                )
+                let claudeBtn = BadgeView(
+                    text: "+ Claude", tone: .neutral,
+                    target: target, action: quickClaudeAction, enabled: true
+                )
+                let codexBtn = BadgeView(
+                    text: "+ Codex", tone: .neutral,
+                    target: target, action: quickCodexAction, enabled: true
+                )
+                let srvBtn = BadgeView(
+                    text: "+ Server", tone: .neutral,
+                    target: target, action: openSettingsAction, enabled: true
+                )
+                let btnRow = NSStackView(views: [claudeBtn, codexBtn, srvBtn, NSView.spacer()])
+                btnRow.orientation = .horizontal; btnRow.alignment = .centerY; btnRow.spacing = 6
+                btnRow.translatesAutoresizingMaskIntoConstraints = false
+
+                let stack = NSStackView(views: [titleLbl, subLbl, autoBtn, btnRow])
+                stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 6
+                stack.translatesAutoresizingMaskIntoConstraints = false
+                card.addSubview(stack)
+
+                NSLayoutConstraint.activate([
+                    card.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+                    card.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+                    card.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
+                    card.heightAnchor.constraint(equalToConstant: emptyHeight - 4),
+                    stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+                    stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+                    stack.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+                    btnRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+                ])
+            } else {
+                let empty = makeLabel(
+                    total > 0 ? "No accounts match the active filter." : "Open Settings… to sign in directly or connect EasyCLIProxyAPI / codex-lb.",
+                    size: 11.5, color: VisualStyle.textSecondary
+                )
+                empty.lineBreakMode = .byWordWrapping; empty.maximumNumberOfLines = 2
+                addSubview(empty)
+                NSLayoutConstraint.activate([
+                    empty.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad + 4),
+                    empty.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -(pad + 4)),
+                    empty.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 14),
+                ])
+            }
         } else {
             let doc = NSStackView(views: cards)
             doc.orientation = .vertical; doc.alignment = .leading; doc.spacing = gap
@@ -1447,6 +1582,19 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
             }
         }
+
+        // Upstream provider incident notifications
+        for (provider, incident) in store.providerIncidents {
+            let key = "incident|\(provider.rawIdentifier)|\(incident.severity.rawValue)|\(incident.description)"
+            if !deliveredAlertKeys.contains(key) {
+                deliveredAlertKeys.insert(key)
+                postNotification(
+                    id: key,
+                    title: "\(provider.displayName) Service Incident",
+                    body: incident.description
+                )
+            }
+        }
     }
 
     private func postNotification(id: String, title: String, body: String) {
@@ -1602,7 +1750,30 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         var overflow = 0
 
         if prefs.showMeter && !counted.isEmpty {
-            if perAccount {
+            if prefs.meter == .compact {
+                groups = groupAccountsByProvider(counted).map { group in
+                    let mins = group.accounts.compactMap { acct -> Double? in
+                        let wins = store.quotas[acct.id]?.windows ?? []
+                        return selectMenuBarWindows(
+                            from: wins,
+                            showFiveHours: prefs.showFiveHours,
+                            showWeekly: prefs.showWeekly,
+                            showFable: prefs.showFable
+                        ).map(\.remaining).min()
+                    }
+                    let aggregate = mins.isEmpty ? nil : mins.min()
+                    let cell = StatusBarAccountCell(
+                        accountId: group.accounts.first?.id ?? "",
+                        value: aggregate,
+                        windows: [aggregate],
+                        label: nil,
+                        bottleneckLabel: nil
+                    )
+                    return StatusBarProviderGroup(provider: group.provider, cells: [cell])
+                }
+                statusBarAccountHitRanges = []
+                statusBarMeterWidth = 0
+            } else if perAccount {
                 let visible = Array(counted.prefix(10))
                 overflow = max(0, counted.count - visible.count)
                 groups = groupAccountsByProvider(visible).map { group in
@@ -1676,11 +1847,14 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func buildStatusBarTooltip(accounts: [PoolAccount], prefs: PoolPreferences) -> String {
         guard !accounts.isEmpty else {
-            return "PoolBar — Click to add accounts or servers"
+            return "PoolBar — Click to auto-detect local tools or connect servers"
         }
         let minimums = accounts.compactMap { remaining($0) }
         let avgText = minimums.isEmpty ? "" : " · Avg \(Int((minimums.reduce(0, +) / Double(minimums.count)).rounded()))%"
         var lines = ["PoolBar\(avgText) · \(accounts.count) active account(s)"]
+        for inc in store.providerIncidents.values.sorted(by: { $0.provider.displayName < $1.provider.displayName }) {
+            lines.append("⚠ \(inc.provider.displayName): \(inc.description)")
+        }
         for acct in accounts.prefix(10) {
             let q = store.quotas[acct.id]
             let plan = q?.plan ?? acct.plan
@@ -1757,12 +1931,29 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             sortAction: #selector(cycleSort),
             filterAction: #selector(toggleAttentionOnly),
             providerFilterAction: distinctProviders.count > 1 ? #selector(cycleProviderFilter) : nil,
-            sourceFilterAction: distinctSources.count > 1 ? #selector(cycleSourceFilter) : nil
+            sourceFilterAction: distinctSources.count > 1 ? #selector(cycleSourceFilter) : nil,
+            autoDetectAction: #selector(runAutoDetectAllAction),
+            quickClaudeAction: #selector(quickAddClaudeAction),
+            quickCodexAction: #selector(quickAddCodexAction),
+            openSettingsAction: #selector(openSettings)
         )
 
-        var panels: [NSView] = [accountsPanel]
+        var panels: [NSView] = []
+        let activeIncidents = store.providerIncidents.values.sorted { $0.provider.displayName < $1.provider.displayName }
+        if !activeIncidents.isEmpty {
+            panels.append(ProviderIncidentsPanelView(incidents: activeIncidents, target: self, action: #selector(openIncidentAction(_:))))
+        }
+        panels.append(accountsPanel)
         if prefs.showUsage, let ov = store.overview {
-            panels.append(PoolUsagePanelView(overview: ov, period: prefs.period, style: prefs.chart, fetchedAt: store.fetchedAt))
+            panels.append(PoolUsagePanelView(
+                overview: ov,
+                period: prefs.period,
+                style: prefs.chart,
+                fetchedAt: store.fetchedAt,
+                isLocalCLI: store.overviewIsLocalCLI,
+                periodTarget: self,
+                periodAction: #selector(cycleUsagePeriodAction)
+            ))
         }
         let mainItem = NSMenuItem()
         mainItem.view = StackedPanelView(panels: panels)
@@ -1771,8 +1962,15 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if let totpServer = store.pendingTotpSource {
             menu.addItem(menuAction("Enter 2FA Code for \(totpServer.name)…", "lock.shield", #selector(promptPendingTotpAction(_:)), payload: totpServer))
         }
+        let coolingCount = all.filter { $0.inCooldown && $0.capabilities.canResetCooldown }.count
+        if coolingCount > 0 {
+            menu.addItem(menuAction("Reset All Cooldowns (\(coolingCount))", "clock.arrow.circlepath", #selector(resetAllCooldownsAction)))
+        }
         menu.addItem(menuAction("Refresh", "arrow.clockwise", #selector(refreshNow)))
-        menu.addItem(menuAction("Add Account / Server…", "plus.circle", #selector(openSettings)))
+        if !all.isEmpty {
+            menu.addItem(menuAction("Copy Status Summary", "doc.on.clipboard", #selector(copyStatusSummaryAction)))
+        }
+        menu.addItem(menuAction("Auto-Detect Local Tools", "sparkles", #selector(runAutoDetectAllAction)))
         menu.addItem(menuAction("Settings…", "gearshape", #selector(openSettings), key: ","))
         menu.addItem(menuAction("Check for Updates…", "arrow.triangle.2.circlepath", #selector(checkUpdates)))
         menu.addItem(.separator())
@@ -1876,6 +2074,72 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func quitApp() { NSApp.terminate(nil) }
     @objc private func cycleSort() { store.preferences.sortRaw = store.preferences.sort.next.rawValue }
     @objc private func toggleAttentionOnly() { store.preferences.attentionOnly.toggle() }
+    @objc private func cycleUsagePeriodAction() { store.cycleUsagePeriod() }
+
+    @objc private func openIncidentAction(_ sender: IncidentRowButton) {
+        NSWorkspace.shared.open(sender.pageURL)
+    }
+
+    @objc private func quickAddClaudeAction() {
+        afterMenuCloses { [weak self] in self?.startDirectLogin(provider: .claude) }
+    }
+
+    @objc private func quickAddCodexAction() {
+        afterMenuCloses { [weak self] in self?.startDirectLogin(provider: .codex) }
+    }
+
+    @objc private func copyStatusSummaryAction() {
+        let incidents = store.providerIncidents.values
+            .sorted { $0.provider.displayName < $1.provider.displayName }
+            .map { "\($0.provider.displayName): \($0.description)" }
+        let report = formatStatusSummaryReport(
+            accounts: sorted(store.visibleAccounts),
+            quotas: store.quotas,
+            incidentLines: incidents
+        )
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(report, forType: .string)
+    }
+
+    @objc private func resetAllCooldownsAction() {
+        Task {
+            let result = await store.resetAllCooldowns()
+            if result.failed > 0 {
+                showMessage("Cooldown Reset", "Cleared \(result.succeeded) account(s); \(result.failed) failed.")
+            }
+        }
+    }
+
+    @objc private func runAutoDetectAllAction() {
+        afterMenuCloses { [weak self] in self?.runAutoDetectAll() }
+    }
+
+    private func runAutoDetectAll() {
+        Task {
+            let summary = await store.autoDetectEverything()
+            if summary.totalAdded == 0 {
+                showMessage(
+                    "Auto-Detect Complete",
+                    "No new local CLI logins or running local servers were found.\nUse + Claude / + Codex / + Server to sign in directly."
+                )
+            } else {
+                var lines: [String] = []
+                if summary.cliImported > 0 {
+                    lines.append("• Imported \(summary.cliImported) local CLI account(s)")
+                }
+                for srv in summary.liveLocalServersAdded {
+                    lines.append("• Connected local \(srv.kind.displayName): \(srv.baseURL)")
+                }
+                for srv in summary.legacyServersAdded {
+                    lines.append("• Imported \(srv.name): \(srv.baseURL) (from \(srv.sourceApp))")
+                }
+                if !summary.legacyServersAdded.isEmpty || summary.liveLocalServersAdded.contains(where: \.authRequired) {
+                    lines.append("\nIf a server requires a password, click Edit in Settings → Sources.")
+                }
+                showMessage("Auto-Detect Complete", lines.joined(separator: "\n"))
+            }
+        }
+    }
 
     @objc private func cycleProviderFilter() {
         let providers = Array(NSOrderedSet(array: store.visibleAccounts.map(\.providerKind))) as? [ProviderKind] ?? []
@@ -2164,14 +2428,15 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let view = PoolBarSettingsView(
                 store: store,
                 onStartDirectLogin: { [weak self] provider in self?.startDirectLogin(provider: provider) },
+                onAutoDetectAll: { [weak self] in self?.runAutoDetectAll() },
                 onImportLocalCLI: { [weak self] in
                     guard let self else { return }
                     let count = self.store.importLocalCLIAccounts()
                     self.showMessage(
                         "Local CLI Import",
                         count > 0
-                            ? "Imported \(count) local account(s) (Codex CLI / Copilot / Gemini CLI)."
-                            : "No local Codex CLI, GitHub Copilot, or Gemini CLI credentials were found."
+                            ? "Imported \(count) local account(s)."
+                            : "No local Codex, Copilot, Gemini, Kimi, Qwen, or Claude CLI credentials were found."
                     )
                 },
                 onImportLegacyServers: { [weak self] in
@@ -2193,7 +2458,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 onPromptTotp: { [weak self] server in self?.promptForTotp(server) },
                 onCheckUpdates: { [weak self] in self?.updater.checkForUpdates(interactive: true) }
             )
-            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 560),
+            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 580),
                                styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
             win.title = "PoolBar Settings"
             win.isReleasedWhenClosed = false
