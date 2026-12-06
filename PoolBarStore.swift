@@ -216,7 +216,7 @@ final class PoolBarStore: ObservableObject {
     }
 
     var visibleAccounts: [PoolAccount] {
-        deduplicatePoolAccounts(accounts, enabled: preferences.deduplicateAccounts)
+        deduplicatePoolAccounts(accounts, quotas: quotas, enabled: preferences.deduplicateAccounts)
     }
 
     func isHiddenFromMenuBar(_ account: PoolAccount) -> Bool {

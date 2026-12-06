@@ -401,6 +401,41 @@ struct PoolBarTests {
         assert(parseInternetDateTime("2026-12-11T14:59:59+0900") == parseInternetDateTime("2026-12-11T14:59:59+09:00"))
         assert(parseInternetDateTime("2023-02-29T00:00:00Z") == nil && parseInternetDateTime("2026-12-11 14:59:59Z") == nil)
 
+        // Menu bar label ignores auto-import notes & OpenCode Go billing-reset deduplication
+        let ocA = PoolAccount(
+            id: "direct:oc-a", sourceID: "direct", sourceKind: .direct, sourceName: "Direct",
+            rawAccountID: "oc-a", authIndex: nil, accountID: "key:aaaa1111", providerKind: .opencode,
+            displayName: "opencode-go · aaaa", detailSubtitle: "Imported from OMP", note: "Imported from OMP",
+            disabled: false, requiresLogin: false, inCooldown: false, cooldownCount: 0,
+            state: .available, plan: "Go", priority: nil, routingPolicy: nil,
+            securityWorkAuthorized: false, limitWarmupEnabled: nil, quotaPlugin: nil,
+            runtimeRequests: nil, capabilities: PoolAccountCapabilities()
+        )
+        let ocB = PoolAccount(
+            id: "direct:oc-b", sourceID: "direct", sourceKind: .direct, sourceName: "Direct",
+            rawAccountID: "oc-b", authIndex: nil, accountID: "key:bbbb2222", providerKind: .opencode,
+            displayName: "opencode-go · bbbb", detailSubtitle: "Imported from OpenCode", note: "Imported from OpenCode",
+            disabled: false, requiresLogin: false, inCooldown: false, cooldownCount: 0,
+            state: .available, plan: "Go", priority: nil, routingPolicy: nil,
+            securityWorkAuthorized: false, limitWarmupEnabled: nil, quotaPlugin: nil,
+            runtimeRequests: nil, capabilities: PoolAccountCapabilities()
+        )
+        let ocC = PoolAccount(
+            id: "direct:oc-c", sourceID: "direct", sourceKind: .direct, sourceName: "Direct",
+            rawAccountID: "oc-c", authIndex: nil, accountID: "key:cccc3333", providerKind: .opencode,
+            displayName: "opencode-go · cccc", detailSubtitle: "Imported from OMP", note: "My Alias",
+            disabled: false, requiresLogin: false, inCooldown: false, cooldownCount: 0,
+            state: .available, plan: "Go", priority: nil, routingPolicy: nil,
+            securityWorkAuthorized: false, limitWarmupEnabled: nil, quotaPlugin: nil,
+            runtimeRequests: nil, capabilities: PoolAccountCapabilities()
+        )
+        assert(menuBarDisplayLabel(for: ocA) == "go·aaaa")
+        assert(menuBarDisplayLabel(for: ocC) == "My Alias")
+        let sameMonthly = AccountQuota(windows: [QuotaWindow(label: "Monthly", remaining: 96, reset: Date(timeIntervalSince1970: 1_800_000_000), duration: 2_592_000)], plan: "Go", balance: nil)
+        let diffMonthly = AccountQuota(windows: [QuotaWindow(label: "Monthly", remaining: 95, reset: Date(timeIntervalSince1970: 1_800_100_000), duration: 2_592_000)], plan: "Go", balance: nil)
+        let ocDeduped = deduplicatePoolAccounts([ocA, ocB, ocC], quotas: [ocA.id: sameMonthly, ocB.id: sameMonthly, ocC.id: diffMonthly], enabled: true)
+        assert(ocDeduped.count == 2 && ocDeduped.map(\.id) == [ocA.id, ocC.id])
+
         print("PoolBarTests passed")
     }
 }

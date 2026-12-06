@@ -2105,7 +2105,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                         )
                         let tightest = labeled.min { $0.remaining < $1.remaining }
                         let tag = labeled.count > 1 ? tightest?.tag : nil
-                        let raw = acct.note ?? accountEmailPrefix(acct.displayName) ?? acct.displayName
+                        let raw = menuBarDisplayLabel(for: acct)
                         let label = accountMeterLabel(raw, maxWidth: AccountMeterMetrics.barWidth, width: AccountMeterMetrics.labelWidth)
                         return StatusBarAccountCell(
                             accountId: acct.id,

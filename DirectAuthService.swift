@@ -966,7 +966,7 @@ final class DirectProviderService: @unchecked Sendable {
             }
         }
 
-        // Import Devin accounts tracked in OMP usage_history (matched to active Devin credential count)
+        // Import Devin accounts tracked in OMP usage_history (deduplicated by email when present)
         if activeDevinCredCount > 0 {
             let devinSQL = """
                 SELECT account_key, MAX(email) AS email, MAX(recorded_at) AS latest_ts
@@ -980,34 +980,25 @@ final class DirectProviderService: @unchecked Sendable {
             if sqlite3_prepare_v2(db, devinSQL, -1, &dStmt, nil) == SQLITE_OK, let dStmt {
                 defer { sqlite3_finalize(dStmt) }
                 sqlite3_bind_int(dStmt, 1, Int32(activeDevinCredCount))
-                var devinRows: [(accountKey: String, email: String?, suffix: String)] = []
+                var seenDevinEmails: Set<String> = []
                 while sqlite3_step(dStmt) == SQLITE_ROW {
                     guard let keyPtr = sqlite3_column_text(dStmt, 0) else { continue }
                     let accountKey = String(cString: keyPtr)
-                    let emailCol = sqlite3_column_text(dStmt, 1).map { String(cString: $0) }
+                    let emailCol = sqlite3_column_text(dStmt, 1).map { String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                    if let emailCol, !emailCol.isEmpty {
+                        guard seenDevinEmails.insert(emailCol.lowercased()).inserted else { continue }
+                    }
                     let suffix: String = {
                         if let range = accountKey.range(of: "secret:") {
                             return String(accountKey[range.upperBound...].prefix(4))
                         }
                         return String(shortSHA256Hex(accountKey, length: 4))
                     }()
-                    devinRows.append((accountKey, emailCol, suffix))
-                }
-                let emailCounts = Dictionary(grouping: devinRows.compactMap { $0.email?.lowercased() }, by: { $0 }).mapValues(\.count)
-                for row in devinRows {
-                    let label: String = {
-                        if let email = row.email, !email.isEmpty {
-                            if (emailCounts[email.lowercased()] ?? 0) > 1 {
-                                return "\(email) · \(row.suffix)"
-                            }
-                            return email
-                        }
-                        return "devin · \(row.suffix)"
-                    }()
+                    let label = (emailCol?.isEmpty == false) ? emailCol! : "devin · \(suffix)"
                     let record = DirectAccountRecord(
                         provider: .devin,
                         email: label,
-                        accountID: row.accountKey,
+                        accountID: accountKey,
                         note: "Synced from OMP",
                         cachedPlan: "OMP"
                     )
