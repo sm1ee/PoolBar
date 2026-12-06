@@ -9,6 +9,7 @@ enum SourceError: LocalizedError {
     case totpRequired
     case server(Int, String)
     case invalidResponse(String)
+    case localNetworkBlocked(String)
 
     var errorDescription: String? {
         switch self {
@@ -18,7 +19,22 @@ enum SourceError: LocalizedError {
         case .totpRequired: return "TOTP code required."
         case .server(let code, let message): return "HTTP \(code): \(message)"
         case .invalidResponse(let message): return message
+        case .localNetworkBlocked(let host):
+            return "Can't reach \(host): macOS Local Network access is blocked for PoolBar. Allow it in Privacy & Security › Local Network."
         }
+    }
+}
+
+func isLocalNetworkBlockedError(_ error: Error) -> Bool {
+    guard let sourceError = error as? SourceError, case .localNetworkBlocked = sourceError else { return false }
+    return true
+}
+
+func sourceData(_ session: URLSession, for request: URLRequest) async throws -> (Data, URLResponse) {
+    do {
+        return try await session.data(for: request)
+    } catch let error where isLocalNetworkAccessDenied(error, host: request.url?.host) {
+        throw SourceError.localNetworkBlocked(request.url?.host ?? "the server")
     }
 }
 
@@ -633,7 +649,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await sourceData(session, for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         let parsed = try? JSONSerialization.jsonObject(with: data)
         let serverError = ((parsed as? [String: Any])?["error"] as? String)
@@ -1060,7 +1076,7 @@ final class CodexLBClient: @unchecked Sendable {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await sourceData(session, for: req)
         let http = resp as? HTTPURLResponse
         let code = http?.statusCode ?? 0
         if let v = http?.value(forHTTPHeaderField: "X-App-Version"), !v.isEmpty {

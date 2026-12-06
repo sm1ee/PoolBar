@@ -39,6 +39,7 @@ struct PoolBarSettingsView: View {
     @State private var savingServerID: String?
     @State private var serverTestStatus: [String: (ok: Bool, text: String)] = [:]
     @State private var testingServerIDs: Set<String> = []
+    @State private var localNetworkBlockedServerIDs: Set<String> = []
 
     enum SettingsTab: String, CaseIterable, Identifiable {
         case sources = "Sources"
@@ -377,9 +378,16 @@ struct PoolBarSettingsView: View {
                         Text(test.text)
                             .font(.caption2)
                             .foregroundStyle(test.ok ? .green : .red)
-                            .lineLimit(2)
+                            .lineLimit(3)
                     } else if let err = health?.error {
-                        Text(err).font(.caption2).foregroundStyle(.orange).lineLimit(2)
+                        Text(err).font(.caption2).foregroundStyle(.orange).lineLimit(3)
+                    }
+                    if health?.localNetworkBlocked == true || localNetworkBlockedServerIDs.contains(server.id) {
+                        Button("Open Local Network Settings…") {
+                            NSWorkspace.shared.open(localNetworkPrivacySettingsURL)
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption2)
                     }
                 }
                 Spacer()
@@ -530,6 +538,7 @@ struct PoolBarSettingsView: View {
             defer { savingServerID = nil }
             do {
                 let res = try await store.saveAndVerifyServerSource(updated, newPassword: newPw)
+                localNetworkBlockedServerIDs.remove(server.id)
                 serverTestStatus[server.id] = (true, "✓ Connected: \(res.summary)")
                 editingServerID = nil
                 editPassword = ""
@@ -542,6 +551,7 @@ struct PoolBarSettingsView: View {
             } catch {
                 let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
                 let msg = "✗ \(error.localizedDescription) (\(stamp))"
+                if isLocalNetworkBlockedError(error) { localNetworkBlockedServerIDs.insert(server.id) }
                 editError = msg
                 serverTestStatus[server.id] = (false, msg)
             }
@@ -561,11 +571,13 @@ struct PoolBarSettingsView: View {
                 let res = try await store.testServerConnection(
                     kind: server.kind, rawURL: url, password: pw, loginRole: role, existingSourceID: server.id
                 )
+                localNetworkBlockedServerIDs.remove(server.id)
                 serverTestStatus[server.id] = (true, "✓ \(res.summary) (\(stamp))")
             } catch SourceError.totpRequired {
                 serverTestStatus[server.id] = (false, "2FA TOTP required — click Enter 2FA.")
                 store.pendingTotpSource = server
             } catch {
+                if isLocalNetworkBlockedError(error) { localNetworkBlockedServerIDs.insert(server.id) }
                 serverTestStatus[server.id] = (false, "✗ \(error.localizedDescription) (\(stamp))")
             }
         }

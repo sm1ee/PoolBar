@@ -1441,6 +1441,34 @@ func normalizeServerURL(_ raw: String) -> String? {
     return text
 }
 
+func isLocalNetworkHost(_ host: String) -> Bool {
+    let lower = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    if lower.hasSuffix(".local") || lower.hasSuffix(".local.") { return true }
+    if lower.contains(":") {
+        return lower.hasPrefix("fe80:") || lower.hasPrefix("fc") || lower.hasPrefix("fd")
+    }
+    let octets = lower.split(separator: ".").compactMap { UInt8($0) }
+    guard octets.count == 4 else { return false }
+    switch (octets[0], octets[1]) {
+    case (10, _), (192, 168), (169, 254): return true
+    case (172, 16...31): return true
+    default: return false
+    }
+}
+
+func isLocalNetworkAccessDenied(_ error: Error, host: String?) -> Bool {
+    let nsError = error as NSError
+    guard nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorNotConnectedToInternet else { return false }
+    var details: [[String: Any]] = [nsError.userInfo]
+    if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError { details.append(underlying.userInfo) }
+    let prohibited = details.contains { info in
+        info["_NSURLErrorNWPathKey"].map { String(describing: $0).localizedCaseInsensitiveContains("local network prohibited") } ?? false
+    }
+    return prohibited || (host.map(isLocalNetworkHost) ?? false)
+}
+
+let localNetworkPrivacySettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork")!
+
 func joinServerURL(_ base: URL, _ path: String) -> URL? {
     var root = base.absoluteString
     while root.hasSuffix("/") { root.removeLast() }

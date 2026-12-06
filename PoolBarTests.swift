@@ -436,6 +436,14 @@ struct PoolBarTests {
         let ocDeduped = deduplicatePoolAccounts([ocA, ocB, ocC], quotas: [ocA.id: sameMonthly, ocB.id: sameMonthly, ocC.id: diffMonthly], enabled: true)
         assert(ocDeduped.count == 2 && ocDeduped.map(\.id) == [ocA.id, ocC.id])
 
+        assert(isLocalNetworkHost("192.168.68.57") && isLocalNetworkHost("10.0.0.5") && isLocalNetworkHost("172.20.1.1"))
+        assert(isLocalNetworkHost("nas.local") && isLocalNetworkHost("fe80::1") && isLocalNetworkHost("169.254.10.2"))
+        assert(!isLocalNetworkHost("127.0.0.1") && !isLocalNetworkHost("172.32.0.1") && !isLocalNetworkHost("api.github.com") && !isLocalNetworkHost("8.8.8.8"))
+        let offlineError = URLError(.notConnectedToInternet)
+        assert(isLocalNetworkAccessDenied(offlineError, host: "192.168.68.57") && !isLocalNetworkAccessDenied(offlineError, host: "api.github.com"))
+        assert(!isLocalNetworkAccessDenied(URLError(.timedOut), host: "192.168.68.57"))
+        assert(isLocalNetworkBlockedError(SourceError.localNetworkBlocked("192.168.68.57")) && !isLocalNetworkBlockedError(SourceError.invalidURL))
+
         print("PoolBarTests passed")
     }
 }

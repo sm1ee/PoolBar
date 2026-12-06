@@ -140,6 +140,7 @@ struct SourceHealth: Equatable {
     let ok: Bool
     let summary: String
     let error: String?
+    var localNetworkBlocked = false
 }
 
 @MainActor
@@ -583,7 +584,7 @@ final class PoolBarStore: ObservableObject {
         enum ServerResult: Sendable {
             case success(PoolServerSourceConfig, ServerSourceSnapshot)
             case totp(PoolServerSourceConfig)
-            case failure(PoolServerSourceConfig, String)
+            case failure(PoolServerSourceConfig, String, Bool)
         }
 
         // Launch Direct quota fetch concurrently with Server fetches
@@ -637,7 +638,7 @@ final class PoolBarStore: ObservableObject {
                             let snap = try await client.fetchSnapshot(period: period, includeQuotas: needCPAQuotas)
                             return .success(server, snap)
                         } catch {
-                            return .failure(server, error.localizedDescription)
+                            return .failure(server, error.localizedDescription, isLocalNetworkBlockedError(error))
                         }
                     case .codexLB(let server, let client):
                         do {
@@ -646,10 +647,10 @@ final class PoolBarStore: ObservableObject {
                         } catch SourceError.totpRequired {
                             return .totp(server)
                         } catch {
-                            return .failure(server, error.localizedDescription)
+                            return .failure(server, error.localizedDescription, isLocalNetworkBlockedError(error))
                         }
                     case .failed(let server, let msg):
-                        return .failure(server, msg)
+                        return .failure(server, msg, false)
                     }
                 }
             }
@@ -712,7 +713,7 @@ final class PoolBarStore: ObservableObject {
             let orderedResults = enabledServers.compactMap { srv in
                 serverResults.first {
                     switch $0 {
-                    case .success(let s, _), .totp(let s), .failure(let s, _): return s.id == srv.id
+                    case .success(let s, _), .totp(let s), .failure(let s, _, _): return s.id == srv.id
                     }
                 }
             }
@@ -741,12 +742,12 @@ final class PoolBarStore: ObservableObject {
                         sourceID: server.id, name: server.name, kind: server.kind,
                         ok: false, summary: server.name, error: "2FA TOTP code required"
                     )
-                case .failure(let server, let msg):
+                case .failure(let server, let msg, let localNetworkBlocked):
                     let existing = accounts.filter { $0.sourceID == server.id }
                     mergedAccounts.append(contentsOf: existing)
                     healthMap[server.id] = SourceHealth(
                         sourceID: server.id, name: server.name, kind: server.kind,
-                        ok: false, summary: server.name, error: msg
+                        ok: false, summary: server.name, error: msg, localNetworkBlocked: localNetworkBlocked
                     )
                 }
             }
