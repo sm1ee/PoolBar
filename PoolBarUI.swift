@@ -951,7 +951,8 @@ private final class PoolAccountCardView: NSView {
             let track = QuotaTrack(percent: percent, expected: pace?.expected)
             let resetLabel = reset.map { $0 > Date() ? "Resets in \(shortDuration($0.timeIntervalSinceNow))" : "Reset due" }
             let detail = makeLabel(resetLabel ?? note ?? "", size: 10, color: VisualStyle.textMuted)
-            let paceLabel = makeLabel(pace?.text ?? "", size: 10, color: VisualStyle.textMuted)
+            let isEmptyPace = pace?.text == "Empty until reset"
+            let paceLabel = makeLabel(pace?.text ?? "", size: 10, color: isEmptyPace ? VisualStyle.red : VisualStyle.textMuted)
             let col = NSStackView(views: [header, track, detail, paceLabel])
             col.orientation = .vertical; col.alignment = .leading; col.spacing = 2
             col.translatesAutoresizingMaskIntoConstraints = false
@@ -1015,9 +1016,7 @@ private final class PoolAccountCardView: NSView {
         let requestInfo = accountUsage.map { "\(compactNumber($0.requests)) req · \(compactNumber($0.tokens)) tokens" }
         let rightLabelText: String = {
             if quotaStale { return "Stale quota" }
-            let parts = [account.providerKind.displayName, planName, account.sourceKind == .direct ? "Direct" : account.sourceName]
-                .compactMap { $0 }.filter { !$0.isEmpty }
-            return parts.joined(separator: " · ")
+            return account.sourceKind == .direct ? "Direct" : account.sourceName
         }()
 
         var footerViews: [NSView] = []
@@ -1043,7 +1042,7 @@ private final class PoolAccountCardView: NSView {
             footerLeadingOffset = -5
         } else {
             let leftText = [requestInfo, accountQuota?.balance].compactMap { $0 }.joined(separator: " · ")
-            footerViews.append(makeLabel(leftText.isEmpty ? account.sourceName : leftText, size: 11, color: VisualStyle.textMuted))
+            footerViews.append(makeLabel(leftText, size: 11, color: VisualStyle.textMuted))
             footerLeadingOffset = 0
         }
         footerViews.append(NSView.spacer())
@@ -2013,14 +2012,14 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             attentionOnly: prefs.attentionOnly,
             providerFilterTitle: distinctProviders.count > 1 ? (selectedProviderFilter?.displayName ?? (prioritizedProvider.map { "↑ \($0.displayName)" } ?? "All")) : nil,
             providerFilterActive: selectedProviderFilter != nil || prioritizedProvider != nil,
-            sourceFilterTitle: distinctSources.count > 1 ? (selectedSourceFilter?.displayName ?? "All") : nil,
-            sourceFilterActive: selectedSourceFilter != nil,
+            sourceFilterTitle: nil,
+            sourceFilterActive: false,
             target: self,
             refresh: #selector(refreshNow),
             sortAction: #selector(cycleSort),
             filterAction: #selector(toggleAttentionOnly),
             providerFilterAction: distinctProviders.count > 1 ? #selector(cycleProviderFilter) : nil,
-            sourceFilterAction: distinctSources.count > 1 ? #selector(cycleSourceFilter) : nil,
+            sourceFilterAction: nil,
             autoDetectAction: #selector(runAutoDetectAllAction),
             quickClaudeAction: #selector(quickAddClaudeAction),
             quickCodexAction: #selector(quickAddCodexAction),
@@ -2055,28 +2054,20 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if coolingCount > 0 {
             menu.addItem(menuAction("Reset All Cooldowns (\(coolingCount))", "clock.arrow.circlepath", #selector(resetAllCooldownsAction)))
         }
-        menu.addItem(menuAction("Refresh", "arrow.clockwise", #selector(refreshNow)))
-        if !all.isEmpty {
-            menu.addItem(menuAction("Copy Status Summary", "doc.on.clipboard", #selector(copyStatusSummaryAction)))
-        }
-        menu.addItem(menuAction("Auto-Detect Local Tools", "sparkles", #selector(runAutoDetectAllAction)))
         menu.addItem(menuAction("Settings…", "gearshape", #selector(openSettings), key: ","))
         menu.addItem(menuAction("Check for Updates…", "arrow.triangle.2.circlepath", #selector(checkUpdates)))
         menu.addItem(.separator())
-        menu.addItem(menuAction("Quit PoolBar", "power", #selector(quitApp), key: "q"))
+        menu.addItem(menuAction("Quit", "power", #selector(quitApp), key: "q"))
 
         let foot = NSMenuItem()
-        let footView = NSView(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: 22))
-        let footerText = "PoolBar v\(updater.currentVersion) · \(store.footerSummaryText)"
-        let lbl = makeLabel(footerText, size: 10.5, color: VisualStyle.textMuted)
-        lbl.alignment = .center
-        lbl.lineBreakMode = .byTruncatingTail
-        lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        lbl.toolTip = footerText
+        let footView = NSView(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: 18))
+        let lbl = makeLabel("PoolBar v\(updater.currentVersion)", size: 10, color: VisualStyle.textMuted)
+        lbl.alignment = .right
+        lbl.toolTip = "PoolBar v\(updater.currentVersion) · \(store.footerSummaryText)"
         footView.addSubview(lbl)
         NSLayoutConstraint.activate([
-            lbl.leadingAnchor.constraint(equalTo: footView.leadingAnchor, constant: 12),
-            lbl.trailingAnchor.constraint(equalTo: footView.trailingAnchor, constant: -12),
+            lbl.leadingAnchor.constraint(greaterThanOrEqualTo: footView.leadingAnchor, constant: 14),
+            lbl.trailingAnchor.constraint(equalTo: footView.trailingAnchor, constant: -14),
             lbl.centerYAnchor.constraint(equalTo: footView.centerYAnchor),
         ])
         foot.view = footView

@@ -418,6 +418,7 @@ struct QuotaWindow: Equatable {
         let used = 100 - remaining
         guard elapsed >= max(300, duration * 0.05) else { return nil }
         if used <= 0.1 { return (expected, "Unused") }
+        if remaining <= 0.1 { return (expected, "Empty until reset") }
         let rate = used / elapsed
         let remainingTime = remaining / rate
         if remainingTime < until - 60 {
@@ -739,13 +740,13 @@ struct AccountQuota: Equatable {
         let credits = json["credits"] as? [String: Any]
         if credits?["unlimited"] as? Bool == true {
             balance = "Unlimited"
-        } else if let bal = quotaNumber(credits?["balance"]) {
+        } else if let bal = quotaNumber(credits?["balance"]), bal > 0 {
             balance = "\(bal.formatted()) credits"
-        } else if let remACU = quotaNumber(dataObj?["remaining_acus"] ?? dataObj?["remainingAcus"] ?? json["remaining_acus"]) {
+        } else if let remACU = quotaNumber(dataObj?["remaining_acus"] ?? dataObj?["remainingAcus"] ?? json["remaining_acus"]), remACU > 0 {
             balance = "\(remACU.formatted()) ACUs"
-        } else if let billedACU = quotaNumber(dataObj?["billed_acus"] ?? dataObj?["billedAcus"] ?? json["billed_acus"]) {
+        } else if let billedACU = quotaNumber(dataObj?["billed_acus"] ?? dataObj?["billedAcus"] ?? json["billed_acus"]), billedACU > 0 {
             balance = "\(billedACU.formatted()) ACUs used"
-        } else if let remUSD = quotaNumber(dataObj?["balance"] ?? dataObj?["remaining_usd"] ?? json["balance"]) {
+        } else if let remUSD = quotaNumber(dataObj?["balance"] ?? dataObj?["remaining_usd"] ?? json["balance"]), remUSD > 0 {
             balance = String(format: "$%.2f", remUSD)
         } else {
             balance = nil

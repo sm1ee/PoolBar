@@ -82,33 +82,16 @@ struct PoolBarSettingsView: View {
 
     @ViewBuilder
     private var sourcesTab: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Zero-Input Quick Setup").font(.system(size: 12.5, weight: .bold))
-                Text("Auto-detects Codex, Copilot, OpenCode, Z.ai/ZCode, Devin, Gemini, Kimi, Qwen, Claude CLIs & local servers.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button("Auto-Detect All") { onAutoDetectAll() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-        }
-        .padding(10)
-        .background(Color.accentColor.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Direct Accounts").font(.system(size: 13, weight: .bold))
                 Spacer()
-                Button("Import Local CLI") { onImportLocalCLI() }
+                Button("Auto-Detect") { onAutoDetectAll() }
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .help("Imports local Codex, Copilot, Gemini, Kimi, Qwen, and Claude CLI credentials")
+                Button("Import CLI") { onImportLocalCLI() }
+                    .controlSize(.small)
             }
-            Text("Sign in directly with OAuth (stored locally in macOS Keychain) — no proxy or load balancer required.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
@@ -174,9 +157,8 @@ struct PoolBarSettingsView: View {
             HStack(spacing: 8) {
                 Text("Load Balancers & Proxies").font(.system(size: 13, weight: .bold))
                 Spacer()
-                Button("Import Existing Config") { onImportLegacyServers() }
+                Button("Import Existing") { onImportLegacyServers() }
                     .controlSize(.small)
-                    .help("Import saved server URLs from CLIProxyAPI-Statusbar and codex-lb-statusbar")
                 Button(showingAddServer ? "Cancel" : "+ Add Server") {
                     showingAddServer.toggle()
                     formError = nil
@@ -185,9 +167,6 @@ struct PoolBarSettingsView: View {
                 }
                 .controlSize(.small)
             }
-            Text("Paste any EasyCLIProxyAPI or codex-lb URL — PoolBar auto-detects the server type and auth mode.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
 
             if showingAddServer {
                 addServerForm

@@ -797,7 +797,7 @@ final class CodexLBClient: @unchecked Sendable {
                 ))
             }
             let balance: String? = (raw["creditsUnlimited"] as? Bool == true) ? "Unlimited"
-                : quotaNumber(raw["creditsBalance"]).map { "\($0.formatted()) credits" }
+                : quotaNumber(raw["creditsBalance"]).flatMap { $0 > 0 ? "\($0.formatted()) credits" : nil }
 
             let accountID = "codexlb:\(config.id):\(rawID)"
             quotas[accountID] = AccountQuota(
