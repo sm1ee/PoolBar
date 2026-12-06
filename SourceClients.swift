@@ -546,6 +546,10 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             limitWarmupEnabled: nil,
             quotaPlugin: plugin,
             runtimeRequests: reqs,
+            authMethod: {
+                let raw = ((file["auth_type"] ?? file["authType"] ?? file["type"]) as? String)?.lowercased() ?? ""
+                return (raw.contains("api") || raw.contains("key")) ? "API Key" : "OAuth"
+            }(),
             capabilities: caps
         )
     }
@@ -869,6 +873,7 @@ final class CodexLBClient: @unchecked Sendable {
                 limitWarmupEnabled: warmup,
                 quotaPlugin: nil,
                 runtimeRequests: nil,
+                authMethod: "OAuth",
                 capabilities: caps
             ))
         }

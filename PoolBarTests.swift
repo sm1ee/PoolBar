@@ -436,13 +436,18 @@ struct PoolBarTests {
         let ocDeduped = deduplicatePoolAccounts([ocA, ocB, ocC], quotas: [ocA.id: sameMonthly, ocB.id: sameMonthly, ocC.id: diffMonthly], enabled: true)
         assert(ocDeduped.count == 2 && ocDeduped.map(\.id) == [ocA.id, ocC.id])
 
-        assert(isLocalNetworkHost("192.168.68.57") && isLocalNetworkHost("10.0.0.5") && isLocalNetworkHost("172.20.1.1"))
+        assert(isLocalNetworkHost("192.168.1.50") && isLocalNetworkHost("10.0.0.5") && isLocalNetworkHost("172.20.1.1"))
         assert(isLocalNetworkHost("nas.local") && isLocalNetworkHost("fe80::1") && isLocalNetworkHost("169.254.10.2"))
         assert(!isLocalNetworkHost("127.0.0.1") && !isLocalNetworkHost("172.32.0.1") && !isLocalNetworkHost("api.github.com") && !isLocalNetworkHost("8.8.8.8"))
         let offlineError = URLError(.notConnectedToInternet)
-        assert(isLocalNetworkAccessDenied(offlineError, host: "192.168.68.57") && !isLocalNetworkAccessDenied(offlineError, host: "api.github.com"))
-        assert(!isLocalNetworkAccessDenied(URLError(.timedOut), host: "192.168.68.57"))
-        assert(isLocalNetworkBlockedError(SourceError.localNetworkBlocked("192.168.68.57")) && !isLocalNetworkBlockedError(SourceError.invalidURL))
+        assert(isLocalNetworkAccessDenied(offlineError, host: "192.168.1.50") && !isLocalNetworkAccessDenied(offlineError, host: "api.github.com"))
+        assert(!isLocalNetworkAccessDenied(URLError(.timedOut), host: "192.168.1.50"))
+        assert(isLocalNetworkBlockedError(SourceError.localNetworkBlocked("192.168.1.50")) && !isLocalNetworkBlockedError(SourceError.invalidURL))
+
+        assert(inferDirectAuthMethod(for: DirectAccountRecord(provider: .claude, email: "a@example.com")) == "OAuth")
+        assert(inferDirectAuthMethod(for: DirectAccountRecord(provider: .opencode, email: "opencode-go · abcd")) == "API Key")
+        assert(inferDirectAuthMethod(for: DirectAccountRecord(provider: .devin, email: "a@example.com", note: "Synced from OMP")) == "OAuth")
+        assert(inferDirectAuthMethod(for: DirectAccountRecord(provider: .devin, email: "a@example.com", note: "Windsurf API key")) == "API Key")
 
         print("PoolBarTests passed")
     }

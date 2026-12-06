@@ -1197,7 +1197,11 @@ private final class PoolAccountCardView: NSView {
         let requestInfo = accountUsage.map { "\(compactNumber($0.requests)) req · \(compactNumber($0.tokens)) tokens" }
         let rightLabelText: String = {
             if quotaStale { return "Stale quota" }
-            return account.sourceKind == .direct ? "Direct" : account.sourceName
+            let sourceText = account.sourceKind == .direct ? "Direct" : account.sourceName
+            if let method = account.authMethod, !method.isEmpty {
+                return "\(method) · \(sourceText)"
+            }
+            return sourceText
         }()
 
         var footerViews: [NSView] = []

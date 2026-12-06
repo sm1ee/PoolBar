@@ -135,6 +135,13 @@ struct PoolBarSettingsView: View {
                                 }
                             }
                             Spacer()
+                            Text(inferDirectAuthMethod(for: rec))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.secondary.opacity(0.14))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
                             if let plan = rec.cachedPlan {
                                 Text(plan)
                                     .font(.caption2)

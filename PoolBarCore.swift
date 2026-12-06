@@ -295,7 +295,62 @@ struct PoolAccount: Equatable, Identifiable {
     let limitWarmupEnabled: Bool?
     let quotaPlugin: String?
     let runtimeRequests: Int?
+    let authMethod: String?
     let capabilities: PoolAccountCapabilities
+
+    init(
+        id: String,
+        sourceID: String,
+        sourceKind: PoolSourceKind,
+        sourceName: String,
+        rawAccountID: String,
+        authIndex: String?,
+        accountID: String?,
+        providerKind: ProviderKind,
+        displayName: String,
+        detailSubtitle: String,
+        note: String?,
+        disabled: Bool,
+        requiresLogin: Bool,
+        inCooldown: Bool,
+        cooldownCount: Int,
+        state: PoolAccountState,
+        plan: String?,
+        priority: Int?,
+        routingPolicy: String?,
+        securityWorkAuthorized: Bool,
+        limitWarmupEnabled: Bool?,
+        quotaPlugin: String?,
+        runtimeRequests: Int?,
+        authMethod: String? = nil,
+        capabilities: PoolAccountCapabilities
+    ) {
+        self.id = id
+        self.sourceID = sourceID
+        self.sourceKind = sourceKind
+        self.sourceName = sourceName
+        self.rawAccountID = rawAccountID
+        self.authIndex = authIndex
+        self.accountID = accountID
+        self.providerKind = providerKind
+        self.displayName = displayName
+        self.detailSubtitle = detailSubtitle
+        self.note = note
+        self.disabled = disabled
+        self.requiresLogin = requiresLogin
+        self.inCooldown = inCooldown
+        self.cooldownCount = cooldownCount
+        self.state = state
+        self.plan = plan
+        self.priority = priority
+        self.routingPolicy = routingPolicy
+        self.securityWorkAuthorized = securityWorkAuthorized
+        self.limitWarmupEnabled = limitWarmupEnabled
+        self.quotaPlugin = quotaPlugin
+        self.runtimeRequests = runtimeRequests
+        self.authMethod = authMethod
+        self.capabilities = capabilities
+    }
 
     var routingPresentation: RoutingPriorityPresentation? {
         if let policy = routingPolicy?.lowercased() {
@@ -349,8 +404,20 @@ struct PoolAccount: Equatable, Identifiable {
             limitWarmupEnabled: limitWarmupEnabled ?? self.limitWarmupEnabled,
             quotaPlugin: quotaPlugin,
             runtimeRequests: runtimeRequests,
+            authMethod: authMethod,
             capabilities: capabilities
         )
+    }
+}
+
+func inferDirectAuthMethod(for record: DirectAccountRecord) -> String {
+    switch record.provider {
+    case .claude, .codex, .copilot, .gemini, .antigravity, .grok, .kimi, .qwen:
+        return "OAuth"
+    case .devin:
+        return record.note?.contains("OMP") == true ? "OAuth" : "API Key"
+    case .opencode, .zcode, .openrouter, .deepseek, .other:
+        return "API Key"
     }
 }
 

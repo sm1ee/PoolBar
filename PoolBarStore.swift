@@ -872,6 +872,7 @@ final class PoolBarStore: ObservableObject {
             limitWarmupEnabled: nil,
             quotaPlugin: nil,
             runtimeRequests: nil,
+            authMethod: inferDirectAuthMethod(for: record),
             capabilities: caps
         )
     }
