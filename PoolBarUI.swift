@@ -574,11 +574,21 @@ private enum AccountMeterMetrics {
         return barWidth + (p > 0 ? percentGap + p : 0)
     }
 
-    static func groupedLayout(groups: [StatusBarProviderGroup], overflow: Int, includeLabel: Bool) -> (width: CGFloat, hitRanges: [(range: Range<CGFloat>, accountId: String)]) {
+    static func groupedLayout(
+        groups: [StatusBarProviderGroup],
+        overflow: Int,
+        includeLabel: Bool
+    ) -> (
+        width: CGFloat,
+        hitRanges: [(range: Range<CGFloat>, accountId: String)],
+        providerRanges: [(range: Range<CGFloat>, provider: ProviderKind)]
+    ) {
         var x: CGFloat = 0
         var hits: [(Range<CGFloat>, String)] = []
+        var providers: [(Range<CGFloat>, ProviderKind)] = []
         for (gi, group) in groups.enumerated() {
             if gi > 0 { x += dividerGap + dividerWidth + dividerGap }
+            let groupStart = x
             if group.provider != nil { x += iconSize + iconGap }
             for (ci, cell) in group.cells.enumerated() {
                 if ci > 0 { x += intraGroupGap }
@@ -586,12 +596,15 @@ private enum AccountMeterMetrics {
                 if !cell.accountId.isEmpty { hits.append((x..<(x + w), cell.accountId)) }
                 x += w
             }
+            if let provider = group.provider {
+                providers.append((max(0, groupStart - 4)..<(x + 4), provider))
+            }
         }
         if overflow > 0 {
             let extra = ceil(("+\(overflow)" as NSString).size(withAttributes: [.font: labelFont]).width)
             x += 5 + extra
         }
-        return (x, hits)
+        return (x, hits, providers)
     }
 }
 
@@ -1474,8 +1487,10 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var trackingMenu = false
     private var rightClickMonitor: Any?
     private var statusBarAccountHitRanges: [(range: Range<CGFloat>, accountId: String)] = []
+    private var statusBarProviderHitRanges: [(range: Range<CGFloat>, provider: ProviderKind)] = []
     private var statusBarMeterWidth: CGFloat = 0
     private var selectedProviderFilter: ProviderKind?
+    private var prioritizedProvider: ProviderKind?
     private var selectedSourceFilter: PoolSourceKind?
     private var globalHotKey: GlobalHotKey?
     private var deliveredAlertKeys: Set<String> = []
@@ -1532,19 +1547,22 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
-    private func presentMainMenu() {
+    private func presentMainMenu(anchorX: CGFloat? = nil) {
         guard let button = statusItem.button else { return }
         rebuildMenu()
         menu.appearance = NSApp.appearance
         menu.minimumWidth = VisualStyle.menuWidth
+        let popupX = anchorX.map { max(0, $0 - 6) } ?? 0
         // Use popUp instead of attaching to statusItem.menu so macOS does not stretch
-        // the popup menu to match a wide multi-account status bar button.
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+        // the popup menu to match a wide multi-account status bar button, and so clicking
+        // a specific provider segment opens directly under that segment.
+        menu.popUp(positioning: nil, at: NSPoint(x: popupX, y: button.bounds.height + 4), in: button)
     }
 
     private func openStatusMenu() {
+        prioritizedProvider = nil
         NSApp.activate(ignoringOtherApps: true)
-        presentMainMenu()
+        presentMainMenu(anchorX: nil)
     }
 
     private func evaluateAlerts() {
@@ -1668,17 +1686,27 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
         let event = NSApp.currentEvent
         let isRight = event?.type == .rightMouseUp || (event?.modifierFlags.contains(.control) == true)
-        if isRight, let event, let button = statusItem.button {
+        if let event, let button = statusItem.button {
             let point = button.convert(event.locationInWindow, from: nil)
-            if let accountId = statusBarAccountId(at: point, in: button),
-               let account = store.accounts.first(where: { $0.id == accountId }) {
-                let cm = accountMenu(account)
-                cm.appearance = NSApp.appearance
-                cm.popUp(positioning: nil, at: NSPoint(x: point.x, y: button.bounds.height + 4), in: button)
+            if isRight {
+                if let accountId = statusBarAccountId(at: point, in: button),
+                   let account = store.accounts.first(where: { $0.id == accountId }) {
+                    let cm = accountMenu(account)
+                    cm.appearance = NSApp.appearance
+                    cm.popUp(positioning: nil, at: NSPoint(x: point.x, y: button.bounds.height + 4), in: button)
+                    return
+                }
+            } else if let hit = statusBarProviderHit(at: point, in: button) {
+                prioritizedProvider = hit.provider
+                if let pf = selectedProviderFilter, pf != hit.provider {
+                    selectedProviderFilter = nil
+                }
+                presentMainMenu(anchorX: hit.anchorX)
                 return
             }
         }
-        presentMainMenu()
+        prioritizedProvider = nil
+        presentMainMenu(anchorX: nil)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -1688,6 +1716,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     func menuDidClose(_ menu: NSMenu) {
         trackingMenu = false
+        prioritizedProvider = nil
         if let m = rightClickMonitor { NSEvent.removeMonitor(m); rightClickMonitor = nil }
     }
 
@@ -1756,6 +1785,18 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         return statusBarAccountHitRanges.first { $0.range.contains(x) }?.accountId
     }
 
+    private func statusBarProviderHit(at point: NSPoint, in button: NSButton) -> (provider: ProviderKind, anchorX: CGFloat)? {
+        guard store.preferences.showMeter,
+              (store.preferences.meter == .compact || store.preferences.meter == .accounts || store.preferences.meter == .named),
+              let cell = button.cell else { return nil }
+        let rect = cell.imageRect(forBounds: button.bounds)
+        guard rect.contains(point) else { return nil }
+        let x = point.x - rect.minX
+        guard x < statusBarMeterWidth + 4 else { return nil }
+        guard let matched = statusBarProviderHitRanges.first(where: { $0.range.contains(x) }) else { return nil }
+        return (matched.provider, rect.minX + matched.range.lowerBound)
+    }
+
     private func updateStatusItem() {
         guard let button = statusItem.button else { return }
         let prefs = store.preferences
@@ -1789,8 +1830,10 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     )
                     return StatusBarProviderGroup(provider: group.provider, cells: [cell])
                 }
+                let layout = AccountMeterMetrics.groupedLayout(groups: groups, overflow: 0, includeLabel: false)
                 statusBarAccountHitRanges = []
-                statusBarMeterWidth = 0
+                statusBarProviderHitRanges = layout.providerRanges
+                statusBarMeterWidth = layout.width
             } else if perAccount {
                 let visible = Array(counted.prefix(10))
                 overflow = max(0, counted.count - visible.count)
@@ -1819,9 +1862,11 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
                 let layout = AccountMeterMetrics.groupedLayout(groups: groups, overflow: overflow, includeLabel: prefs.meter == .named)
                 statusBarAccountHitRanges = layout.hitRanges
+                statusBarProviderHitRanges = layout.providerRanges
                 statusBarMeterWidth = layout.width
             } else {
                 statusBarAccountHitRanges = []
+                statusBarProviderHitRanges = []
                 statusBarMeterWidth = 0
                 let labels = [(prefs.showFiveHours, "5h"), (prefs.showWeekly, "Weekly"), (prefs.showFable, "Fable / Mythos")].filter(\.0).map(\.1)
                 meterValues = labels.prefix(2).map { label in
@@ -1831,6 +1876,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
         } else {
             statusBarAccountHitRanges = []
+            statusBarProviderHitRanges = []
             statusBarMeterWidth = 0
         }
 
@@ -1911,7 +1957,16 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
         }
 
-        let cards = sorted(filtered).map { acct in
+        let orderedAccounts: [PoolAccount] = {
+            if let pinned = prioritizedProvider, selectedProviderFilter == nil {
+                let first = sorted(filtered.filter { $0.providerKind == pinned })
+                let rest = sorted(filtered.filter { $0.providerKind != pinned })
+                return first + rest
+            }
+            return sorted(filtered)
+        }()
+
+        let cards = orderedAccounts.map { acct in
             let health = store.sourceHealth[acct.sourceID]
             return PoolAccountCardView(
                 account: acct,
@@ -1940,8 +1995,8 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             isRefreshing: store.refreshing,
             sort: prefs.sort,
             attentionOnly: prefs.attentionOnly,
-            providerFilterTitle: distinctProviders.count > 1 ? (selectedProviderFilter?.displayName ?? "All") : nil,
-            providerFilterActive: selectedProviderFilter != nil,
+            providerFilterTitle: distinctProviders.count > 1 ? (selectedProviderFilter?.displayName ?? (prioritizedProvider.map { "↑ \($0.displayName)" } ?? "All")) : nil,
+            providerFilterActive: selectedProviderFilter != nil || prioritizedProvider != nil,
             sourceFilterTitle: distinctSources.count > 1 ? (selectedSourceFilter?.displayName ?? "All") : nil,
             sourceFilterActive: selectedSourceFilter != nil,
             target: self,
@@ -2166,6 +2221,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func cycleProviderFilter() {
+        prioritizedProvider = nil
         let providers = Array(NSOrderedSet(array: store.visibleAccounts.map(\.providerKind))) as? [ProviderKind] ?? []
         guard providers.count > 1 else { selectedProviderFilter = nil; return }
         if let cur = selectedProviderFilter, let idx = providers.firstIndex(of: cur) {
