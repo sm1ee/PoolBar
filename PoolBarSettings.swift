@@ -95,17 +95,17 @@ struct PoolBarSettingsView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Button("+ Claude") { onStartDirectLogin(.claude) }
-                    Button("+ Codex") { onStartDirectLogin(.codex) }
-                    Button("+ Copilot") { onStartDirectLogin(.copilot) }
-                    Button("+ Kimi") { onStartDirectLogin(.kimi) }
-                    Button("+ Grok") { onStartDirectLogin(.grok) }
+                    directLoginButton(.claude, label: "Claude")
+                    directLoginButton(.codex, label: "Codex")
+                    directLoginButton(.copilot, label: "Copilot")
+                    directLoginButton(.kimi, label: "Kimi")
+                    directLoginButton(.grok, label: "Grok")
                 }
                 HStack(spacing: 6) {
-                    Button("+ Antigravity") { onStartDirectLogin(.antigravity) }
-                    Button("+ OpenCode") { onStartDirectLogin(.opencode) }
-                    Button("+ Devin") { onStartDirectLogin(.devin) }
-                    Button("+ Z.ai / ZCode") { onStartDirectLogin(.zcode) }
+                    directLoginButton(.antigravity, label: "Antigravity")
+                    directLoginButton(.opencode, label: "OpenCode")
+                    directLoginButton(.devin, label: "Devin")
+                    directLoginButton(.zcode, label: "Z.ai / ZCode")
                 }
             }
             .controlSize(.small)
@@ -119,6 +119,8 @@ struct PoolBarSettingsView: View {
                 VStack(spacing: 6) {
                     ForEach(store.directAccounts) { rec in
                         HStack(spacing: 8) {
+                            Image(nsImage: providerIconImage(rec.provider, size: 15))
+                                .frame(width: 16, height: 16)
                             Text(rec.provider.displayName)
                                 .font(.system(size: 11, weight: .semibold))
                                 .padding(.horizontal, 6)
@@ -613,13 +615,19 @@ struct PoolBarSettingsView: View {
                 row("Providers:") {
                     HStack(spacing: 10) {
                         ForEach(activeProviders, id: \.self) { provider in
-                            Toggle(provider.displayName, isOn: Binding(
+                            Toggle(isOn: Binding(
                                 get: { !store.preferences.hiddenMenuBarProviders.contains(provider.rawIdentifier) },
                                 set: { shown in
                                     if shown { store.preferences.hiddenMenuBarProviders.remove(provider.rawIdentifier) }
                                     else { store.preferences.hiddenMenuBarProviders.insert(provider.rawIdentifier) }
                                 }
-                            ))
+                            )) {
+                                HStack(spacing: 4) {
+                                    Image(nsImage: providerIconImage(provider, size: 12))
+                                        .frame(width: 13, height: 13)
+                                    Text(provider.displayName)
+                                }
+                            }
                         }
                     }
                 }
@@ -682,6 +690,18 @@ struct PoolBarSettingsView: View {
             }
             row("Updates:") {
                 Button("Check for Updates…") { onCheckUpdates() }
+            }
+        }
+    }
+
+    private func directLoginButton(_ provider: ProviderKind, label: String) -> some View {
+        Button {
+            onStartDirectLogin(provider)
+        } label: {
+            HStack(spacing: 4) {
+                Image(nsImage: providerIconImage(provider, size: 12))
+                    .frame(width: 12, height: 12)
+                Text("+ \(label)")
             }
         }
     }
