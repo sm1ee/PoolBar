@@ -1,31 +1,10 @@
 # PoolBar
 
-A native macOS menu bar app for monitoring and managing all your AI subscription quotas, pace, local spend, service outages, and reset credits in one place — whether you sign in **directly with OAuth** or pool accounts through **EasyCLIProxyAPI** and **codex-lb**.
+A lightweight, native macOS menu bar app for monitoring and managing all your AI coding subscriptions, quota pace, local CLI spend, service outages, and reset credits in one place — whether you sign in **directly**, import from **local CLIs & OMP**, or pool accounts through **EasyCLIProxyAPI** and **codex-lb**.
 
 <p align="center">
-  <img src="assets/poolbar.png" alt="PoolBar menu bar and popover preview" width="420">
+  <img src="assets/poolbar.png" alt="PoolBar menu bar strip and popover overview" width="430">
 </p>
-
-## Why PoolBar?
-
-Instead of running separate status bar apps for each provider or load balancer, **PoolBar** unifies every source into one lightweight native AppKit menu bar with **zero-typing setup**:
-
-- **Zero-Input Auto-Detect (1 Click)**
-  - Click **Auto-Detect Local Tools** right from the popover or Settings to automatically import local CLI logins (**Codex CLI**, **GitHub Copilot**, **OpenCode**, **Z.ai / ZCode**, **Devin CLI**, **Gemini CLI**, **Kimi Code CLI**, **Qwen CLI**, **Claude CLI**), migrate saved URLs from `CLIProxyAPI-Statusbar` / `codex-lb-statusbar`, and discover live local `EasyCLIProxyAPI` / `codex-lb` servers.
-  - Adding a remote server takes a single URL paste — PoolBar probes the endpoint and auto-detects `EasyCLIProxyAPI` vs `codex-lb`, server version, and whether authentication is required.
-- **Direct Accounts (Standalone — no server required)**
-  - Sign in directly via OAuth or API token (stored locally in macOS Keychain):
-    - **Claude (Anthropic)** — `Ultra` / `Max` / `Pro` / `Team` tier detection, `5h`, `Weekly`, and `Fable / Mythos` 50% weekly cap, plus direct `cedar_ember` reset credits (`1 full` / `1 fable`).
-    - **Codex / ChatGPT (OpenAI)** — `5h` / `Weekly` quotas and direct rate-limit reset credits (`N resets`), plus one-click import from local `~/.codex/auth.json`.
-    - **GitHub Copilot** — Device Flow login or local import (`Premium`, `Chat`, `Completions`).
-    - **Kimi (Moonshot)** & **Grok (xAI)** — Device Flow login, token refresh, and quota tracking.
-    - **Z.ai / ZCode (GLM Coding Plan)** — `5h`, `Weekly`, and `MCP Monthly` limits via `/api/monitor/usage/quota/limit` + auto-import from `~/.zcode/v2/credentials.json` or `~/.agents/.glm.env`.
-    - **Devin (Cognition / SWE-2)** — ACU consumption tracking + auto-import from `~/.local/share/devin/credentials.toml`.
-    - **OpenCode** — auto-imports upstream OAuth accounts and Zen keys from `~/.local/share/opencode/auth.json`.
-    - **Antigravity (`agy`) / Gemini CLI** & **Qwen CLI** — `retrieveUserQuotaSummary` quota tracking and local CLI import.
-  - **Standalone Local CLI Usage & Cost Scanner**: Incrementally scans local Claude Code logs (`~/.claude/projects` plus extra profiles such as `~/.claude-*`, `~/.config/claude*`, or `CLAUDE_CONFIG_DIR`) and Codex CLI logs (`~/.codex*/sessions`, `CODEX_HOME`) in the background, de-duplicating resumed sessions, so even standalone Direct users get a full Usage summary card (estimated API-equivalent cost, tokens, requests, timeline graph) and menu bar sparkline.
-- **EasyCLIProxyAPI & codex-lb Integration (Optional)**
-  - Connect one or more **EasyCLIProxyAPI** and/or **`codex-lb`** servers (Admin, Guest, or 2FA TOTP) for pooled multi-provider accounts, routing priority/policy cycling, pause/resume, cooldown resets (`Reset All Cooldowns`), limit warm-up toggles, live reset-credit probing, server OAuth re-auth (`Sign In Again…`), and unified usage charts.
 
 ## Install
 
@@ -37,29 +16,92 @@ brew install --cask sm1ee/tap/poolbar
 
 ### Direct Download
 
-Download the latest universal macOS disk image from [Releases](https://github.com/sm1ee/PoolBar/releases), open `PoolBar-<version>.dmg`, and drag **PoolBar.app** into **Applications**.
+Download the latest universal (`arm64` + `x86_64`) disk image from [GitHub Releases](https://github.com/sm1ee/PoolBar/releases), open `PoolBar-<version>.dmg`, and drag **PoolBar.app** into **Applications**.
 
-Requires macOS 13 (Ventura) or later.
+> Requires **macOS 13 (Ventura)** or later. PoolBar includes built-in update checking (`Check for Updates…`) directly from GitHub Releases.
 
-## Build from source
+---
+
+## Supported Providers (13 Built-In)
+
+<p align="center">
+  <img src="assets/providers-grid.png" alt="13 built-in providers with official vector icons" width="696">
+</p>
+
+| Provider | Direct Sign-In | Local CLI / OMP Auto-Import | Load Balancer | Tracked Quotas & Actions |
+| --- | --- | --- | --- | --- |
+| **Claude (Anthropic)** | Browser OAuth (PKCE) | Claude Code, OMP | EasyCLIProxyAPI | `Ultra` / `Max` / `Pro` / `Team` tiers, `5h`, `Weekly`, `Fable / Mythos`, direct `cedar_ember` reset credits (`1 full` / `1 fable`) |
+| **Codex / ChatGPT (OpenAI)** | Browser OAuth (PKCE) | `~/.codex/auth.json`, OMP | `codex-lb`, EasyCLIProxyAPI | `5h` / `Weekly` quotas, direct & server rate-limit reset credits (`N resets`), `Burn first` / `Preserve` routing, warmup toggle |
+| **OpenCode Go** | API Key | `~/.local/share/opencode/auth.json`, OMP | — | Live `5h` (rolling), `Weekly`, and `Monthly` limits via `/zen/go/v1/usage` with automatic billing-cycle deduplication |
+| **Devin (Cognition)** | API Key | OMP (`~/.omp/agent/agent.db`), Devin CLI | — | `Daily` / `Weekly` quotas & Flow/Prompt credits synced from OMP, or ACU consumption via Devin API |
+| **GitHub Copilot** | Device Flow | `~/.config/github-copilot/` | EasyCLIProxyAPI | `Premium`, `Chat`, and `Completions` quotas |
+| **Antigravity (`agy`) & Gemini** | EasyCLIProxyAPI / CLI | `~/.gemini/oauth_creds.json` | EasyCLIProxyAPI | `retrieveUserQuotaSummary` buckets & plugin quotas |
+| **Grok (xAI)** | Device Flow | — | EasyCLIProxyAPI | Billing & rolling quota windows |
+| **Kimi (Moonshot)** | Device Flow | `~/.kimi/` | EasyCLIProxyAPI | `5h`, `Weekly`, and `Monthly` quotas |
+| **Qwen** | — | `~/.qwen/` | EasyCLIProxyAPI | Quota tracking via CLI or EasyCLIProxyAPI |
+| **Z.ai / ZCode (GLM)** | API Key | `~/.agents/.glm.env`, env | EasyCLIProxyAPI | `5h`, `Weekly`, and `MCP Monthly` limits |
+| **OpenRouter** | API Key | OpenCode, OMP | — | Key credit limits, spend, and daily free-model requests |
+| **DeepSeek** | API Key | OMP | — | Live account balance (`USD` / `CNY`) |
+
+---
+
+## Menu Bar Modes & Navigation
+
+<p align="center">
+  <img src="assets/menubar-styles.png" alt="PoolBar menu bar display modes" width="560">
+</p>
+
+- **5 Display Styles + 1-Click Presets (`Minimal`, `Balanced`, `Power User`)** — including notch-friendly **`Compact (per provider)`** mode, **`Per account + name`** with split `5h` / `Weekly` (or `Weekly` / `Fable`) bars, stacked bottleneck tags (`5h`, `W`, `F`), and an optional live **usage sparkline**.
+- **Click-to-Jump Provider Grouping** — click any provider section directly in the menu bar to open the popover anchored right beneath it with that provider's accounts pinned to the top.
+- **Hover Full-Text Bubbles** — hover over any truncated account name or subtitle to see the complete identity immediately.
+- **Smart Attention Filter & Deduplication** — filter to accounts needing attention (`<30%`, exhausted, cooling, paused, or errored) with a one-click **`Show all`** banner whenever healthy accounts are hidden; automatically deduplicate accounts that appear in both Direct and a load balancer (or duplicate OpenCode Go keys sharing the same billing cycle).
+- **Color Modes & Brightness** — choose `Full Color`, `Warnings Only`, `Usage Only`, or `Monochrome` plus a custom brightness slider and per-account/per-provider menu bar visibility toggles.
+
+---
+
+## Zero-Typing Setup & Multi-Source Management
+
+<p align="center">
+  <img src="assets/settings-sources.png" alt="PoolBar Settings — Sources tab" width="580">
+</p>
+
+- **1-Click `Auto-Detect` & `Import CLI`** — automatically discovers local logins from **Codex CLI**, **Claude Code**, **OMP (`~/.omp/agent/agent.db`)**, **OpenCode**, **Devin CLI**, **GitHub Copilot**, **Gemini CLI**, **Kimi**, **Qwen**, and **Z.ai**, imports existing server URLs from `CLIProxyAPI-Statusbar` / `codex-lb-statusbar`, and scans local loopback ports (`:9317`, `:2455`, `:8000`) for running servers.
+- **URL Auto-Probe** — paste any `EasyCLIProxyAPI` or `codex-lb` URL (including subpath proxies like `https://host/cpa`) and PoolBar detects the server type, version, and auth mode (`Admin`, `Guest`, or `2FA TOTP`) with automatic session re-login.
+- **Live Popover Controls** — cycle routing priority/policy (`Normal`, `Burn first` / `Priority +1`, `Preserve` / `Priority -1`), pause/resume accounts, toggle `codex-lb` limit warm-up, reset cooldowns, redeem banked reset credits directly from the card footer (`↺ 1 full`, `↺ 1 fable`, `↺ 2 resets`), and switch usage periods (`24h` / `7d` / `30d`) in place without closing the menu.
+
+---
+
+## Background Usage Scanner & Live Outage Monitor
+
+- **Incremental Local CLI & OMP Usage Scanner** — runs completely off the main refresh path using file-offset cursors across Claude Code (`~/.claude/projects`, `~/.claude-*`, `~/.config/claude*`, `CLAUDE_CONFIG_DIR`), Codex CLI (`~/.codex*/sessions`, `CODEX_HOME`), and OMP (`~/.omp/agent/agent.db` `client_usage`), deduplicating resumed sessions and updating in ~0.3s after initial indexing.
+- **Live Service Outage Monitor** — checks `status.claude.com`, `status.openai.com`, and `githubstatus.com` in the background and surfaces clickable incident banners in the popover plus native macOS notifications.
+- **Global Shortcut & Alerts** — press `⌥⌘P` from anywhere (no Accessibility permission required) to toggle PoolBar; get native notifications for low quota (`<30%` / `<10%`), expiring reset credits, and provider incidents.
+
+---
+
+## Security & Privacy
+
+- **Zero Keychain Prompt Spam Across Updates** — PoolBar stores its own OAuth tokens and dashboard passwords locally in `~/Library/Application Support/PoolBar/credentials.json` with strict user-only permissions (`0600`, directory `0700`), migrating any legacy Keychain entries automatically once so ad-hoc signed updates never trigger repeated macOS Keychain prompts.
+- **Never Rotates Other CLIs' Tokens** — credentials imported from Codex CLI, Claude Code, OpenCode, OMP, or Kimi are treated as shared read-only tokens and re-synced from their source files instead of rotating single-use refresh tokens behind the original CLI's back.
+- **No Other-App Keychain Access** — local CLI import reads only standard user-owned config/session files and never queries other applications' Keychain items.
+- **Direct Network Only** — PoolBar communicates strictly with the providers, official status pages, and servers you configure, plus GitHub Releases for app update checks.
+
+---
+
+## Build from Source
 
 ```bash
 chmod +x build.sh build-dmg.sh
-./build.sh            # native build -> build/PoolBar.app
+./build.sh            # native release build -> build/PoolBar.app
 ./build-dmg.sh        # universal (arm64 + x86_64) DMG + SHA256SUMS -> dist/
 ```
 
-## Features
+Run the regression test suite:
 
-**Menu Bar**
-- **5 Display Styles + 1-Click Presets (`Minimal` / `Balanced` / `Power User`)** — including notch-friendly **`Compact (per provider)`** mode, `Per account + name` with official vector logos (`Claude`, `Codex`, `Copilot`, `Gemini`, `Antigravity`, `Grok`, `Qwen`, `Kimi`), split `5h` / `Weekly` (or `Weekly` / `Fable`) bars, stacked bottleneck tags (`5h`, `W`, `F`), optional live **sparkline**, detailed hover tooltip, and right-click quick actions.
-- **Visibility & Deduplication** — automatic deduplication when an account exists in both Direct and a load balancer; hide/show individual accounts or whole providers; brightness slider and color modes (`Full Color`, `Warnings Only`, `Usage Only`, `Monochrome`).
-- **Live Outage Monitor, Global Shortcut & Alerts** — monitors official `status.claude.com`, `status.openai.com`, and `githubstatus.com` feeds with clickable incident banners in the popover; `⌥⌘P` global shortcut (no Accessibility permission required); native macOS notifications for low quota (`<30%` / `<10%`), expiring reset credits, and provider incidents.
-
-**Accounts & Reset Credits**
-- **Instant optimistic controls** — cycle routing priority/policy (`Normal`, `Priority +1` / `Burn first`, `Priority -1` / `Preserve`), pause/resume, switch usage periods (`24h` / `7d` / `30d`) right on the Usage card, `Reset All Cooldowns`, or **`Copy Status Summary`** in one click.
-- **Compact footer reset credits** — redeem banked resets right from the card footer or right-click menu (`↺ 1 full`, `↺ 1 fable`, `↺ 2 resets`) with confirmation dialogs, idempotent retry, live `codex-lb` credit probing, and automatic proxy cooldown clearing.
-
-**Security & Privacy**
-- Direct OAuth tokens and dashboard passwords are stored exclusively in your macOS Keychain (`io.smlee.poolbar`). Local CLI auto-import reads only user-owned local files and never accesses other apps' Keychain items.
-- PoolBar talks only to the providers, official status pages, and servers you explicitly configure, plus GitHub Releases for app update checks.
+```bash
+xcrun swiftc -O -parse-as-library \
+  PoolBarCore.swift LocalUsageScanner.swift ProviderStatusMonitor.swift \
+  DirectAuthService.swift SourceClients.swift PoolBarTests.swift \
+  -framework AppKit -framework Security -framework CryptoKit -lsqlite3 \
+  -o build/poolbar-tests && ./build/poolbar-tests
+```
