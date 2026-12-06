@@ -121,14 +121,16 @@ private func providerTint(_ kind: ProviderKind) -> NSColor {
     case .gemini: return NSColor(srgbRed: 0x31 / 255.0, green: 0x86 / 255.0, blue: 0xFF / 255.0, alpha: 1)
     case .qwen: return NSColor(srgbRed: 0x61 / 255.0, green: 0x5C / 255.0, blue: 0xED / 255.0, alpha: 1)
     case .kimi: return NSColor(srgbRed: 0x17 / 255.0, green: 0x83 / 255.0, blue: 0xFF / 255.0, alpha: 1)
-    case .codex, .copilot, .grok, .antigravity, .other: return NSColor.labelColor
+    case .devin: return NSColor(srgbRed: 0x19 / 255.0, green: 0xC6 / 255.0, blue: 0xB8 / 255.0, alpha: 1)
+    case .zcode: return NSColor(srgbRed: 0x3B / 255.0, green: 0x6C / 255.0, blue: 0xFF / 255.0, alpha: 1)
+    case .codex, .copilot, .grok, .antigravity, .opencode, .other: return NSColor.labelColor
     }
 }
 
 private func providerHasBrandColor(_ kind: ProviderKind) -> Bool {
     switch kind {
-    case .claude, .gemini, .qwen, .kimi: return true
-    case .codex, .copilot, .grok, .antigravity, .other: return false
+    case .claude, .gemini, .qwen, .kimi, .devin, .zcode: return true
+    case .codex, .copilot, .grok, .antigravity, .opencode, .other: return false
     }
 }
 
@@ -158,6 +160,18 @@ private enum OfficialProviderSVG {
             return [
                 "M21.846 0a1.923 1.923 0 110 3.846H20.15a.226.226 0 01-.227-.226V1.923C19.923.861 20.784 0 21.846 0z",
                 "M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.82c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.77c0 .128.083.23.186.23h2.69c.103 0 .186-.102.186-.23v-3.25c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.06c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z",
+            ]
+        case .opencode:
+            return [
+                "M4 4h16v16H4V4zm3.5 3.5v9h9v-9h-9zm2.5 2.5h4v4h-4v-4z",
+            ]
+        case .devin:
+            return [
+                "M4 4h8.5c4.7 0 8.5 3.6 8.5 8s-3.8 8-8.5 8H4V4zm3.4 3.2v9.6h5.1c2.8 0 5.1-2.1 5.1-4.8s-2.3-4.8-5.1-4.8H7.4z",
+            ]
+        case .zcode:
+            return [
+                "M4 4.5h16v3.2L9.2 16.3H20v3.2H4v-3.2L14.8 7.7H4V4.5z",
             ]
         case .other:
             return nil
@@ -1518,12 +1532,19 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    private func presentMainMenu() {
+        guard let button = statusItem.button else { return }
+        rebuildMenu()
+        menu.appearance = NSApp.appearance
+        menu.minimumWidth = VisualStyle.menuWidth
+        // Use popUp instead of attaching to statusItem.menu so macOS does not stretch
+        // the popup menu to match a wide multi-account status bar button.
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+    }
+
     private func openStatusMenu() {
         NSApp.activate(ignoringOtherApps: true)
-        rebuildMenu()
-        statusItem.menu = menu
-        statusItem.button?.performClick(nil)
-        statusItem.menu = nil
+        presentMainMenu()
     }
 
     private func evaluateAlerts() {
@@ -1657,10 +1678,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 return
             }
         }
-        rebuildMenu()
-        statusItem.menu = menu
-        statusItem.button?.performClick(nil)
-        statusItem.menu = nil
+        presentMainMenu()
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -1978,10 +1996,16 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         let foot = NSMenuItem()
         let footView = NSView(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: 22))
-        let lbl = makeLabel("PoolBar v\(updater.currentVersion) · \(store.footerSummaryText)", size: 10.5, color: VisualStyle.textMuted)
+        let footerText = "PoolBar v\(updater.currentVersion) · \(store.footerSummaryText)"
+        let lbl = makeLabel(footerText, size: 10.5, color: VisualStyle.textMuted)
+        lbl.alignment = .center
+        lbl.lineBreakMode = .byTruncatingTail
+        lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        lbl.toolTip = footerText
         footView.addSubview(lbl)
         NSLayoutConstraint.activate([
-            lbl.centerXAnchor.constraint(equalTo: footView.centerXAnchor),
+            lbl.leadingAnchor.constraint(equalTo: footView.leadingAnchor, constant: 12),
+            lbl.trailingAnchor.constraint(equalTo: footView.trailingAnchor, constant: -12),
             lbl.centerYAnchor.constraint(equalTo: footView.centerYAnchor),
         ])
         foot.view = footView
@@ -2372,6 +2396,10 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             startDeviceLogin(provider: provider)
             return
         }
+        if provider == .antigravity || provider == .opencode || provider == .devin || provider == .zcode {
+            startTokenLogin(provider: provider)
+            return
+        }
         do {
             let pending = try store.directService.beginBrowserOAuth(provider: provider)
             NSWorkspace.shared.open(pending.authURL)
@@ -2419,6 +2447,28 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 showMessage("\(provider.displayName) sign-in failed", error.localizedDescription)
             }
         }
+    }
+
+    private func startTokenLogin(provider: ProviderKind) {
+        let hint: String
+        switch provider {
+        case .zcode:
+            hint = "Enter your Z.ai / BigModel GLM Coding Plan API key (saved in Keychain).\nTip: Auto-Detect also reads ~/.zcode/v2/credentials.json and ~/.agents/.glm.env."
+        case .devin:
+            hint = "Enter your Devin / Cognition API token (saved in Keychain).\nTip: Auto-Detect also reads ~/.local/share/devin/credentials.toml."
+        case .opencode:
+            hint = "Enter your OpenCode Zen / Console API key (saved in Keychain).\nTip: Auto-Detect also imports ~/.local/share/opencode/auth.json."
+        case .antigravity:
+            hint = "Enter an Antigravity / Google Cloud Code OAuth access token (saved in Keychain).\nTip: You can also connect Antigravity via EasyCLIProxyAPI or import Gemini CLI."
+        default:
+            hint = "Enter an API key or OAuth token for \(provider.displayName)."
+        }
+        guard let token = prompt("Connect \(provider.displayName)", detail: hint, value: "", save: "Connect") else { return }
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let (record, tokens) = store.directService.makeTokenAccount(provider: provider, token: trimmed, label: nil)
+        store.upsertDirectAccount(record, tokens: tokens)
+        showMessage("Connected \(provider.displayName)", "Saved \(record.email) to Keychain and refreshing quota.")
     }
 
     // MARK: - Settings & Dialog Helpers

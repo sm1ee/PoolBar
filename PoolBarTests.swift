@@ -9,6 +9,11 @@ struct PoolBarTests {
         assert(ProviderKind(rawProvider: "github-copilot") == .copilot)
         assert(ProviderKind(rawProvider: "xai") == .grok)
         assert(ProviderKind(rawProvider: "moonshot") == .kimi)
+        assert(ProviderKind(rawProvider: "agy") == .antigravity)
+        assert(ProviderKind(rawProvider: "opencode") == .opencode)
+        assert(ProviderKind(rawProvider: "swe2") == .devin)
+        assert(ProviderKind(rawProvider: "zcode") == .zcode)
+        assert(ProviderKind(rawProvider: "glm") == .zcode)
 
         assert(parseClaudeProfilePlan([
             "account": ["has_claude_max": true],
@@ -127,6 +132,36 @@ struct PoolBarTests {
         ], now: now)
         assert(gemini.windows.count == 1)
         assert(gemini.windows[0].label == "Gemini Pro · 5h" && gemini.windows[0].remaining == 65.0)
+
+        // Z.ai / ZCode quota parsing
+        let zcode = AccountQuota(provider: "zcode", json: [
+            "code": 200,
+            "data": [
+                "level": "pro",
+                "limits": [
+                    ["type": "TOKENS_LIMIT", "unit": 3, "percentage": 16, "nextResetTime": 1_796_600_000_000],
+                    ["type": "TOKENS_LIMIT", "unit": 6, "percentage": 4, "nextResetTime": 1_797_000_000_000],
+                    ["type": "TIME_LIMIT", "unit": 5, "percentage": 10],
+                ],
+            ],
+        ], now: now)
+        assert(zcode.plan == "Pro" && zcode.windows.count == 3)
+        assert(zcode.windows[0].label == "5h" && zcode.windows[0].remaining == 84.0)
+        assert(zcode.windows[1].label == "Weekly" && zcode.windows[1].remaining == 96.0)
+        assert(zcode.windows[2].label == "MCP Monthly" && zcode.windows[2].remaining == 90.0)
+
+        // Devin & OpenCode quota parsing
+        let devin = AccountQuota(provider: "devin", json: ["billed_acus": 25.0, "acu_limit": 100.0, "remaining_acus": 75.0], now: now)
+        assert(devin.windows.count == 1 && devin.windows[0].label == "ACU" && devin.windows[0].remaining == 75.0)
+        assert(devin.balance == "75 ACUs")
+
+        let opencode = AccountQuota(provider: "opencode", json: ["used_usd": 12.0, "limit_usd": 40.0, "balance": 28.0], now: now)
+        assert(opencode.windows.count == 1 && opencode.windows[0].remaining == 70.0 && opencode.balance == "$28.00")
+
+        // codex-lb timeframe mapping regression test
+        assert(UsagePeriod.day.codexLBTimeframe == "1d")
+        assert(UsagePeriod.week.codexLBTimeframe == "7d")
+        assert(UsagePeriod.month.codexLBTimeframe == "30d")
 
         // Account deduplication & optimistic mutation
         let directDup = PoolAccount(

@@ -252,6 +252,9 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             url = "https://cli-chat-proxy.grok.com/v1/billing"
             header["x-xai-token-auth"] = "xai-grok-cli"
             header["x-grok-client-version"] = "0.2.91"
+        case .zcode:
+            url = "https://api.z.ai/api/monitor/usage/quota/limit"
+            header["Authorization"] = "$TOKEN$"
         default:
             return nil
         }
@@ -714,7 +717,7 @@ final class CodexLBClient: @unchecked Sendable {
     func testConnection(password: String? = nil) async throws -> ServerConnectionTestResult {
         resetAuth()
         try await ensureAuthenticated(password: password, forceLogin: true)
-        let overview = try await requestJSON(path: "/api/dashboard/overview?timeframe=24h", method: "GET")
+        let overview = try await requestJSON(path: "/api/dashboard/overview?timeframe=1d", method: "GET")
         let count = (overview["accounts"] as? [[String: Any]])?.count ?? 0
         let ver = lock.withLock { serverVersion }
         let verText = ver.map { "v\($0)" } ?? "connected"
@@ -1052,21 +1055,23 @@ final class CodexLBClient: @unchecked Sendable {
         if let v = http?.value(forHTTPHeaderField: "X-App-Version"), !v.isEmpty {
             lock.withLock { serverVersion = v }
         }
+        let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let nestedErrMsg = (parsed?["error"] as? [String: Any])?["message"] as? String
+        let detail = nestedErrMsg
+            ?? (parsed?["detail"] as? String)
+            ?? (parsed?["error"] as? String)
+            ?? (parsed?["message"] as? String)
         if code == 401 {
             resetAuth()
-            let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            let detail = (parsed?["detail"] as? String) ?? (parsed?["error"] as? String) ?? (parsed?["message"] as? String)
             if path.contains("/login") || path.contains("/totp/") {
                 throw SourceError.authFailed(detail ?? "Invalid credentials")
             }
             throw SourceError.loginRequired(config.name)
         }
         guard (200..<300).contains(code) else {
-            let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            let detail = (parsed?["detail"] as? String) ?? (parsed?["error"] as? String) ?? (parsed?["message"] as? String)
             throw SourceError.server(code, detail ?? String((String(data: data, encoding: .utf8) ?? "").prefix(160)))
         }
-        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        guard let json = parsed else {
             throw SourceError.invalidResponse("Expected JSON object")
         }
         return json

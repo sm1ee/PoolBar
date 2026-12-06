@@ -12,6 +12,9 @@ enum ProviderKind: Hashable, Codable {
     case grok
     case qwen
     case kimi
+    case opencode
+    case devin
+    case zcode
     case other(String)
 
     init(rawProvider: String) {
@@ -25,7 +28,7 @@ enum ProviderKind: Hashable, Codable {
             self = .copilot
         case "gemini", "gemini-cli", "gemini_cli", "google", "aistudio", "vertex":
             self = .gemini
-        case "antigravity":
+        case "antigravity", "agy":
             self = .antigravity
         case "grok", "xai":
             self = .grok
@@ -33,6 +36,12 @@ enum ProviderKind: Hashable, Codable {
             self = .qwen
         case "kimi", "moonshot":
             self = .kimi
+        case "opencode", "opencode-zen", "opencode_zen":
+            self = .opencode
+        case "devin", "cognition", "swe2", "swe-2":
+            self = .devin
+        case "zcode", "zai", "z.ai", "z-ai", "glm", "zhipu", "bigmodel":
+            self = .zcode
         default:
             self = .other(lower.isEmpty ? "other" : lower)
         }
@@ -48,6 +57,9 @@ enum ProviderKind: Hashable, Codable {
         case .grok: return "grok"
         case .qwen: return "qwen"
         case .kimi: return "kimi"
+        case .opencode: return "opencode"
+        case .devin: return "devin"
+        case .zcode: return "zcode"
         case .other(let raw): return raw
         }
     }
@@ -62,6 +74,9 @@ enum ProviderKind: Hashable, Codable {
         case .grok: return "Grok"
         case .qwen: return "Qwen"
         case .kimi: return "Kimi"
+        case .opencode: return "OpenCode"
+        case .devin: return "Devin"
+        case .zcode: return "Z.ai"
         case .other(let raw):
             return raw.isEmpty ? "Other" : raw.replacingOccurrences(of: "-", with: " ").capitalized
         }
@@ -366,7 +381,7 @@ enum UsagePeriod: String, CaseIterable, Identifiable, Codable {
     var shortLabel: String { self == .day ? "24h" : self == .week ? "7d" : "30d" }
     var seconds: TimeInterval { self == .day ? 86_400 : self == .week ? 604_800 : 2_592_000 }
     var bucketSeconds: TimeInterval { self == .day ? 3_600 : self == .week ? 43_200 : 86_400 }
-    var codexLBTimeframe: String { self == .day ? "24h" : self == .week ? "7d" : "30d" }
+    var codexLBTimeframe: String { self == .day ? "1d" : self == .week ? "7d" : "30d" }
 
     var next: UsagePeriod {
         switch self {
@@ -650,17 +665,91 @@ struct AccountQuota: Equatable {
                 let target = (json["billing"] as? [String: Any]) ?? (json["usage"] as? [String: Any]) ?? json
                 parseGrokWindow(target, label: "Billing", duration: nil)
             }
+        } else if lowerProvider == "zcode" || lowerProvider == "zai" || lowerProvider == "z.ai" || lowerProvider == "glm" || lowerProvider == "bigmodel" {
+            let dataObj = (json["data"] as? [String: Any]) ?? json
+            for (idx, entry) in (dataObj["limits"] as? [[String: Any]] ?? []).enumerated() {
+                let kind = ((entry["type"] as? String) ?? "").uppercased()
+                let unit = quotaInt(entry["unit"])
+                let (label, duration): (String, TimeInterval?) = {
+                    switch unit {
+                    case 3: return ("5h", 18_000.0)
+                    case 6: return ("Weekly", 604_800.0)
+                    case 5: return (kind == "TIME_LIMIT" ? "MCP Monthly" : "Monthly", 2_592_000.0)
+                    default:
+                        if kind == "TIME_LIMIT" { return ("MCP", nil) }
+                        return (idx == 0 ? "5h" : "Weekly", idx == 0 ? 18_000.0 : 604_800.0)
+                    }
+                }()
+                let left = remaining(entry["percentage"] ?? entry["used_percent"] ?? entry["usedPercent"])
+                let reset = quotaDate(entry["nextResetTime"] ?? entry["next_reset_time"] ?? entry["resetAt"] ?? entry["reset_at"])
+                if left != nil || reset != nil {
+                    rows.append(QuotaWindow(label: label, remaining: left, reset: reset, duration: duration))
+                }
+            }
+        } else if lowerProvider == "devin" || lowerProvider == "cognition" || lowerProvider == "swe2" {
+            let dataObj = (json["data"] as? [String: Any]) ?? json
+            let billed = quotaNumber(dataObj["billed_acus"] ?? dataObj["billedAcus"] ?? dataObj["used_acus"] ?? dataObj["usedAcus"])
+            let limit = quotaNumber(dataObj["acu_limit"] ?? dataObj["acuLimit"] ?? dataObj["limit_acus"] ?? dataObj["limitAcus"] ?? dataObj["total_acus"])
+            let explicitRem = quotaNumber(dataObj["remaining_acus"] ?? dataObj["remainingAcus"])
+            let pctLeft: Double? = {
+                if let rem = quotaNumber(dataObj["remaining_percent"] ?? dataObj["remainingPercent"]) {
+                    return min(100, max(0, rem))
+                }
+                if let usedPct = quotaNumber(dataObj["used_percent"] ?? dataObj["usedPercent"]) {
+                    return min(100, max(0, 100 - usedPct))
+                }
+                if let limit, limit > 0 {
+                    if let explicitRem { return min(100, max(0, explicitRem / limit * 100)) }
+                    if let billed { return min(100, max(0, (limit - billed) / limit * 100)) }
+                }
+                return nil
+            }()
+            let reset = quotaDate(dataObj["period_end"] ?? dataObj["periodEnd"] ?? dataObj["reset_at"] ?? dataObj["resetAt"])
+            if pctLeft != nil || reset != nil {
+                rows.append(QuotaWindow(label: "ACU", remaining: pctLeft, reset: reset, duration: 2_592_000))
+            }
+        } else if lowerProvider == "opencode" || lowerProvider == "opencode-zen" {
+            let dataObj = (json["data"] as? [String: Any]) ?? json
+            let limit = quotaNumber(dataObj["limit_usd"] ?? dataObj["limitUsd"] ?? dataObj["limit"])
+            let used = quotaNumber(dataObj["used_usd"] ?? dataObj["usedUsd"] ?? dataObj["used"])
+            let rem = quotaNumber(dataObj["remaining_usd"] ?? dataObj["remainingUsd"] ?? dataObj["balance"])
+            let pctLeft: Double? = {
+                if let p = quotaNumber(dataObj["remaining_percent"] ?? dataObj["remainingPercent"]) { return min(100, max(0, p)) }
+                if let u = quotaNumber(dataObj["used_percent"] ?? dataObj["usedPercent"]) { return min(100, max(0, 100 - u)) }
+                if let limit, limit > 0 {
+                    if let rem { return min(100, max(0, rem / limit * 100)) }
+                    if let used { return min(100, max(0, (limit - used) / limit * 100)) }
+                }
+                return nil
+            }()
+            let reset = quotaDate(dataObj["reset_at"] ?? dataObj["resetAt"] ?? dataObj["period_end"])
+            if pctLeft != nil || reset != nil {
+                rows.append(QuotaWindow(label: "Quota", remaining: pctLeft, reset: reset, duration: nil))
+            }
         }
         windows = rows
         let subscription = json["subscription"] as? [String: Any]
         let claudeProfile = json["claude_profile"] as? [String: Any]
+        let dataObj = json["data"] as? [String: Any]
         let rawPlan = parseClaudeProfilePlan(claudeProfile)
             ?? (json["plan_type"] ?? json["planType"] ?? json["copilot_plan"]
+                ?? dataObj?["level"] ?? dataObj?["plan"] ?? dataObj?["tier"]
                 ?? subscription?["plan"] ?? subscription?["tierName"] ?? subscription?["tier_name"]) as? String
         plan = formatPlanName(rawPlan)
         let credits = json["credits"] as? [String: Any]
-        balance = credits?["unlimited"] as? Bool == true ? "Unlimited"
-            : quotaNumber(credits?["balance"]).map { "\($0.formatted()) credits" }
+        if credits?["unlimited"] as? Bool == true {
+            balance = "Unlimited"
+        } else if let bal = quotaNumber(credits?["balance"]) {
+            balance = "\(bal.formatted()) credits"
+        } else if let remACU = quotaNumber(dataObj?["remaining_acus"] ?? dataObj?["remainingAcus"] ?? json["remaining_acus"]) {
+            balance = "\(remACU.formatted()) ACUs"
+        } else if let billedACU = quotaNumber(dataObj?["billed_acus"] ?? dataObj?["billedAcus"] ?? json["billed_acus"]) {
+            balance = "\(billedACU.formatted()) ACUs used"
+        } else if let remUSD = quotaNumber(dataObj?["balance"] ?? dataObj?["remaining_usd"] ?? json["balance"]) {
+            balance = String(format: "$%.2f", remUSD)
+        } else {
+            balance = nil
+        }
 
         let claudeOrgID = ((claudeProfile?["organization"] as? [String: Any])?["uuid"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)

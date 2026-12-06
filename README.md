@@ -11,15 +11,18 @@ A native macOS menu bar app for monitoring and managing all your AI subscription
 Instead of running separate status bar apps for each provider or load balancer, **PoolBar** unifies every source into one lightweight native AppKit menu bar with **zero-typing setup**:
 
 - **Zero-Input Auto-Detect (1 Click)**
-  - Click **Auto-Detect Local Tools** right from the popover or Settings to automatically import local CLI logins (**Codex CLI**, **GitHub Copilot**, **Gemini CLI**, **Kimi Code CLI**, **Qwen CLI**, **Claude CLI**), migrate saved URLs from `CLIProxyAPI-Statusbar` / `codex-lb-statusbar`, and discover live local `EasyCLIProxyAPI` / `codex-lb` servers.
+  - Click **Auto-Detect Local Tools** right from the popover or Settings to automatically import local CLI logins (**Codex CLI**, **GitHub Copilot**, **OpenCode**, **Z.ai / ZCode**, **Devin CLI**, **Gemini CLI**, **Kimi Code CLI**, **Qwen CLI**, **Claude CLI**), migrate saved URLs from `CLIProxyAPI-Statusbar` / `codex-lb-statusbar`, and discover live local `EasyCLIProxyAPI` / `codex-lb` servers.
   - Adding a remote server takes a single URL paste — PoolBar probes the endpoint and auto-detects `EasyCLIProxyAPI` vs `codex-lb`, server version, and whether authentication is required.
 - **Direct Accounts (Standalone — no server required)**
-  - Sign in directly via OAuth (tokens stored locally in macOS Keychain):
+  - Sign in directly via OAuth or API token (stored locally in macOS Keychain):
     - **Claude (Anthropic)** — `Ultra` / `Max` / `Pro` / `Team` tier detection, `5h`, `Weekly`, and `Fable / Mythos` 50% weekly cap, plus direct `cedar_ember` reset credits (`1 full` / `1 fable`).
     - **Codex / ChatGPT (OpenAI)** — `5h` / `Weekly` quotas and direct rate-limit reset credits (`N resets`), plus one-click import from local `~/.codex/auth.json`.
     - **GitHub Copilot** — Device Flow login or local import (`Premium`, `Chat`, `Completions`).
     - **Kimi (Moonshot)** & **Grok (xAI)** — Device Flow login, token refresh, and quota tracking.
-    - **Gemini CLI / Antigravity** & **Qwen CLI** — one-click local credential import.
+    - **Z.ai / ZCode (GLM Coding Plan)** — `5h`, `Weekly`, and `MCP Monthly` limits via `/api/monitor/usage/quota/limit` + auto-import from `~/.zcode/v2/credentials.json` or `~/.agents/.glm.env`.
+    - **Devin (Cognition / SWE-2)** — ACU consumption tracking + auto-import from `~/.local/share/devin/credentials.toml`.
+    - **OpenCode** — auto-imports upstream OAuth accounts and Zen keys from `~/.local/share/opencode/auth.json`.
+    - **Antigravity (`agy`) / Gemini CLI** & **Qwen CLI** — `retrieveUserQuotaSummary` quota tracking and local CLI import.
   - **Standalone Local CLI Usage & Cost Scanner**: Automatically scans local `~/.claude/projects/*.jsonl` and `~/.codex/sessions/*.jsonl` logs in the background so even standalone Direct users get a full Usage summary card (estimated API-equivalent cost, tokens, requests, timeline graph) and menu bar sparkline.
 - **EasyCLIProxyAPI & codex-lb Integration (Optional)**
   - Connect one or more **EasyCLIProxyAPI** and/or **`codex-lb`** servers (Admin, Guest, or 2FA TOTP) for pooled multi-provider accounts, routing priority/policy cycling, pause/resume, cooldown resets (`Reset All Cooldowns`), limit warm-up toggles, live reset-credit probing, server OAuth re-auth (`Sign In Again…`), and unified usage charts.

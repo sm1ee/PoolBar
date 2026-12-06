@@ -747,7 +747,125 @@ final class DirectProviderService: @unchecked Sendable {
             break
         }
 
+        // 7. OpenCode (~/.local/share/opencode/auth.json or ~/.config/opencode/auth.json)
+        for rel in [".local/share/opencode/auth.json", ".config/opencode/auth.json"] {
+            let path = home.appendingPathComponent(rel)
+            guard let data = try? Data(contentsOf: path),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+            for (rawKey, rawVal) in json {
+                guard let entry = rawVal as? [String: Any] else { continue }
+                let token = ((entry["access"] ?? entry["access_token"] ?? entry["key"] ?? entry["apiKey"]) as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let token, !token.isEmpty else { continue }
+                let provider = ProviderKind(rawProvider: rawKey)
+                let refresh = (entry["refresh"] ?? entry["refresh_token"]) as? String
+                let expires = quotaDate(entry["expires"] ?? entry["expires_at"])
+                let payload = decodeJWTPayload(token)
+                let email = (entry["email"] as? String)
+                    ?? (payload?["email"] as? String)
+                    ?? "\(provider.rawIdentifier)-opencode"
+                let tokens = DirectOAuthTokens(
+                    accessToken: token,
+                    refreshToken: refresh,
+                    idToken: nil,
+                    expiresAt: expires,
+                    clientID: provider == .claude ? Self.claudeClientID : (provider == .codex ? Self.codexClientID : nil)
+                )
+                let record = DirectAccountRecord(provider: provider, email: email, note: "Imported from OpenCode")
+                imported.append((record, tokens))
+            }
+            break
+        }
+
+        // 8. Z.ai / ZCode (~/.zcode/v2/credentials.json, ~/.agents/.glm.env, or GLM_API_KEY / ZAI_API_KEY)
+        var zcodeKey: String? = nil
+        var zcodeNote = "Imported from Z.ai / ZCode"
+        for rel in [".zcode/v2/credentials.json", ".zcode/credentials.json"] {
+            let path = home.appendingPathComponent(rel)
+            guard let data = try? Data(contentsOf: path),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+            if let k = (json["api_key"] ?? json["apiKey"] ?? json["token"] ?? json["access_token"]) as? String, !k.isEmpty {
+                zcodeKey = k
+                zcodeNote = "Imported from ZCode CLI"
+                break
+            }
+        }
+        if zcodeKey == nil,
+           let envText = try? String(contentsOf: home.appendingPathComponent(".agents/.glm.env"), encoding: .utf8) {
+            for line in envText.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.hasPrefix("#"),
+                      let eq = trimmed.firstIndex(of: "=") else { continue }
+                let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let v = String(trimmed[trimmed.index(after: eq)...])
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+                if (k == "GLM_API_KEY" || k == "ZAI_API_KEY"), !v.isEmpty {
+                    zcodeKey = v
+                    zcodeNote = "Imported from ~/.agents/.glm.env"
+                    break
+                }
+            }
+        }
+        if zcodeKey == nil {
+            let env = ProcessInfo.processInfo.environment
+            if let k = (env["GLM_API_KEY"] ?? env["ZAI_API_KEY"])?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty {
+                zcodeKey = k
+                zcodeNote = "Imported from env"
+            }
+        }
+        if let zcodeKey {
+            let tokens = DirectOAuthTokens(accessToken: zcodeKey)
+            let record = DirectAccountRecord(provider: .zcode, email: "z.ai-coding-plan", note: zcodeNote)
+            imported.append((record, tokens))
+        }
+
+        // 9. Devin CLI (~/.local/share/devin/credentials.toml, ~/.config/devin/config.json, or DEVIN_API_KEY)
+        var devinToken: String? = nil
+        var devinNote = "Imported from Devin CLI"
+        let devinToml = home.appendingPathComponent(".local/share/devin/credentials.toml")
+        if let text = try? String(contentsOf: devinToml, encoding: .utf8) {
+            for line in text.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.hasPrefix("#"), let eq = trimmed.firstIndex(of: "=") else { continue }
+                let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let v = String(trimmed[trimmed.index(after: eq)...])
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+                if ["api_key", "token", "access_token", "session_token"].contains(k), !v.isEmpty {
+                    devinToken = v
+                    break
+                }
+            }
+        }
+        if devinToken == nil,
+           let data = try? Data(contentsOf: home.appendingPathComponent(".config/devin/config.json")),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let k = (json["api_key"] ?? json["apiKey"] ?? json["token"] ?? json["access_token"]) as? String, !k.isEmpty {
+            devinToken = k
+        }
+        if devinToken == nil,
+           let k = ProcessInfo.processInfo.environment["DEVIN_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty {
+            devinToken = k
+            devinNote = "Imported from DEVIN_API_KEY"
+        }
+        if let devinToken {
+            let tokens = DirectOAuthTokens(accessToken: devinToken)
+            let record = DirectAccountRecord(provider: .devin, email: "devin-account", note: devinNote)
+            imported.append((record, tokens))
+        }
+
         return imported
+    }
+
+    func makeTokenAccount(provider: ProviderKind, token: String, label: String?) -> (record: DirectAccountRecord, tokens: DirectOAuthTokens) {
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload = decodeJWTPayload(trimmedToken)
+        let email = (trimmedLabel?.isEmpty == false ? trimmedLabel! : nil)
+            ?? (payload?["email"] as? String)
+            ?? "\(provider.rawIdentifier)-account"
+        let tokens = DirectOAuthTokens(accessToken: trimmedToken)
+        let record = DirectAccountRecord(provider: provider, email: email, note: "Direct API / Token")
+        return (record, tokens)
     }
 
     /// Reads non-secret server URLs and roles from existing CLIProxyAPI-Statusbar and codex-lb-statusbar
@@ -1073,15 +1191,71 @@ final class DirectProviderService: @unchecked Sendable {
                 "Accept": "application/json",
                 "Content-Type": "application/json",
             ]
-            let (status, json) = try await postJSON(
+            for endpoint in [
                 "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-                headers: headers,
-                body: Data("{}".utf8)
-            )
-            guard (200..<300).contains(status), let json else {
-                throw DirectAuthError.http(status, "Gemini / Antigravity quota unavailable")
+                "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+            ] {
+                if let (status, json) = try? await postJSON(endpoint, headers: headers, body: Data("{}".utf8)),
+                   (200..<300).contains(status), let json {
+                    let quota = AccountQuota(provider: record.provider.rawIdentifier, json: json)
+                    return (quota, nil, nil)
+                }
             }
-            let quota = AccountQuota(provider: record.provider.rawIdentifier, json: json)
+            throw DirectAuthError.invalidResponse("Gemini / Antigravity quota unavailable")
+
+        case .zcode:
+            let headers = [
+                "Authorization": tokens.accessToken,
+                "Accept": "application/json",
+            ]
+            for endpoint in [
+                "https://api.z.ai/api/monitor/usage/quota/limit",
+                "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
+            ] {
+                if let json = try? await getJSON(endpoint, headers: headers) {
+                    let quota = AccountQuota(provider: "zcode", json: json)
+                    if !quota.windows.isEmpty || quota.plan != nil {
+                        return (quota, nil, nil)
+                    }
+                }
+            }
+            throw DirectAuthError.invalidResponse("Z.ai / ZCode quota unavailable — verify your Coding Plan API key.")
+
+        case .devin:
+            let headers = [
+                "Authorization": "Bearer \(tokens.accessToken)",
+                "Accept": "application/json",
+            ]
+            if let json = try? await getJSON("https://api.devin.ai/v2/analytics/consumption", headers: headers) {
+                let quota = AccountQuota(provider: "devin", json: json)
+                if !quota.windows.isEmpty || quota.balance != nil {
+                    return (quota, nil, nil)
+                }
+            }
+            if let _ = try? await getJSON("https://api.devin.ai/v1/sessions?limit=1", headers: headers) {
+                let quota = AccountQuota(
+                    windows: [QuotaWindow(label: "Devin", remaining: 100, reset: nil, duration: nil)],
+                    plan: "Active",
+                    balance: "Connected"
+                )
+                return (quota, nil, nil)
+            }
+            throw DirectAuthError.invalidResponse("Devin usage unavailable — check your Devin API token.")
+
+        case .opencode:
+            let headers = [
+                "Authorization": "Bearer \(tokens.accessToken)",
+                "Accept": "application/json",
+            ]
+            if let json = try? await getJSON("https://opencode.ai/zen/v1/usage", headers: headers) {
+                let quota = AccountQuota(provider: "opencode", json: json)
+                return (quota, nil, nil)
+            }
+            let quota = AccountQuota(
+                windows: [],
+                plan: "Zen",
+                balance: "Connected"
+            )
             return (quota, nil, nil)
 
         default:

@@ -85,7 +85,7 @@ struct PoolBarSettingsView: View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Zero-Input Quick Setup").font(.system(size: 12.5, weight: .bold))
-                Text("Auto-detects local CLI logins (Codex, Copilot, Gemini, Kimi, Qwen, Claude) and live local servers.")
+                Text("Auto-detects Codex, Copilot, OpenCode, Z.ai/ZCode, Devin, Gemini, Kimi, Qwen, Claude CLIs & local servers.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -110,12 +110,20 @@ struct PoolBarSettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            HStack(spacing: 6) {
-                Button("+ Claude") { onStartDirectLogin(.claude) }
-                Button("+ Codex") { onStartDirectLogin(.codex) }
-                Button("+ Copilot") { onStartDirectLogin(.copilot) }
-                Button("+ Kimi") { onStartDirectLogin(.kimi) }
-                Button("+ Grok") { onStartDirectLogin(.grok) }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Button("+ Claude") { onStartDirectLogin(.claude) }
+                    Button("+ Codex") { onStartDirectLogin(.codex) }
+                    Button("+ Copilot") { onStartDirectLogin(.copilot) }
+                    Button("+ Kimi") { onStartDirectLogin(.kimi) }
+                    Button("+ Grok") { onStartDirectLogin(.grok) }
+                }
+                HStack(spacing: 6) {
+                    Button("+ Antigravity") { onStartDirectLogin(.antigravity) }
+                    Button("+ OpenCode") { onStartDirectLogin(.opencode) }
+                    Button("+ Devin") { onStartDirectLogin(.devin) }
+                    Button("+ Z.ai / ZCode") { onStartDirectLogin(.zcode) }
+                }
             }
             .controlSize(.small)
 
