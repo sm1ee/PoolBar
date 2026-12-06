@@ -606,6 +606,15 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
     }
 
     private func rpc(_ name: String, args: [String: Any] = [:]) async throws -> Any {
+        do {
+            return try await rpcOnce(name, args: args)
+        } catch SourceError.loginRequired {
+            _ = try await ensureAuthenticated()
+            return try await rpcOnce(name, args: args)
+        }
+    }
+
+    private func rpcOnce(_ name: String, args: [String: Any]) async throws -> Any {
         let result = try await send(path: "/api/rpc/\(name)", method: "POST", body: args)
         guard let wrapper = result as? [String: Any], wrapper["ok"] as? Bool == true else {
             let msg = ((result as? [String: Any])?["error"] as? String) ?? "RPC \(name) failed"
@@ -615,7 +624,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
     }
 
     private func send(path: String, method: String, body: [String: Any]? = nil) async throws -> Any {
-        guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else { throw SourceError.invalidURL }
+        guard let url = joinServerURL(baseURL, path) else { throw SourceError.invalidURL }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -731,15 +740,14 @@ final class CodexLBClient: @unchecked Sendable {
 
     func probeUsageResetCredits(accountID rawID: String) async throws -> Int {
         let encoded = rawID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? rawID
-        let res = try await requestJSON(path: "/api/accounts/\(encoded)/usage-reset-credits", method: "GET")
+        let res = try await authorizedJSON(path: "/api/accounts/\(encoded)/usage-reset-credits", method: "GET")
         let inner = (res["rateLimitResetCredits"] ?? res["rate_limit_reset_credits"]) as? [String: Any]
         let count = quotaInt(inner?["availableCount"] ?? inner?["available_count"] ?? res["availableCount"] ?? res["available_count"]) ?? 0
         return max(0, count)
     }
 
     func fetchSnapshot(period: UsagePeriod) async throws -> ServerSourceSnapshot {
-        try await ensureAuthenticated()
-        let overview = try await requestJSON(path: "/api/dashboard/overview?timeframe=\(period.codexLBTimeframe)", method: "GET")
+        let overview = try await authorizedJSON(path: "/api/dashboard/overview?timeframe=\(period.codexLBTimeframe)", method: "GET")
         let canWrite = lock.withLock { isAdmin }
         let rawAccounts = overview["accounts"] as? [[String: Any]] ?? []
         var accounts: [PoolAccount] = []
@@ -944,35 +952,30 @@ final class CodexLBClient: @unchecked Sendable {
     }
 
     func pauseOrReactivate(_ account: PoolAccount, pause: Bool) async throws {
-        try await ensureAuthenticated()
         let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
         let action = pause ? "pause" : "reactivate"
-        _ = try await requestJSON(path: "/api/accounts/\(encoded)/\(action)", method: "POST")
+        _ = try await authorizedJSON(path: "/api/accounts/\(encoded)/\(action)", method: "POST")
     }
 
     func updateRoutingPolicy(_ account: PoolAccount, policy: String) async throws {
-        try await ensureAuthenticated()
         let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
-        _ = try await requestJSON(path: "/api/accounts/\(encoded)/routing-policy", method: "PUT", body: ["routingPolicy": policy])
+        _ = try await authorizedJSON(path: "/api/accounts/\(encoded)/routing-policy", method: "PUT", body: ["routingPolicy": policy])
     }
 
     func updateAlias(_ account: PoolAccount, alias: String) async throws {
-        try await ensureAuthenticated()
         let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
         let val: Any = alias.isEmpty ? NSNull() : alias
-        _ = try await requestJSON(path: "/api/accounts/\(encoded)/alias", method: "PUT", body: ["alias": val])
+        _ = try await authorizedJSON(path: "/api/accounts/\(encoded)/alias", method: "PUT", body: ["alias": val])
     }
 
     func setLimitWarmup(_ account: PoolAccount, enabled: Bool) async throws {
-        try await ensureAuthenticated()
         let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
-        _ = try await requestJSON(path: "/api/accounts/\(encoded)/limit-warmup", method: "PUT", body: ["enabled": enabled])
+        _ = try await authorizedJSON(path: "/api/accounts/\(encoded)/limit-warmup", method: "PUT", body: ["enabled": enabled])
     }
 
     func consumeResetCredit(_ account: PoolAccount, redeemRequestID: String) async throws -> String {
-        try await ensureAuthenticated()
         let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
-        let res = try await requestJSON(
+        let res = try await authorizedJSON(
             path: "/api/accounts/\(encoded)/rate-limit-reset-credits/consume",
             method: "POST",
             body: ["redeemRequestId": redeemRequestID]
@@ -985,8 +988,7 @@ final class CodexLBClient: @unchecked Sendable {
     }
 
     func startOAuth(account: PoolAccount, method: String = "browser") async throws -> ServerOAuthSession {
-        try await ensureAuthenticated()
-        let res = try await requestJSON(
+        let res = try await authorizedJSON(
             path: "/api/oauth/start",
             method: "POST",
             body: ["forceMethod": method, "accountId": account.rawAccountID]
@@ -1009,18 +1011,17 @@ final class CodexLBClient: @unchecked Sendable {
     }
 
     func finishOAuth(_ session: ServerOAuthSession, callback: String) async throws {
-        try await ensureAuthenticated()
         let trimmed = callback.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             var body: [String: Any] = ["callbackUrl": trimmed]
             if let flowID = session.flowID { body["flowId"] = flowID }
-            _ = try await requestJSON(path: "/api/oauth/manual-callback", method: "POST", body: body)
+            _ = try await authorizedJSON(path: "/api/oauth/manual-callback", method: "POST", body: body)
             return
         }
         if let deviceAuthID = session.deviceAuthID, let userCode = session.userCode {
             var body: [String: Any] = ["deviceAuthId": deviceAuthID, "userCode": userCode]
             if let flowID = session.flowID { body["flowId"] = flowID }
-            _ = try await requestJSON(path: "/api/oauth/complete", method: "POST", body: body)
+            _ = try await authorizedJSON(path: "/api/oauth/complete", method: "POST", body: body)
             return
         }
         for _ in 0..<25 {
@@ -1029,7 +1030,7 @@ final class CodexLBClient: @unchecked Sendable {
                let encoded = flowID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
                 path += "?flowId=\(encoded)"
             }
-            let res = try await requestJSON(path: path, method: "GET")
+            let res = try await authorizedJSON(path: path, method: "GET")
             let status = (res["status"] as? String ?? "").lowercased()
             if status == "completed" || status == "success" || status == "ok" { return }
             if status == "failed" || status == "error" || status == "expired" {
@@ -1040,8 +1041,18 @@ final class CodexLBClient: @unchecked Sendable {
         throw SourceError.invalidResponse("Timed out waiting for codex-lb OAuth completion.")
     }
 
+    private func authorizedJSON(path: String, method: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+        try await ensureAuthenticated()
+        do {
+            return try await requestJSON(path: path, method: method, body: body)
+        } catch SourceError.loginRequired {
+            try await ensureAuthenticated()
+            return try await requestJSON(path: path, method: method, body: body)
+        }
+    }
+
     private func requestJSON(path: String, method: String, body: [String: Any]? = nil) async throws -> [String: Any] {
-        guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else { throw SourceError.invalidURL }
+        guard let url = joinServerURL(baseURL, path) else { throw SourceError.invalidURL }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")

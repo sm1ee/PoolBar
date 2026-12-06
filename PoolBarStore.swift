@@ -183,11 +183,19 @@ final class PoolBarStore: ObservableObject {
     private var cachedLocalOverview: UsageOverview?
     private var refreshTask: Task<Void, Never>?
     private var pendingRefreshForceQuotas: Bool?
+    private var localUsageScanTask: Task<Void, Never>?
+    private var statusMonitorTask: Task<Void, Never>?
 
     init() {
         self.preferences = Self.load(PoolPreferences.self, key: Self.prefsKey) ?? PoolPreferences()
-        self.directAccounts = Self.load([DirectAccountRecord].self, key: Self.directKey) ?? []
+        let storedDirect = Self.load([DirectAccountRecord].self, key: Self.directKey) ?? []
+        self.directAccounts = storedDirect.map { record in
+            var migrated = record
+            if migrated.importSource == nil { migrated.importSource = legacyImportSource(note: record.note) }
+            return migrated
+        }
         self.serverSources = Self.load([PoolServerSourceConfig].self, key: Self.serversKey) ?? []
+        if directAccounts != storedDirect { save(directAccounts, key: Self.directKey) }
         rebuildDirectAccountsSnapshot()
     }
 
@@ -338,30 +346,23 @@ final class PoolBarStore: ObservableObject {
     // MARK: - Source Management
 
     func upsertDirectAccount(_ record: DirectAccountRecord, tokens: DirectOAuthTokens) {
-        let matchIndex = directAccounts.firstIndex { existing in
-            guard existing.provider == record.provider else { return false }
-            if let aid = record.accountID, !aid.isEmpty,
-               let existingAID = existing.accountID, !existingAID.isEmpty,
-               existingAID == aid {
-                return true
-            }
-            return existing.email.lowercased() == record.email.lowercased()
-        }
-        if let idx = matchIndex {
-            let existingID = directAccounts[idx].id
-            var updated = record
-            updated = DirectAccountRecord(
-                id: existingID,
+        if let idx = directAccounts.firstIndex(where: { directAccountMatches(existing: $0, incoming: record) }) {
+            let existing = directAccounts[idx]
+            let keepOwnSession = record.importSource != nil
+                && existing.importSource == nil
+                && directService.loadTokens(for: existing.id) != nil
+            directAccounts[idx] = DirectAccountRecord(
+                id: existing.id,
                 provider: record.provider,
-                email: record.email,
-                accountID: record.accountID ?? directAccounts[idx].accountID,
-                organizationID: record.organizationID ?? directAccounts[idx].organizationID,
-                note: directAccounts[idx].note ?? record.note,
-                disabled: false,
-                cachedPlan: record.cachedPlan ?? directAccounts[idx].cachedPlan
+                email: keepOwnSession ? existing.email : record.email,
+                accountID: stableAccountID(record) ?? stableAccountID(existing) ?? record.accountID ?? existing.accountID,
+                organizationID: record.organizationID ?? existing.organizationID,
+                note: keepOwnSession ? existing.note : (existing.note ?? record.note),
+                disabled: record.importSource == nil ? false : existing.disabled,
+                cachedPlan: record.cachedPlan ?? existing.cachedPlan,
+                importSource: keepOwnSession ? nil : record.importSource
             )
-            directAccounts[idx] = updated
-            directService.saveTokens(tokens, for: existingID)
+            if !keepOwnSession { directService.saveTokens(tokens, for: existing.id) }
         } else {
             directAccounts.append(record)
             directService.saveTokens(tokens, for: record.id)
@@ -690,7 +691,7 @@ final class PoolBarStore: ObservableObject {
             }
 
             for record in directAccounts {
-                mergedAccounts.append(makeDirectPoolAccount(record, quotaError: mergedErrors.contains("direct:\(record.id)")))
+                mergedAccounts.append(makeDirectPoolAccount(record, quotaError: mergedErrors.contains("direct:\(record.id)"), quotas: mergedQuotas))
             }
             let activeDirect = directAccounts.filter { !$0.disabled }.count
             healthMap["direct"] = SourceHealth(
@@ -759,17 +760,10 @@ final class PoolBarStore: ObservableObject {
             overview = serverOverview
             overviewIsLocalCLI = false
         } else if preferences.localUsageScan {
-            let needsScan = forceQuotas
-                || lastLocalUsageScan == nil
-                || lastLocalUsageScan?.period != period
-                || Date().timeIntervalSince(lastLocalUsageScan!.date) >= 180
-            if needsScan {
-                let scanned = await LocalUsageScanner.scan(period: period, now: now)
-                cachedLocalOverview = scanned
-                lastLocalUsageScan = (period, Date())
-            }
-            overview = cachedLocalOverview
-            overviewIsLocalCLI = (cachedLocalOverview != nil)
+            let localOverview = lastLocalUsageScan?.period == period ? cachedLocalOverview : nil
+            overview = localOverview
+            overviewIsLocalCLI = localOverview != nil
+            scheduleLocalUsageScan(period: period, force: forceQuotas)
         } else {
             overview = nil
             overviewIsLocalCLI = false
@@ -777,15 +771,10 @@ final class PoolBarStore: ObservableObject {
 
         if preferences.providerStatusAlerts {
             let activeProviders = Set(mergedAccounts.map(\.providerKind))
-            let needsStatusCheck = forceQuotas
-                || lastStatusFetch == nil
-                || Date().timeIntervalSince(lastStatusFetch!) >= 300
-            if needsStatusCheck && !activeProviders.isEmpty {
-                let monitor = self.statusMonitor
-                providerIncidents = await monitor.fetchIncidents(for: activeProviders)
-                lastStatusFetch = Date()
-            } else if activeProviders.isEmpty {
+            if activeProviders.isEmpty {
                 providerIncidents = [:]
+            } else {
+                scheduleStatusCheck(for: activeProviders, force: forceQuotas)
             }
         } else {
             providerIncidents = [:]
@@ -795,13 +784,52 @@ final class PoolBarStore: ObservableObject {
         fetchedAt = Date()
     }
 
+    private func scheduleStatusCheck(for activeProviders: Set<ProviderKind>, force: Bool) {
+        guard statusMonitorTask == nil else { return }
+        let needsStatusCheck = force
+            || lastStatusFetch == nil
+            || Date().timeIntervalSince(lastStatusFetch!) >= 300
+        guard needsStatusCheck else { return }
+        let monitor = self.statusMonitor
+        statusMonitorTask = Task { [weak self] in
+            let incidents = await monitor.fetchIncidents(for: activeProviders)
+            guard let self else { return }
+            self.statusMonitorTask = nil
+            if self.preferences.providerStatusAlerts {
+                self.providerIncidents = incidents
+                self.lastStatusFetch = Date()
+            }
+        }
+    }
+
+    private func scheduleLocalUsageScan(period: UsagePeriod, force: Bool) {
+        guard localUsageScanTask == nil else { return }
+        if !force, let last = lastLocalUsageScan, last.period == period, Date().timeIntervalSince(last.date) < 60 { return }
+        localUsageScanTask = Task { [weak self] in
+            let scanned = await LocalUsageScanner.scan(period: period)
+            guard let self else { return }
+            self.localUsageScanTask = nil
+            self.cachedLocalOverview = scanned
+            self.lastLocalUsageScan = (period, Date())
+            guard self.preferences.localUsageScan else { return }
+            guard self.preferences.period == period else {
+                self.scheduleLocalUsageScan(period: self.preferences.period, force: true)
+                return
+            }
+            if self.overview == nil || self.overviewIsLocalCLI {
+                self.overview = scanned
+                self.overviewIsLocalCLI = scanned != nil
+            }
+        }
+    }
+
     private func rebuildDirectAccountsSnapshot() {
         let nonDirect = accounts.filter { $0.sourceKind != .direct }
         let direct = directAccounts.map { makeDirectPoolAccount($0, quotaError: quotaErrors.contains("direct:\($0.id)")) }
         accounts = direct + nonDirect
     }
 
-    private func makeDirectPoolAccount(_ record: DirectAccountRecord, quotaError: Bool) -> PoolAccount {
+    private func makeDirectPoolAccount(_ record: DirectAccountRecord, quotaError: Bool, quotas: [String: AccountQuota]? = nil) -> PoolAccount {
         let fullID = "direct:\(record.id)"
         let hasTokens = directService.loadTokens(for: record.id) != nil
         let state: PoolAccountState = record.disabled ? .paused
@@ -836,7 +864,7 @@ final class PoolBarStore: ObservableObject {
             inCooldown: false,
             cooldownCount: 0,
             state: state,
-            plan: quotas[fullID]?.plan ?? record.cachedPlan,
+            plan: (quotas ?? self.quotas)[fullID]?.plan ?? record.cachedPlan,
             priority: nil,
             routingPolicy: nil,
             securityWorkAuthorized: false,

@@ -218,6 +218,8 @@ struct DeviceOAuthPrompt {
 
 final class DirectProviderService: @unchecked Sendable {
     private let session: URLSession
+    private let refreshLock = NSLock()
+    private var refreshTasks: [String: Task<DirectOAuthTokens, Error>] = [:]
 
     // Official public CLI OAuth parameters (same public clients used by Claude Code, Codex CLI, Copilot CLI, Kimi CLI, Grok CLI)
     private static let claudeClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -247,7 +249,7 @@ final class DirectProviderService: @unchecked Sendable {
     init() {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 8
-        cfg.timeoutIntervalForResource = 12
+        cfg.timeoutIntervalForResource = 30
         cfg.httpMaximumConnectionsPerHost = 6
         self.session = URLSession(configuration: cfg)
     }
@@ -479,7 +481,7 @@ final class DirectProviderService: @unchecked Sendable {
         let deviceEndpoint: String
         let tokenEndpoint: String
         let clientID: String
-        var formItems: [URLQueryItem] = []
+        var formItems: [(String, String)] = []
 
         switch provider {
         case .copilot:
@@ -487,15 +489,15 @@ final class DirectProviderService: @unchecked Sendable {
             tokenEndpoint = "https://github.com/login/oauth/access_token"
             clientID = Self.copilotClientID
             formItems = [
-                URLQueryItem(name: "client_id", value: clientID),
-                URLQueryItem(name: "scope", value: "read:user"),
+                ("client_id", clientID),
+                ("scope", "read:user"),
             ]
         case .kimi:
             deviceEndpoint = Self.kimiDeviceURL
             tokenEndpoint = Self.kimiTokenURL
             clientID = Self.kimiClientID
             formItems = [
-                URLQueryItem(name: "client_id", value: clientID),
+                ("client_id", clientID),
             ]
         case .grok:
             let oidc = (try? await getJSON(Self.grokOIDCDiscoveryURL, headers: ["Accept": "application/json"])) ?? [:]
@@ -503,8 +505,8 @@ final class DirectProviderService: @unchecked Sendable {
             tokenEndpoint = (oidc["token_endpoint"] as? String) ?? "https://auth.x.ai/oauth2/token"
             clientID = Self.grokClientID
             formItems = [
-                URLQueryItem(name: "client_id", value: clientID),
-                URLQueryItem(name: "scope", value: Self.grokScope),
+                ("client_id", clientID),
+                ("scope", Self.grokScope),
             ]
         default:
             throw DirectAuthError.invalidResponse("Device flow is not supported for \(provider.displayName).")
@@ -521,9 +523,7 @@ final class DirectProviderService: @unchecked Sendable {
             req.setValue("poolbar", forHTTPHeaderField: "X-Msh-Platform")
             req.setValue("0.2.0", forHTTPHeaderField: "X-Msh-Version")
         }
-        var form = URLComponents()
-        form.queryItems = formItems
-        req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
+        req.httpBody = Data(buildPercentEncodedQuery(formItems).utf8)
 
         let (data, resp) = try await session.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -564,13 +564,11 @@ final class DirectProviderService: @unchecked Sendable {
                 req.setValue("poolbar", forHTTPHeaderField: "X-Msh-Platform")
                 req.setValue("0.2.0", forHTTPHeaderField: "X-Msh-Version")
             }
-            var form = URLComponents()
-            form.queryItems = [
-                URLQueryItem(name: "client_id", value: prompt.clientID),
-                URLQueryItem(name: "device_code", value: prompt.deviceCode),
-                URLQueryItem(name: "grant_type", value: "urn:ietf:params:oauth:grant-type:device_code"),
-            ]
-            req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
+            req.httpBody = Data(buildPercentEncodedQuery([
+                ("client_id", prompt.clientID),
+                ("device_code", prompt.deviceCode),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ]).utf8)
             let (data, _) = try await session.data(for: req)
             guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
             if let token = json["access_token"] as? String, !token.isEmpty {
@@ -634,7 +632,7 @@ final class DirectProviderService: @unchecked Sendable {
                     accessToken: access,
                     refreshToken: (tokObj["refresh_token"] ?? tokObj["refreshToken"]) as? String,
                     idToken: (tokObj["id_token"] ?? tokObj["idToken"]) as? String,
-                    expiresAt: nil,
+                    expiresAt: jwtExpiry(access),
                     clientID: Self.codexClientID
                 )
                 let (email, acctID, plan) = extractCodexIdentity(from: tokens)
@@ -644,7 +642,8 @@ final class DirectProviderService: @unchecked Sendable {
                     email: email ?? "codex-local",
                     accountID: finalAcctID,
                     note: "Imported from Codex CLI",
-                    cachedPlan: plan
+                    cachedPlan: plan,
+                    importSource: "codex-cli"
                 )
                 imported.append((record, tokens))
             }
@@ -661,7 +660,7 @@ final class DirectProviderService: @unchecked Sendable {
                       let oauthToken = entry["oauth_token"] as? String, !oauthToken.isEmpty else { continue }
                 let user = (entry["user"] as? String) ?? "copilot-local"
                 let tokens = DirectOAuthTokens(accessToken: oauthToken, refreshToken: nil, idToken: nil, expiresAt: nil, clientID: Self.copilotClientID)
-                let record = DirectAccountRecord(provider: .copilot, email: user, note: "Imported from Copilot")
+                let record = DirectAccountRecord(provider: .copilot, email: user, note: "Imported from Copilot", importSource: "copilot-cli")
                 imported.append((record, tokens))
                 break
             }
@@ -684,7 +683,7 @@ final class DirectProviderService: @unchecked Sendable {
             )
             let payload = idToken.flatMap(decodeJWTPayload) ?? decodeJWTPayload(access)
             let email = (payload?["email"] as? String) ?? "gemini-local"
-            let record = DirectAccountRecord(provider: .gemini, email: email, note: "Imported from Gemini CLI")
+            let record = DirectAccountRecord(provider: .gemini, email: email, note: "Imported from Gemini CLI", importSource: "gemini-cli")
             imported.append((record, tokens))
         }
 
@@ -702,7 +701,7 @@ final class DirectProviderService: @unchecked Sendable {
                     clientID: Self.claudeClientID
                 )
                 let email = (oauth["email"] as? String) ?? "claude-local"
-                let record = DirectAccountRecord(provider: .claude, email: email, note: "Imported from Claude CLI")
+                let record = DirectAccountRecord(provider: .claude, email: email, note: "Imported from Claude CLI", importSource: "claude-cli")
                 imported.append((record, tokens))
             }
         }
@@ -723,7 +722,7 @@ final class DirectProviderService: @unchecked Sendable {
             )
             let payload = tokens.idToken.flatMap(decodeJWTPayload) ?? decodeJWTPayload(access)
             let email = (payload?["email"] as? String) ?? (payload?["sub"] as? String) ?? "kimi-local"
-            let record = DirectAccountRecord(provider: .kimi, email: email, note: "Imported from Kimi CLI")
+            let record = DirectAccountRecord(provider: .kimi, email: email, note: "Imported from Kimi CLI", importSource: "kimi-cli")
             imported.append((record, tokens))
             break
         }
@@ -743,7 +742,7 @@ final class DirectProviderService: @unchecked Sendable {
             )
             let payload = tokens.idToken.flatMap(decodeJWTPayload) ?? decodeJWTPayload(access)
             let email = (payload?["email"] as? String) ?? "qwen-local"
-            let record = DirectAccountRecord(provider: .qwen, email: email, note: "Imported from Qwen CLI")
+            let record = DirectAccountRecord(provider: .qwen, email: email, note: "Imported from Qwen CLI", importSource: "qwen-cli")
             imported.append((record, tokens))
             break
         }
@@ -787,12 +786,14 @@ final class DirectProviderService: @unchecked Sendable {
                     clientID: provider == .claude ? Self.claudeClientID : (provider == .codex ? Self.codexClientID : nil)
                 )
                 let plan = lowerKey.contains("opencode-go") ? "Go" : nil
+                let accountID = provider == .codex ? (extractCodexIdentity(from: tokens).accountID ?? keyID) : keyID
                 let record = DirectAccountRecord(
                     provider: provider,
                     email: email,
-                    accountID: keyID,
+                    accountID: accountID,
                     note: "Imported from OpenCode",
-                    cachedPlan: plan
+                    cachedPlan: plan,
+                    importSource: "opencode:\(lowerKey)"
                 )
                 imported.append((record, tokens))
             }
@@ -843,7 +844,7 @@ final class DirectProviderService: @unchecked Sendable {
         if let zcodeKey {
             let fp = shortSHA256Hex(zcodeKey, length: 8)
             let tokens = DirectOAuthTokens(accessToken: zcodeKey)
-            let record = DirectAccountRecord(provider: .zcode, email: "z.ai-coding-plan", accountID: "key:\(fp)", note: zcodeNote)
+            let record = DirectAccountRecord(provider: .zcode, email: "z.ai-coding-plan", accountID: "key:\(fp)", note: zcodeNote, importSource: "zcode-local")
             imported.append((record, tokens))
         }
 
@@ -879,7 +880,7 @@ final class DirectProviderService: @unchecked Sendable {
             if let devinToken {
                 let fp = shortSHA256Hex(devinToken, length: 8)
                 let tokens = DirectOAuthTokens(accessToken: devinToken)
-                let record = DirectAccountRecord(provider: .devin, email: "devin-cli · \(fp.prefix(4))", accountID: "key:\(fp)", note: devinNote)
+                let record = DirectAccountRecord(provider: .devin, email: "devin-cli · \(fp.prefix(4))", accountID: "key:\(fp)", note: devinNote, importSource: "devin-cli")
                 imported.append((record, tokens))
             }
         }
@@ -908,6 +909,7 @@ final class DirectProviderService: @unchecked Sendable {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let provPtr = sqlite3_column_text(stmt, 1),
                       let dataPtr = sqlite3_column_text(stmt, 3) else { continue }
+                let rowID = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
                 let rawProvider = String(cString: provPtr).lowercased()
                 let rawJSON = String(cString: dataPtr)
                 guard let data = rawJSON.data(using: .utf8),
@@ -946,7 +948,9 @@ final class DirectProviderService: @unchecked Sendable {
                     expiresAt: expires,
                     clientID: provider == .claude ? Self.claudeClientID : (provider == .codex ? Self.codexClientID : nil)
                 )
-                let accountID = (obj["accountId"] as? String) ?? keyID
+                let accountID = (obj["accountId"] as? String)
+                    ?? (provider == .codex ? extractCodexIdentity(from: tokens).accountID : nil)
+                    ?? keyID
                 let orgID = (obj["orgId"] as? String)?.lowercased()
                 let plan = rawProvider == "opencode-go" ? "Go" : nil
                 let record = DirectAccountRecord(
@@ -955,7 +959,8 @@ final class DirectProviderService: @unchecked Sendable {
                     accountID: accountID,
                     organizationID: orgID,
                     note: "Imported from OMP",
-                    cachedPlan: plan
+                    cachedPlan: plan,
+                    importSource: "omp:\(rowID)"
                 )
                 imported.append((record, tokens))
             }
@@ -975,6 +980,7 @@ final class DirectProviderService: @unchecked Sendable {
             if sqlite3_prepare_v2(db, devinSQL, -1, &dStmt, nil) == SQLITE_OK, let dStmt {
                 defer { sqlite3_finalize(dStmt) }
                 sqlite3_bind_int(dStmt, 1, Int32(activeDevinCredCount))
+                var devinRows: [(accountKey: String, email: String?, suffix: String)] = []
                 while sqlite3_step(dStmt) == SQLITE_ROW {
                     guard let keyPtr = sqlite3_column_text(dStmt, 0) else { continue }
                     let accountKey = String(cString: keyPtr)
@@ -985,11 +991,23 @@ final class DirectProviderService: @unchecked Sendable {
                         }
                         return String(shortSHA256Hex(accountKey, length: 4))
                     }()
-                    let label = (emailCol?.isEmpty == false) ? emailCol! : "devin · \(suffix)"
+                    devinRows.append((accountKey, emailCol, suffix))
+                }
+                let emailCounts = Dictionary(grouping: devinRows.compactMap { $0.email?.lowercased() }, by: { $0 }).mapValues(\.count)
+                for row in devinRows {
+                    let label: String = {
+                        if let email = row.email, !email.isEmpty {
+                            if (emailCounts[email.lowercased()] ?? 0) > 1 {
+                                return "\(email) · \(row.suffix)"
+                            }
+                            return email
+                        }
+                        return "devin · \(row.suffix)"
+                    }()
                     let record = DirectAccountRecord(
                         provider: .devin,
                         email: label,
-                        accountID: accountKey,
+                        accountID: row.accountKey,
                         note: "Synced from OMP",
                         cachedPlan: "OMP"
                     )
@@ -1157,7 +1175,7 @@ final class DirectProviderService: @unchecked Sendable {
         defer { probeSession.invalidateAndCancel() }
 
         @Sendable func fetch(_ path: String) async -> (Int, Data?, HTTPURLResponse?) {
-            guard let url = URL(string: path, relativeTo: base)?.absoluteURL else { return (0, nil, nil) }
+            guard let url = joinServerURL(base, path) else { return (0, nil, nil) }
             var req = URLRequest(url: url)
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             guard let (data, resp) = try? await probeSession.data(for: req),
@@ -1229,23 +1247,106 @@ final class DirectProviderService: @unchecked Sendable {
 
     // MARK: - Token Refresh
 
+    enum SharedTokenDecision: Equatable {
+        case useCurrent
+        case adopt(DirectOAuthTokens)
+        case expired
+        case refreshSelf
+    }
+
+    static func sharedTokenDecision(
+        current: DirectOAuthTokens,
+        isShared: Bool,
+        latest: DirectOAuthTokens?,
+        forceRefresh: Bool,
+        now: Date = Date()
+    ) -> SharedTokenDecision {
+        guard isShared else { return .refreshSelf }
+        if let latest, latest.accessToken != current.accessToken { return .adopt(latest) }
+        if forceRefresh || (current.expiresAt.map { $0 <= now } ?? false) { return .expired }
+        return .useCurrent
+    }
+
     func validTokens(for record: DirectAccountRecord, forceRefresh: Bool = false) async throws -> DirectOAuthTokens {
         guard let current = loadTokens(for: record.id) else { throw DirectAuthError.missingTokens }
         let needsRefresh = forceRefresh || (current.expiresAt.map { $0.timeIntervalSinceNow < 300 } ?? false)
-        guard needsRefresh, let refresh = current.refreshToken, !refresh.isEmpty else { return current }
+        guard needsRefresh else { return current }
+        let shared = sharedLocalCredential(for: record, current: current)
+        switch Self.sharedTokenDecision(current: current, isShared: shared.isShared, latest: shared.latest, forceRefresh: forceRefresh) {
+        case .useCurrent:
+            return current
+        case .adopt(let latest):
+            saveTokens(latest, for: record.id)
+            return latest
+        case .expired:
+            let tool = localToolName(for: record.importSource)
+            throw DirectAuthError.authExpired("\(record.provider.displayName) sign-in is shared with \(tool) and has expired. Use \(tool) once to refresh it, or sign in to PoolBar directly.")
+        case .refreshSelf:
+            guard let refresh = current.refreshToken, !refresh.isEmpty else { return current }
+            return try await refreshSingleFlight(record: record, usedRefreshToken: refresh)
+        }
+    }
+
+    private func sharedLocalCredential(for record: DirectAccountRecord, current: DirectOAuthTokens) -> (isShared: Bool, latest: DirectOAuthTokens?) {
+        guard let owned = record.importSource else { return (false, nil) }
+        let candidates = importLocalCLIAccounts().filter { entry in
+            guard let source = entry.record.importSource, importSourcesMatch(owned, source) else { return false }
+            return directAccountIdentitiesCompatible(entry.record, record)
+        }
+        if candidates.isEmpty { return (false, nil) }
+        if candidates.count == 1 { return (true, candidates[0].tokens) }
+        let mine = candidates.first { entry in
+            entry.tokens.accessToken == current.accessToken
+                || (entry.tokens.refreshToken != nil && entry.tokens.refreshToken == current.refreshToken)
+        }
+        return (true, mine?.tokens)
+    }
+
+    private func localToolName(for source: String?) -> String {
+        guard let source else { return "the local CLI" }
+        if source.hasPrefix("opencode") { return "OpenCode" }
+        if source.hasPrefix("omp") { return "OMP" }
+        switch source {
+        case "codex-cli": return "Codex CLI"
+        case "claude-cli": return "Claude Code"
+        case "gemini-cli": return "Gemini CLI"
+        case "kimi-cli": return "Kimi CLI"
+        case "qwen-cli": return "Qwen CLI"
+        default: return "the local CLI"
+        }
+    }
+
+    private func refreshSingleFlight(record: DirectAccountRecord, usedRefreshToken: String) async throws -> DirectOAuthTokens {
+        let task: Task<DirectOAuthTokens, Error> = refreshLock.withLock {
+            if let running = refreshTasks[record.id] { return running }
+            let created = Task { try await self.performRefresh(record: record, usedRefreshToken: usedRefreshToken) }
+            refreshTasks[record.id] = created
+            return created
+        }
+        defer {
+            refreshLock.withLock {
+                if refreshTasks[record.id] == task { refreshTasks[record.id] = nil }
+            }
+        }
+        return try await task.value
+    }
+
+    private func performRefresh(record: DirectAccountRecord, usedRefreshToken: String) async throws -> DirectOAuthTokens {
+        guard let latest = loadTokens(for: record.id) else { throw DirectAuthError.missingTokens }
+        guard let refresh = latest.refreshToken, !refresh.isEmpty, refresh == usedRefreshToken else { return latest }
         let refreshed = try await refreshTokens(
             provider: record.provider,
             refreshToken: refresh,
-            clientID: current.clientID,
-            tokenEndpoint: current.tokenEndpoint
+            clientID: latest.clientID,
+            tokenEndpoint: latest.tokenEndpoint
         )
         let merged = DirectOAuthTokens(
             accessToken: refreshed.accessToken,
             refreshToken: refreshed.refreshToken ?? refresh,
-            idToken: refreshed.idToken ?? current.idToken,
+            idToken: refreshed.idToken ?? latest.idToken,
             expiresAt: refreshed.expiresAt,
-            clientID: refreshed.clientID ?? current.clientID,
-            tokenEndpoint: refreshed.tokenEndpoint ?? current.tokenEndpoint
+            clientID: refreshed.clientID ?? latest.clientID,
+            tokenEndpoint: refreshed.tokenEndpoint ?? latest.tokenEndpoint
         )
         saveTokens(merged, for: record.id)
         return merged
@@ -1301,13 +1402,11 @@ final class DirectProviderService: @unchecked Sendable {
             req.httpMethod = "POST"
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
-            var form = URLComponents()
-            form.queryItems = [
-                URLQueryItem(name: "grant_type", value: "refresh_token"),
-                URLQueryItem(name: "refresh_token", value: refreshToken),
-                URLQueryItem(name: "client_id", value: clientID ?? defaultCID),
-            ]
-            req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
+            req.httpBody = Data(buildPercentEncodedQuery([
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refreshToken),
+                ("client_id", clientID ?? defaultCID),
+            ]).utf8)
             let (data, resp) = try await session.data(for: req)
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(status),
@@ -1334,7 +1433,7 @@ final class DirectProviderService: @unchecked Sendable {
         let tokens = try await validTokens(for: record)
         do {
             return try await fetchQuotaWithTokens(record: record, tokens: tokens)
-        } catch DirectAuthError.http(let code, _) where code == 401 && tokens.refreshToken != nil {
+        } catch DirectAuthError.http(let code, _) where code == 401 && (tokens.refreshToken != nil || record.importSource != nil) {
             let refreshed = try await validTokens(for: record, forceRefresh: true)
             return try await fetchQuotaWithTokens(record: record, tokens: refreshed)
         }

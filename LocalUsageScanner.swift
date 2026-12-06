@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -11,6 +12,7 @@ struct LocalTokenRecord: Equatable {
     let cacheReadTokens: Int
     let cacheWriteTokens: Int
     let explicitCostUSD: Double?
+    let dedupKey: String?
 
     init(
         timestamp: Date,
@@ -19,7 +21,8 @@ struct LocalTokenRecord: Equatable {
         outputTokens: Int,
         cacheReadTokens: Int,
         cacheWriteTokens: Int,
-        explicitCostUSD: Double? = nil
+        explicitCostUSD: Double? = nil,
+        dedupKey: String? = nil
     ) {
         self.timestamp = timestamp
         self.model = model
@@ -28,6 +31,7 @@ struct LocalTokenRecord: Equatable {
         self.cacheReadTokens = cacheReadTokens
         self.cacheWriteTokens = cacheWriteTokens
         self.explicitCostUSD = explicitCostUSD
+        self.dedupKey = dedupKey
     }
 
     var totalTokens: Int {
@@ -36,92 +40,103 @@ struct LocalTokenRecord: Equatable {
 
     var estimatedCostUSD: Double {
         if let explicitCostUSD, explicitCostUSD > 0 { return explicitCostUSD }
-        let m = model.lowercased()
-        // Per-1M token pricing estimates (standard API equivalents)
-        let (inPerM, outPerM, cacheReadPerM, cacheWritePerM): (Double, Double, Double, Double) = {
-            if m.contains("opus") || m.contains("mythos") || m.contains("fable") {
-                return (15.0, 75.0, 1.5, 18.75)
-            }
-            if m.contains("haiku") {
-                return (0.8, 4.0, 0.08, 1.0)
-            }
-            if m.contains("claude") || m.contains("sonnet") {
-                return (3.0, 15.0, 0.3, 3.75)
-            }
-            if m.contains("o3") || m.contains("gpt-5") || m.contains("codex") {
-                return (2.0, 8.0, 0.5, 2.0)
-            }
-            if m.contains("o4-mini") || m.contains("mini") {
-                return (1.1, 4.4, 0.275, 1.1)
-            }
-            return (2.5, 10.0, 0.25, 2.5)
-        }()
+        let (inPerM, outPerM, cacheReadPerM, cacheWritePerM) = Self.pricePerMillion(model: model)
         return (Double(inputTokens) * inPerM
             + Double(outputTokens) * outPerM
             + Double(cacheReadTokens) * cacheReadPerM
             + Double(cacheWriteTokens) * cacheWritePerM) / 1_000_000.0
+    }
+
+    static func pricePerMillion(model: String) -> (Double, Double, Double, Double) {
+        let m = model.lowercased()
+        // Per-1M token pricing estimates (standard API equivalents)
+        if m.contains("opus-4-5") || m.contains("opus-4.5") || m.contains("opus-4-6") || m.contains("opus-4.6") {
+            return (5.0, 25.0, 0.5, 6.25)
+        }
+        if m.contains("opus") || m.contains("mythos") || m.contains("fable") {
+            return (15.0, 75.0, 1.5, 18.75)
+        }
+        if m.contains("haiku") {
+            return (0.8, 4.0, 0.08, 1.0)
+        }
+        if m.contains("claude") || m.contains("sonnet") {
+            return (3.0, 15.0, 0.3, 3.75)
+        }
+        if m.contains("gpt-5") || m.contains("codex") {
+            return (1.25, 10.0, 0.125, 1.25)
+        }
+        if m.contains("o3") {
+            return (2.0, 8.0, 0.5, 2.0)
+        }
+        if m.contains("o4-mini") || m.contains("mini") {
+            return (1.1, 4.4, 0.275, 1.1)
+        }
+        return (2.5, 10.0, 0.25, 2.5)
     }
 }
 
 enum LocalUsageScanner {
     /// Parses Claude Code JSONL session lines, deduplicating streaming chunks by `message.id`.
     static func parseClaudeJSONL(_ text: String, since cutoff: Date) -> [LocalTokenRecord] {
-        var byMessageID: [String: LocalTokenRecord] = [:]
-        var anonymous: [LocalTokenRecord] = []
-
+        var records: [LocalTokenRecord] = []
+        let decoder = JSONDecoder()
         text.enumerateLines { line, _ in
             guard line.contains("\"usage\""),
                   let data = line.data(using: .utf8),
-                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
-
-            let ts = quotaDate(obj["timestamp"]) ?? Date.distantPast
-            guard ts >= cutoff else { return }
-
-            let message = obj["message"] as? [String: Any]
-            let usage = (message?["usage"] as? [String: Any]) ?? (obj["usage"] as? [String: Any])
-            guard let usage else { return }
-
-            let input = quotaInt(usage["input_tokens"]) ?? 0
-            let output = quotaInt(usage["output_tokens"]) ?? 0
-            let cacheRead = quotaInt(usage["cache_read_input_tokens"]) ?? 0
-            let cacheWrite = quotaInt(usage["cache_creation_input_tokens"]) ?? 0
-            guard input + output + cacheRead + cacheWrite > 0 else { return }
-
-            let model = (message?["model"] as? String) ?? (obj["model"] as? String) ?? "claude-sonnet"
-            let rec = LocalTokenRecord(
-                timestamp: ts,
-                model: model,
-                inputTokens: input,
-                outputTokens: output,
-                cacheReadTokens: cacheRead,
-                cacheWriteTokens: cacheWrite
-            )
-            if let msgID = (message?["id"] as? String) ?? (obj["requestId"] as? String), !msgID.isEmpty {
-                if let existing = byMessageID[msgID] {
-                    if rec.totalTokens >= existing.totalTokens {
-                        byMessageID[msgID] = rec
-                    }
-                } else {
-                    byMessageID[msgID] = rec
-                }
-            } else {
-                anonymous.append(rec)
-            }
+                  let rec = claudeRecord(fromLine: data, decoder: decoder),
+                  rec.timestamp >= cutoff else { return }
+            records.append(rec)
         }
-        return Array(byMessageID.values) + anonymous
+        return deduplicated(records)
     }
 
-    /// Parses Codex CLI rollout JSONL session lines (`event_msg` -> `token_count`).
-    static func parseCodexJSONL(_ text: String, since cutoff: Date) -> [LocalTokenRecord] {
-        var records: [LocalTokenRecord] = []
+    static func claudeRecord(fromLine data: Data, decoder: JSONDecoder) -> LocalTokenRecord? {
+        if let line = try? decoder.decode(ClaudeLinePayload.self, from: data) {
+            return line.record
+        }
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        return claudeRecord(from: obj)
+    }
+
+    static func claudeRecord(from obj: [String: Any]) -> LocalTokenRecord? {
+        let message = obj["message"] as? [String: Any]
+        guard let usage = (message?["usage"] as? [String: Any]) ?? (obj["usage"] as? [String: Any]) else { return nil }
+        let input = quotaInt(usage["input_tokens"]) ?? 0
+        let output = quotaInt(usage["output_tokens"]) ?? 0
+        let cacheRead = quotaInt(usage["cache_read_input_tokens"]) ?? 0
+        let cacheWrite = quotaInt(usage["cache_creation_input_tokens"]) ?? 0
+        guard input + output + cacheRead + cacheWrite > 0 else { return nil }
+        let messageID = ((message?["id"] as? String) ?? (obj["requestId"] as? String)).flatMap { $0.isEmpty ? nil : $0 }
+        return LocalTokenRecord(
+            timestamp: quotaDate(obj["timestamp"]) ?? Date.distantPast,
+            model: (message?["model"] as? String) ?? (obj["model"] as? String) ?? "claude-sonnet",
+            inputTokens: input,
+            outputTokens: output,
+            cacheReadTokens: cacheRead,
+            cacheWriteTokens: cacheWrite,
+            dedupKey: messageID.map { "claude:\($0)" }
+        )
+    }
+
+    static func deduplicated(_ records: [LocalTokenRecord]) -> [LocalTokenRecord] {
+        var keyed: [String: LocalTokenRecord] = [:]
+        var unkeyed: [LocalTokenRecord] = []
+        for rec in records {
+            guard let key = rec.dedupKey else {
+                unkeyed.append(rec)
+                continue
+            }
+            if let existing = keyed[key], existing.totalTokens >= rec.totalTokens { continue }
+            keyed[key] = rec
+        }
+        return Array(keyed.values) + unkeyed
+    }
+
+    struct CodexParseState: Equatable {
         var activeModel = "gpt-5-codex"
-        var lastTotal = 0
+        var lastTotal: Int?
 
-        text.enumerateLines { line, _ in
-            guard line.contains("token_count") || line.contains("\"model\""),
-                  let data = line.data(using: .utf8),
-                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
-
+        mutating func consume(_ obj: [String: Any]) -> LocalTokenRecord? {
             if let payload = obj["payload"] as? [String: Any] {
                 if let m = payload["model"] as? String, !m.isEmpty { activeModel = m }
                 if let ctx = payload["turn_context"] as? [String: Any], let m = ctx["model"] as? String, !m.isEmpty {
@@ -132,41 +147,59 @@ enum LocalUsageScanner {
             guard (obj["type"] as? String) == "event_msg",
                   let payload = obj["payload"] as? [String: Any],
                   (payload["type"] as? String) == "token_count",
-                  let info = payload["info"] as? [String: Any] else { return }
+                  let info = payload["info"] as? [String: Any] else { return nil }
 
-            let ts = quotaDate(obj["timestamp"]) ?? Date.distantPast
-            guard ts >= cutoff else { return }
+            let total = quotaInt((info["total_token_usage"] as? [String: Any])?["total_tokens"])
+            let previousTotal = lastTotal
+            if let total {
+                if total == previousTotal { return nil }
+                lastTotal = total
+            }
+            let timestamp = quotaDate(obj["timestamp"]) ?? Date.distantPast
+            let dedupKey = "codex:\(obj["timestamp"] as? String ?? "")|\(total.map(String.init) ?? "-")"
 
             if let lastUsage = info["last_token_usage"] as? [String: Any] {
                 let rawIn = quotaInt(lastUsage["input_tokens"]) ?? 0
                 let cached = quotaInt(lastUsage["cached_input_tokens"]) ?? 0
                 let uncachedIn = max(0, rawIn - cached)
-                let out = (quotaInt(lastUsage["output_tokens"]) ?? 0) + (quotaInt(lastUsage["reasoning_output_tokens"]) ?? 0)
-                if uncachedIn + cached + out > 0 {
-                    records.append(LocalTokenRecord(
-                        timestamp: ts,
-                        model: activeModel,
-                        inputTokens: uncachedIn,
-                        outputTokens: out,
-                        cacheReadTokens: cached,
-                        cacheWriteTokens: 0
-                    ))
-                }
-            } else if let totalUsage = info["total_token_usage"] as? [String: Any] {
-                let total = quotaInt(totalUsage["total_tokens"]) ?? 0
-                let delta = max(0, total - lastTotal)
-                lastTotal = max(lastTotal, total)
-                if delta > 0 {
-                    records.append(LocalTokenRecord(
-                        timestamp: ts,
-                        model: activeModel,
-                        inputTokens: delta,
-                        outputTokens: 0,
-                        cacheReadTokens: 0,
-                        cacheWriteTokens: 0
-                    ))
-                }
+                let out = quotaInt(lastUsage["output_tokens"]) ?? 0
+                guard uncachedIn + cached + out > 0 else { return nil }
+                return LocalTokenRecord(
+                    timestamp: timestamp,
+                    model: activeModel,
+                    inputTokens: uncachedIn,
+                    outputTokens: out,
+                    cacheReadTokens: cached,
+                    cacheWriteTokens: 0,
+                    dedupKey: dedupKey
+                )
             }
+            guard let total else { return nil }
+            let delta = total - (previousTotal ?? 0)
+            guard delta > 0 else { return nil }
+            return LocalTokenRecord(
+                timestamp: timestamp,
+                model: activeModel,
+                inputTokens: delta,
+                outputTokens: 0,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                dedupKey: dedupKey
+            )
+        }
+    }
+
+    /// Parses Codex CLI rollout JSONL session lines (`event_msg` -> `token_count`).
+    static func parseCodexJSONL(_ text: String, since cutoff: Date) -> [LocalTokenRecord] {
+        var state = CodexParseState()
+        var records: [LocalTokenRecord] = []
+        text.enumerateLines { line, _ in
+            guard line.contains("token_count") || line.contains("\"model\""),
+                  let data = line.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let rec = state.consume(obj),
+                  rec.timestamp >= cutoff else { return }
+            records.append(rec)
         }
         return records
     }
@@ -197,47 +230,7 @@ enum LocalUsageScanner {
 
     /// Scans local Claude Code and Codex CLI JSONL files modified within `period` off the main thread.
     static func scan(period: UsagePeriod, now: Date = Date()) async -> UsageOverview? {
-        await Task.detached(priority: .utility) {
-            let cutoff = now.addingTimeInterval(-period.seconds)
-            let fileCutoff = cutoff.addingTimeInterval(-3_600)
-            let fm = FileManager.default
-            let home = fm.homeDirectoryForCurrentUser
-            var allRecords: [LocalTokenRecord] = []
-
-            func recentJSONLFiles(under root: URL, maxFiles: Int = 250) -> [URL] {
-                guard fm.fileExists(atPath: root.path),
-                      let enumerator = fm.enumerator(
-                        at: root,
-                        includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey, .fileSizeKey],
-                        options: [.skipsHiddenFiles]
-                      ) else { return [] }
-                var matched: [(url: URL, mtime: Date)] = []
-                for case let url as URL in enumerator {
-                    guard url.pathExtension == "jsonl" else { continue }
-                    guard let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey, .fileSizeKey]),
-                          vals.isRegularFile == true,
-                          let mtime = vals.contentModificationDate,
-                          mtime >= fileCutoff,
-                          (vals.fileSize ?? 0) <= 32_000_000 else { continue }
-                    matched.append((url, mtime))
-                }
-                return matched.sorted { $0.mtime > $1.mtime }.prefix(maxFiles).map(\.url)
-            }
-
-            for file in recentJSONLFiles(under: home.appendingPathComponent(".claude/projects")) {
-                if let text = try? String(contentsOf: file, encoding: .utf8) {
-                    allRecords.append(contentsOf: parseClaudeJSONL(text, since: cutoff))
-                }
-            }
-            for file in recentJSONLFiles(under: home.appendingPathComponent(".codex/sessions")) {
-                if let text = try? String(contentsOf: file, encoding: .utf8) {
-                    allRecords.append(contentsOf: parseCodexJSONL(text, since: cutoff))
-                }
-            }
-            allRecords.append(contentsOf: scanOMPClientUsage(home: home, since: cutoff))
-
-            return aggregate(allRecords)
-        }.value
+        await LocalUsageIndex.shared.overview(period: period, now: now)
     }
 
     /// Reads OMP (`~/.omp/agent/agent.db`) `client_usage` rows recorded since `cutoff`.
@@ -284,5 +277,392 @@ enum LocalUsageScanner {
             ))
         }
         return out
+    }
+}
+
+private struct LooseInt: Decodable {
+    let value: Int
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let int = try? container.decode(Int.self) {
+            value = int
+        } else if let double = try? container.decode(Double.self), double.isFinite {
+            value = Int(double)
+        } else {
+            value = Int((try? container.decode(String.self)) ?? "") ?? 0
+        }
+    }
+}
+
+private struct ClaudeUsagePayload: Decodable {
+    let input_tokens: LooseInt?
+    let output_tokens: LooseInt?
+    let cache_read_input_tokens: LooseInt?
+    let cache_creation_input_tokens: LooseInt?
+}
+
+private struct ClaudeMessagePayload: Decodable {
+    let id: String?
+    let model: String?
+    let usage: ClaudeUsagePayload?
+}
+
+private struct ClaudeLinePayload: Decodable {
+    let timestamp: String?
+    let requestId: String?
+    let model: String?
+    let message: ClaudeMessagePayload?
+    let usage: ClaudeUsagePayload?
+
+    var record: LocalTokenRecord? {
+        guard let usage = message?.usage ?? usage else { return nil }
+        let input = usage.input_tokens?.value ?? 0
+        let output = usage.output_tokens?.value ?? 0
+        let cacheRead = usage.cache_read_input_tokens?.value ?? 0
+        let cacheWrite = usage.cache_creation_input_tokens?.value ?? 0
+        guard input + output + cacheRead + cacheWrite > 0 else { return nil }
+        let messageID = (message?.id ?? requestId).flatMap { $0.isEmpty ? nil : $0 }
+        return LocalTokenRecord(
+            timestamp: quotaDate(timestamp) ?? Date.distantPast,
+            model: message?.model ?? model ?? "claude-sonnet",
+            inputTokens: input,
+            outputTokens: output,
+            cacheReadTokens: cacheRead,
+            cacheWriteTokens: cacheWrite,
+            dedupKey: messageID.map { "claude:\($0)" }
+        )
+    }
+}
+
+struct LocalUsageRoots: Equatable {
+    var claudeProjects: [URL]
+    var codexSessions: [URL]
+    var ompHome: URL?
+
+    static func discover(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> LocalUsageRoots {
+        let fm = FileManager.default
+        func children(of base: URL, prefix: String) -> [URL] {
+            ((try? fm.contentsOfDirectory(atPath: base.path)) ?? [])
+                .filter { $0.hasPrefix(prefix) }
+                .sorted()
+                .map { base.appendingPathComponent($0) }
+        }
+        func configured(_ key: String) -> [URL] {
+            (environment[key] ?? "").split(separator: ",").compactMap { part in
+                let path = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                return path.isEmpty ? nil : URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
+            }
+        }
+        func existingDirectories(_ urls: [URL]) -> [URL] {
+            var seen: Set<String> = []
+            return urls.filter { url in
+                var isDirectory: ObjCBool = false
+                guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else { return false }
+                return seen.insert(url.resolvingSymlinksInPath().path).inserted
+            }
+        }
+        let config = home.appendingPathComponent(".config")
+        let claudeHomes = configured("CLAUDE_CONFIG_DIR") + children(of: home, prefix: ".claude") + children(of: config, prefix: "claude")
+        let codexHomes = configured("CODEX_HOME") + children(of: home, prefix: ".codex")
+        return LocalUsageRoots(
+            claudeProjects: existingDirectories(claudeHomes.map { $0.appendingPathComponent("projects") }),
+            codexSessions: existingDirectories(codexHomes.map { $0.appendingPathComponent("sessions") }),
+            ompHome: home
+        )
+    }
+}
+
+final class LocalUsageIndex: @unchecked Sendable {
+    static let shared = LocalUsageIndex()
+    static let horizon: TimeInterval = 31 * 86_400
+
+    private enum LogKind: Equatable {
+        case claude
+        case codex
+    }
+
+    private struct StoredRecord {
+        let time: TimeInterval
+        let input: Int
+        let output: Int
+        let cacheRead: Int
+        let cacheWrite: Int
+        let model: Int
+
+        var total: Int { input + output + cacheRead + cacheWrite }
+    }
+
+    private struct FileEntry {
+        let kind: LogKind
+        let fileID: UInt64
+        var size: UInt64 = 0
+        var mtime: TimeInterval = 0
+        var offset: UInt64 = 0
+        var keyed: [UInt64: StoredRecord] = [:]
+        var unkeyed: [StoredRecord] = []
+        var codexState = LocalUsageScanner.CodexParseState()
+    }
+
+    private static let usageNeedle = Array("\"usage\"".utf8)
+    private static let assistantNeedle = Array("\"role\":\"assistant\"".utf8)
+    private static let tokenCountNeedle = Array("\"token_count\"".utf8)
+    private static let turnContextNeedle = Array("\"turn_context\"".utf8)
+    private static let modelNeedle = Array("\"model\"".utf8)
+
+    private let queue: DispatchQueue
+    private var files: [String: FileEntry] = [:]
+    private var models: [String] = []
+    private var modelIDs: [String: Int] = [:]
+
+    init(qos: DispatchQoS = .utility) {
+        queue = DispatchQueue(label: "io.smlee.poolbar.local-usage", qos: qos)
+    }
+
+    func overview(period: UsagePeriod, now: Date = Date(), roots: LocalUsageRoots? = nil) async -> UsageOverview? {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let ioPolicy = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD)
+                setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_STANDARD)
+                defer { setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, ioPolicy) }
+                continuation.resume(returning: self.collect(period: period, now: now, roots: roots ?? .discover()))
+            }
+        }
+    }
+
+    private func collect(period: UsagePeriod, now: Date, roots: LocalUsageRoots) -> UsageOverview? {
+        let horizon = now.addingTimeInterval(-Self.horizon)
+        let decoder = JSONDecoder()
+        var live: Set<String> = []
+        for (kind, directories) in [(LogKind.claude, roots.claudeProjects), (LogKind.codex, roots.codexSessions)] {
+            for directory in directories {
+                for path in Self.jsonlPaths(under: directory) where !live.contains(path) {
+                    var info = stat()
+                    guard stat(path, &info) == 0 else { continue }
+                    let mtime = TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
+                    guard mtime >= horizon.timeIntervalSince1970 else { continue }
+                    live.insert(path)
+                    autoreleasepool {
+                        update(path: path, kind: kind, fileID: UInt64(info.st_ino), size: UInt64(info.st_size), mtime: mtime, horizon: horizon, decoder: decoder)
+                    }
+                }
+            }
+        }
+        files = files.filter { live.contains($0.key) }
+
+        let cutoff = now.addingTimeInterval(-period.seconds)
+        let cutoffTime = cutoff.timeIntervalSince1970
+        var best: [UInt64: StoredRecord] = [:]
+        var loose: [StoredRecord] = []
+        for entry in files.values where entry.mtime >= cutoffTime {
+            for (key, rec) in entry.keyed where rec.time >= cutoffTime {
+                if let existing = best[key], existing.total >= rec.total { continue }
+                best[key] = rec
+            }
+            loose.append(contentsOf: entry.unkeyed.filter { $0.time >= cutoffTime })
+        }
+        let omp = roots.ompHome.map { LocalUsageScanner.scanOMPClientUsage(home: $0, since: cutoff) } ?? []
+        return summarize(Array(best.values) + loose, extra: omp)
+    }
+
+    private func summarize(_ records: [StoredRecord], extra: [LocalTokenRecord]) -> UsageOverview? {
+        let count = records.count + extra.count
+        guard count > 0 else { return nil }
+        var prices: [Int: (Double, Double, Double, Double)] = [:]
+        var totalTokens = 0
+        var totalCost = 0.0
+        var perMinute: [Int: Double] = [:]
+        for rec in records {
+            let price: (Double, Double, Double, Double)
+            if let cached = prices[rec.model] {
+                price = cached
+            } else {
+                price = LocalTokenRecord.pricePerMillion(model: models[rec.model])
+                prices[rec.model] = price
+            }
+            totalTokens += rec.total
+            totalCost += (Double(rec.input) * price.0 + Double(rec.output) * price.1
+                + Double(rec.cacheRead) * price.2 + Double(rec.cacheWrite) * price.3) / 1_000_000.0
+            perMinute[Int(rec.time / 60), default: 0] += Double(rec.total)
+        }
+        for rec in extra {
+            totalTokens += rec.totalTokens
+            totalCost += rec.estimatedCostUSD
+            perMinute[Int(rec.timestamp.timeIntervalSince1970 / 60), default: 0] += Double(rec.totalTokens)
+        }
+        let timeline = perMinute.keys.sorted().map { (date: Date(timeIntervalSince1970: Double($0) * 60), tokens: perMinute[$0] ?? 0) }
+        return UsageOverview(
+            totalRequests: count,
+            successCount: count,
+            failureCount: 0,
+            canceledCount: 0,
+            totalTokens: totalTokens,
+            estimatedCost: totalCost,
+            pricedRequests: count,
+            timeline: timeline
+        )
+    }
+
+    private func update(path: String, kind: LogKind, fileID: UInt64, size: UInt64, mtime: TimeInterval, horizon: Date, decoder: JSONDecoder) {
+        var entry = files[path] ?? FileEntry(kind: kind, fileID: fileID)
+        if entry.kind != kind || entry.fileID != fileID || size < entry.offset {
+            entry = FileEntry(kind: kind, fileID: fileID)
+        }
+        guard size != entry.size || mtime != entry.mtime else { return }
+
+        let horizonTime = horizon.timeIntervalSince1970
+        let keepLongLine: (UnsafeRawBufferPointer) -> Bool = { head in
+            switch kind {
+            case .claude:
+                return Self.contains(head, Self.assistantNeedle)
+            case .codex:
+                return Self.contains(head, Self.tokenCountNeedle, within: 512) || Self.contains(head, Self.turnContextNeedle, within: 512)
+            }
+        }
+        let readTo = Self.readLines(path: path, from: entry.offset, keepLongLine: keepLongLine) { line in
+            let parsed: LocalTokenRecord?
+            switch kind {
+            case .claude:
+                guard Self.contains(line, Self.assistantNeedle, within: 4_096)
+                    || (line.count <= 65_536 && Self.contains(line, Self.usageNeedle)),
+                    let base = line.baseAddress else { return }
+                parsed = autoreleasepool {
+                    LocalUsageScanner.claudeRecord(fromLine: Data(bytes: base, count: line.count), decoder: decoder)
+                }
+            case .codex:
+                guard Self.contains(line, Self.tokenCountNeedle, within: 512)
+                    || Self.contains(line, Self.turnContextNeedle, within: 512)
+                    || (line.count <= 16_384 && Self.contains(line, Self.modelNeedle)) else { return }
+                parsed = autoreleasepool { Self.jsonObject(line).flatMap { entry.codexState.consume($0) } }
+            }
+            guard let rec = parsed, rec.timestamp.timeIntervalSince1970 >= horizonTime else { return }
+            let stored = StoredRecord(
+                time: rec.timestamp.timeIntervalSince1970,
+                input: rec.inputTokens,
+                output: rec.outputTokens,
+                cacheRead: rec.cacheReadTokens,
+                cacheWrite: rec.cacheWriteTokens,
+                model: modelID(rec.model)
+            )
+            if let key = rec.dedupKey.map(Self.fingerprint) {
+                if let existing = entry.keyed[key], existing.total >= stored.total { return }
+                entry.keyed[key] = stored
+            } else {
+                entry.unkeyed.append(stored)
+            }
+        }
+        guard let readTo else { return }
+        entry.offset = readTo
+        entry.size = size
+        entry.mtime = mtime
+        entry.keyed = entry.keyed.filter { $0.value.time >= horizonTime }
+        entry.unkeyed.removeAll { $0.time < horizonTime }
+        files[path] = entry
+    }
+
+    private func modelID(_ name: String) -> Int {
+        if let id = modelIDs[name] { return id }
+        models.append(name)
+        modelIDs[name] = models.count - 1
+        return models.count - 1
+    }
+
+    private static func fingerprint(_ text: String) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in text.utf8 { hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3 }
+        return hash
+    }
+
+    private static func jsonlPaths(under root: URL) -> [String] {
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        var paths: [String] = []
+        for case let url as URL in enumerator where url.pathExtension == "jsonl" {
+            paths.append(url.path)
+        }
+        return paths
+    }
+
+    static func readLines(
+        path: String,
+        from offset: UInt64,
+        maxLineBytes: Int = 64 << 20,
+        keepLongLine: (UnsafeRawBufferPointer) -> Bool = { _ in true },
+        _ body: (UnsafeRawBufferPointer) -> Void
+    ) -> UInt64? {
+        let fd = open(path, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        guard lseek(fd, off_t(offset), SEEK_SET) >= 0 else { return nil }
+
+        let chunkSize = 8 << 20
+        let decisionBytes = 64 << 10
+        let headBytes = 4 << 10
+        let chunk = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 16)
+        defer { chunk.deallocate() }
+        var carry: [UInt8] = []
+        var dropping = false
+        var decided = false
+        var consumed = offset
+        var position = offset
+
+        func resetCarry() {
+            if carry.capacity > 1 << 20 { carry = [] } else { carry.removeAll(keepingCapacity: true) }
+            decided = false
+        }
+
+        while true {
+            let n = read(fd, chunk, chunkSize)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { break }
+            var start = 0
+            while start < n {
+                guard let newline = memchr(chunk + start, 0x0A, n - start) else {
+                    if !dropping {
+                        carry.append(contentsOf: UnsafeRawBufferPointer(start: chunk + start, count: n - start))
+                        if !decided && carry.count > decisionBytes {
+                            decided = true
+                            dropping = !carry.withUnsafeBytes { keepLongLine(UnsafeRawBufferPointer(rebasing: $0[..<headBytes])) }
+                        }
+                        if dropping || carry.count > maxLineBytes {
+                            dropping = true
+                            resetCarry()
+                        }
+                    }
+                    break
+                }
+                let end = chunk.distance(to: newline)
+                if dropping {
+                    dropping = false
+                } else if carry.isEmpty {
+                    body(UnsafeRawBufferPointer(start: chunk + start, count: end - start))
+                } else {
+                    carry.append(contentsOf: UnsafeRawBufferPointer(start: chunk + start, count: end - start))
+                    if carry.count <= maxLineBytes { carry.withUnsafeBytes { body($0) } }
+                    resetCarry()
+                }
+                start = end + 1
+                consumed = position + UInt64(start)
+            }
+            position += UInt64(n)
+        }
+        return consumed
+    }
+
+    private static func contains(_ line: UnsafeRawBufferPointer, _ needle: [UInt8], within limit: Int = .max) -> Bool {
+        let length = min(line.count, limit)
+        guard let base = line.baseAddress, length >= needle.count else { return false }
+        return needle.withUnsafeBytes { memmem(base, length, $0.baseAddress, needle.count) != nil }
+    }
+
+    private static func jsonObject(_ line: UnsafeRawBufferPointer) -> [String: Any]? {
+        guard let base = line.baseAddress, !line.isEmpty else { return nil }
+        return (try? JSONSerialization.jsonObject(with: Data(bytes: base, count: line.count))) as? [String: Any]
     }
 }

@@ -23,7 +23,7 @@ Instead of running separate status bar apps for each provider or load balancer, 
     - **Devin (Cognition / SWE-2)** — ACU consumption tracking + auto-import from `~/.local/share/devin/credentials.toml`.
     - **OpenCode** — auto-imports upstream OAuth accounts and Zen keys from `~/.local/share/opencode/auth.json`.
     - **Antigravity (`agy`) / Gemini CLI** & **Qwen CLI** — `retrieveUserQuotaSummary` quota tracking and local CLI import.
-  - **Standalone Local CLI Usage & Cost Scanner**: Automatically scans local `~/.claude/projects/*.jsonl` and `~/.codex/sessions/*.jsonl` logs in the background so even standalone Direct users get a full Usage summary card (estimated API-equivalent cost, tokens, requests, timeline graph) and menu bar sparkline.
+  - **Standalone Local CLI Usage & Cost Scanner**: Incrementally scans local Claude Code logs (`~/.claude/projects` plus extra profiles such as `~/.claude-*`, `~/.config/claude*`, or `CLAUDE_CONFIG_DIR`) and Codex CLI logs (`~/.codex*/sessions`, `CODEX_HOME`) in the background, de-duplicating resumed sessions, so even standalone Direct users get a full Usage summary card (estimated API-equivalent cost, tokens, requests, timeline graph) and menu bar sparkline.
 - **EasyCLIProxyAPI & codex-lb Integration (Optional)**
   - Connect one or more **EasyCLIProxyAPI** and/or **`codex-lb`** servers (Admin, Guest, or 2FA TOTP) for pooled multi-provider accounts, routing priority/policy cycling, pause/resume, cooldown resets (`Reset All Cooldowns`), limit warm-up toggles, live reset-credit probing, server OAuth re-auth (`Sign In Again…`), and unified usage charts.
 

@@ -164,6 +164,7 @@ struct DirectAccountRecord: Codable, Equatable, Identifiable {
     var note: String?
     var disabled: Bool
     var cachedPlan: String?
+    var importSource: String?
 
     init(
         id: String = UUID().uuidString,
@@ -173,7 +174,8 @@ struct DirectAccountRecord: Codable, Equatable, Identifiable {
         organizationID: String? = nil,
         note: String? = nil,
         disabled: Bool = false,
-        cachedPlan: String? = nil
+        cachedPlan: String? = nil,
+        importSource: String? = nil
     ) {
         self.id = id
         self.provider = provider
@@ -183,7 +185,51 @@ struct DirectAccountRecord: Codable, Equatable, Identifiable {
         self.note = note
         self.disabled = disabled
         self.cachedPlan = cachedPlan
+        self.importSource = importSource
     }
+}
+
+func stableAccountID(_ record: DirectAccountRecord) -> String? {
+    guard let raw = record.accountID?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !raw.isEmpty, !raw.hasPrefix("key:") else { return nil }
+    return raw
+}
+
+func legacyImportSource(note: String?) -> String? {
+    switch note {
+    case "Imported from Codex CLI": return "codex-cli"
+    case "Imported from Claude CLI": return "claude-cli"
+    case "Imported from Gemini CLI": return "gemini-cli"
+    case "Imported from Kimi CLI": return "kimi-cli"
+    case "Imported from Qwen CLI": return "qwen-cli"
+    case "Imported from OpenCode": return "opencode"
+    case "Imported from OMP": return "omp"
+    default: return nil
+    }
+}
+
+func importSourcesMatch(_ owned: String, _ candidate: String) -> Bool {
+    owned == candidate || (!owned.contains(":") && candidate.hasPrefix(owned + ":"))
+}
+
+func directAccountIdentitiesCompatible(_ lhs: DirectAccountRecord, _ rhs: DirectAccountRecord) -> Bool {
+    guard lhs.provider == rhs.provider else { return false }
+    if let a = stableAccountID(lhs), let b = stableAccountID(rhs), a != b { return false }
+    if let a = lhs.organizationID?.lowercased(), let b = rhs.organizationID?.lowercased(),
+       !a.isEmpty, !b.isEmpty, a != b {
+        return false
+    }
+    return true
+}
+
+func directAccountMatches(existing: DirectAccountRecord, incoming: DirectAccountRecord) -> Bool {
+    guard directAccountIdentitiesCompatible(existing, incoming) else { return false }
+    if let id = stableAccountID(existing), id == stableAccountID(incoming) { return true }
+    if let owned = existing.importSource, let source = incoming.importSource, importSourcesMatch(owned, source) {
+        return true
+    }
+    if let id = existing.accountID, !id.isEmpty, id == incoming.accountID { return true }
+    return existing.email.lowercased() == incoming.email.lowercased()
 }
 
 // MARK: - Unified Account & Quota Models
@@ -899,8 +945,80 @@ func quotaBool(_ value: Any?) -> Bool? {
     return nil
 }
 
+func parseInternetDateTime(_ text: String) -> Date? {
+    var text = text
+    return text.withUTF8 { bytes -> Date? in
+        let count = bytes.count
+        guard count >= 20 else { return nil }
+        func digits(_ start: Int, _ length: Int) -> Int? {
+            var value = 0
+            for i in start..<(start + length) {
+                let byte = bytes[i]
+                guard byte >= 48 && byte <= 57 else { return nil }
+                value = value * 10 + Int(byte - 48)
+            }
+            return value
+        }
+        guard bytes[4] == 45, bytes[7] == 45, bytes[10] == 84 || bytes[10] == 116, bytes[13] == 58, bytes[16] == 58,
+              let year = digits(0, 4), let month = digits(5, 2), let day = digits(8, 2),
+              let hour = digits(11, 2), let minute = digits(14, 2), let second = digits(17, 2),
+              (1...12).contains(month), hour < 24, minute < 60, second < 60 else { return nil }
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        let maxDay: Int
+        switch month {
+        case 2: maxDay = leap ? 29 : 28
+        case 4, 6, 9, 11: maxDay = 30
+        default: maxDay = 31
+        }
+        guard day >= 1 && day <= maxDay else { return nil }
+
+        var index = 19
+        var fraction = 0.0
+        if bytes[index] == 46 {
+            index += 1
+            var scale = 0.1
+            let start = index
+            while index < count, bytes[index] >= 48, bytes[index] <= 57 {
+                fraction += Double(bytes[index] - 48) * scale
+                scale /= 10
+                index += 1
+            }
+            guard index > start, index < count else { return nil }
+        }
+
+        var offset = 0
+        switch bytes[index] {
+        case 90, 122:
+            index += 1
+        case 43, 45:
+            let sign = bytes[index] == 43 ? 1 : -1
+            if index + 6 == count, bytes[index + 3] == 58, let h = digits(index + 1, 2), let m = digits(index + 4, 2) {
+                offset = sign * (h * 3600 + m * 60)
+            } else if index + 5 == count, let h = digits(index + 1, 2), let m = digits(index + 3, 2) {
+                offset = sign * (h * 3600 + m * 60)
+            } else {
+                return nil
+            }
+            index = count
+        default:
+            return nil
+        }
+        guard index == count else { return nil }
+
+        let y = month <= 2 ? year - 1 : year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yearOfEra = y - era * 400
+        let dayOfYear = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+        let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+        let days = era * 146_097 + dayOfEra - 719_468
+        let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset
+        return Date(timeIntervalSince1970: Double(seconds) + fraction)
+    }
+}
+
 func quotaDate(_ value: Any?) -> Date? {
-    if let raw = value as? String, let date = ISO8601DateFormatter.fractional.date(from: raw)
+    if let raw = value as? String, let date = parseInternetDateTime(raw)
+        ?? ISO8601DateFormatter.fractional.date(from: raw)
         ?? ISO8601DateFormatter.standard.date(from: raw) { return date }
     guard let number = quotaNumber(value), number > 0 else { return nil }
     return Date(timeIntervalSince1970: number > 100_000_000_000 ? number / 1000 : number)
@@ -1028,8 +1146,7 @@ func parseClaudeResetOptions(_ block: [String: Any]?, organizationID: String?, n
     var order: [String] = []
     for grant in usable.sorted(by: { lhs, rhs in
         if lhs.sortRank != rhs.sortRank { return lhs.sortRank < rhs.sortRank }
-        if lhs.id == nextGrantID { return true }
-        if rhs.id == nextGrantID { return false }
+        if (lhs.id == nextGrantID) != (rhs.id == nextGrantID) { return lhs.id == nextGrantID }
         let a = lhs.endsAt ?? .distantFuture
         let b = rhs.endsAt ?? .distantFuture
         if a != b { return a < b }
@@ -1134,6 +1251,15 @@ func selectMenuBarWindows(
         }.prefix(2))
     }
     return selected
+}
+
+func lowQuotaAlertKeys(accountID: String, windows: [QuotaWindow]) -> (critical: String, low: String, remaining: Double)? {
+    guard let (window, remaining) = windows
+        .compactMap({ w in w.remaining.map { (w, $0) } })
+        .min(by: { $0.1 < $1.1 }) else { return nil }
+    let resetBucket = Int((window.reset?.timeIntervalSince1970 ?? 0) / 3600)
+    let scope = "\(accountID)|\(window.label)|\(resetBucket)"
+    return ("low10|\(scope)", "low30|\(scope)", remaining)
 }
 
 func groupAccountsByProvider(_ accounts: [PoolAccount]) -> [(provider: ProviderKind, accounts: [PoolAccount])] {
@@ -1281,6 +1407,12 @@ func normalizeServerURL(_ raw: String) -> String? {
     return text
 }
 
+func joinServerURL(_ base: URL, _ path: String) -> URL? {
+    var root = base.absoluteString
+    while root.hasSuffix("/") { root.removeLast() }
+    return URL(string: root + (path.hasPrefix("/") ? path : "/" + path))
+}
+
 // MARK: - PKCE & JWT Helpers
 
 func base64URLEncode(_ data: Data) -> String {
@@ -1333,6 +1465,11 @@ func decodeJWTPayload(_ jwt: String) -> [String: Any]? {
     if rem > 0 { base64 += String(repeating: "=", count: 4 - rem) }
     guard let data = Data(base64Encoded: base64) else { return nil }
     return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+}
+
+func jwtExpiry(_ jwt: String) -> Date? {
+    guard let exp = quotaNumber(decodeJWTPayload(jwt)?["exp"]), exp > 0 else { return nil }
+    return Date(timeIntervalSince1970: exp)
 }
 
 // MARK: - App Versions & Self-Update Verification

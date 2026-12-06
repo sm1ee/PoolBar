@@ -1458,6 +1458,7 @@ private final class PoolAccountsPanelView: NSView {
         isRefreshing: Bool,
         sort: AccountSort,
         attentionOnly: Bool,
+        hiddenByFilterCount: Int = 0,
         providerFilterTitle: String?,
         providerFilterActive: Bool,
         sourceFilterTitle: String?,
@@ -1474,7 +1475,9 @@ private final class PoolAccountsPanelView: NSView {
         openSettingsAction: Selector? = nil
     ) {
         let gap: CGFloat = 8
-        let chrome: CGFloat = 38
+        let showFilterNotice = attentionOnly && hiddenByFilterCount > 0
+        let filterNoticeHeight: CGFloat = showFilterNotice ? 28 : 0
+        let chrome: CGFloat = 38 + filterNoticeHeight
         let showOnboarding = cards.isEmpty && total == 0 && autoDetectAction != nil
         let emptyHeight: CGFloat = showOnboarding ? 114 : 64
         let listHeight = cards.isEmpty ? emptyHeight : cards.reduce(CGFloat(0)) { $0 + $1.cardHeight } + CGFloat(max(0, cards.count - 1)) * gap
@@ -1521,6 +1524,38 @@ private final class PoolAccountsPanelView: NSView {
         addSubview(header)
 
         let pad = VisualStyle.horizontalInset
+        var contentTopAnchor: NSLayoutYAxisAnchor = header.bottomAnchor
+        var contentTopSpacing: CGFloat = 8
+        if showFilterNotice {
+            let notice = NSButton()
+            notice.translatesAutoresizingMaskIntoConstraints = false
+            notice.isBordered = false
+            notice.wantsLayer = true
+            notice.layer?.backgroundColor = VisualStyle.blue.withAlphaComponent(0.14).resolvedCG
+            notice.layer?.borderColor = VisualStyle.blue.withAlphaComponent(0.35).resolvedCG
+            notice.layer?.borderWidth = 1
+            notice.layer?.cornerRadius = 6
+            let noun = hiddenByFilterCount == 1 ? "account" : "accounts"
+            let title = NSAttributedString(
+                string: "Attention filter on · \(hiddenByFilterCount) healthy \(noun) hidden · Show all",
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
+                    .foregroundColor: VisualStyle.blue,
+                ]
+            )
+            notice.attributedTitle = title
+            notice.target = target
+            notice.action = filterAction
+            addSubview(notice)
+            NSLayoutConstraint.activate([
+                notice.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+                notice.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+                notice.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 6),
+                notice.heightAnchor.constraint(equalToConstant: 22),
+            ])
+            contentTopAnchor = notice.bottomAnchor
+            contentTopSpacing = 6
+        }
         if cards.isEmpty {
             if showOnboarding, let autoDetectAction, let quickClaudeAction, let quickCodexAction, let openSettingsAction {
                 let card = NSView()
@@ -1581,7 +1616,7 @@ private final class PoolAccountsPanelView: NSView {
                 NSLayoutConstraint.activate([
                     empty.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad + 4),
                     empty.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -(pad + 4)),
-                    empty.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 14),
+                    empty.topAnchor.constraint(equalTo: contentTopAnchor, constant: 10),
                 ])
             }
         } else {
@@ -1607,7 +1642,7 @@ private final class PoolAccountsPanelView: NSView {
                 NSLayoutConstraint.activate([
                     scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
                     scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
-                    scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
+                    scroll.topAnchor.constraint(equalTo: contentTopAnchor, constant: contentTopSpacing),
                     scroll.heightAnchor.constraint(equalToConstant: visibleHeight),
                 ])
                 scroll.contentView.scroll(to: .zero)
@@ -1617,7 +1652,7 @@ private final class PoolAccountsPanelView: NSView {
                 NSLayoutConstraint.activate([
                     doc.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
                     doc.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
-                    doc.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
+                    doc.topAnchor.constraint(equalTo: contentTopAnchor, constant: contentTopSpacing),
                 ])
             }
         }
@@ -1784,11 +1819,10 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let now = Date()
         for acct in store.visibleAccounts where isCountedForQuota(acct) {
             guard let quota = store.quotas[acct.id] else { continue }
-            let mins = quota.windows.compactMap(\.remaining)
-            if let lowest = mins.min() {
-                let resetBucket = Int((quota.windows.compactMap(\.reset).min()?.timeIntervalSince1970 ?? 0) / 3600)
-                let key10 = "low10|\(acct.id)|\(resetBucket)"
-                let key30 = "low30|\(acct.id)|\(resetBucket)"
+            if let alert = lowQuotaAlertKeys(accountID: acct.id, windows: quota.windows) {
+                let lowest = alert.remaining
+                let key10 = alert.critical
+                let key30 = alert.low
                 if lowest < 10 {
                     if !deliveredAlertKeys.contains(key10) {
                         deliveredAlertKeys.insert(key10)
@@ -2160,11 +2194,13 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         var filtered = all
         if let pf = selectedProviderFilter { filtered = filtered.filter { $0.providerKind == pf } }
         if let sf = selectedSourceFilter { filtered = filtered.filter { $0.sourceKind == sf } }
+        let preAttentionCount = filtered.count
         if prefs.attentionOnly {
             filtered = filtered.filter {
                 $0.state != .available || $0.inCooldown || (remaining($0).map { $0 < 30 } ?? false) || store.quotaErrors.contains($0.id)
             }
         }
+        let hiddenByFilterCount = prefs.attentionOnly ? max(0, preAttentionCount - filtered.count) : 0
 
         let orderedAccounts: [PoolAccount] = {
             if let pinned = prioritizedProvider, selectedProviderFilter == nil {
@@ -2204,6 +2240,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             isRefreshing: store.refreshing,
             sort: prefs.sort,
             attentionOnly: prefs.attentionOnly,
+            hiddenByFilterCount: hiddenByFilterCount,
             providerFilterTitle: distinctProviders.count > 1 ? (selectedProviderFilter?.displayName ?? (prioritizedProvider.map { "↑ \($0.displayName)" } ?? "All")) : nil,
             providerFilterActive: selectedProviderFilter != nil || prioritizedProvider != nil,
             sourceFilterTitle: nil,
@@ -2370,8 +2407,14 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func refreshNow() { Task { await store.refresh(forceQuotas: true) } }
     @objc private func checkUpdates() { updater.checkForUpdates(interactive: true) }
     @objc private func quitApp() { NSApp.terminate(nil) }
-    @objc private func cycleSort() { store.preferences.sortRaw = store.preferences.sort.next.rawValue }
-    @objc private func toggleAttentionOnly() { store.preferences.attentionOnly.toggle() }
+    @objc private func cycleSort() {
+        store.preferences.sortRaw = store.preferences.sort.next.rawValue
+        if trackingMenu { updateVisibleMenuInPlace() }
+    }
+    @objc private func toggleAttentionOnly() {
+        store.preferences.attentionOnly.toggle()
+        if trackingMenu { updateVisibleMenuInPlace() }
+    }
     @objc private func cycleUsagePeriodAction() { store.cycleUsagePeriod() }
 
     @objc private func openIncidentAction(_ sender: IncidentRowButton) {

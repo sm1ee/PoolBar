@@ -2,7 +2,7 @@ import Foundation
 
 @main
 struct PoolBarTests {
-    static func main() {
+    static func main() async {
         // Provider & Plan mapping
         assert(ProviderKind(rawProvider: "anthropic") == .claude)
         assert(ProviderKind(rawProvider: "chatgpt") == .codex)
@@ -200,14 +200,14 @@ struct PoolBarTests {
         let claudeAgg = LocalUsageScanner.aggregate(claudeRecs)!
         assert(claudeAgg.totalRequests == 2)
         assert(claudeAgg.totalTokens == (100 + 300 + 1000 + 200) + (500 + 1000))
-        assert((claudeAgg.estimatedCost ?? 0) > 0.08)
+        assert((claudeAgg.estimatedCost ?? 0) > 0.03)
 
         let codexJSONL = """
         {"timestamp":"2026-12-05T22:10:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":12000,"cached_input_tokens":10000,"output_tokens":500,"reasoning_output_tokens":100}}}}
         """
         let codexRecs = LocalUsageScanner.parseCodexJSONL(codexJSONL, since: now.addingTimeInterval(-86_400))
         assert(codexRecs.count == 1)
-        assert(codexRecs[0].inputTokens == 2000 && codexRecs[0].cacheReadTokens == 10000 && codexRecs[0].outputTokens == 600)
+        assert(codexRecs[0].inputTokens == 2000 && codexRecs[0].cacheReadTokens == 10000 && codexRecs[0].outputTokens == 500)
 
         // Provider status page parser
         let okStatus = Data("{\"status\":{\"indicator\":\"none\",\"description\":\"All Systems Operational\"},\"page\":{\"url\":\"https://status.claude.com\"}}".utf8)
@@ -275,6 +275,131 @@ struct PoolBarTests {
             "balance_infos": [["currency": "USD", "total_balance": "12.50"]],
         ], now: now)
         assert(deepSeek.windows.first?.remaining == 100 && deepSeek.balance == "$12.50 USD")
+
+        let resumedCopy = LocalUsageScanner.parseClaudeJSONL(claudeJSONL, since: now.addingTimeInterval(-86_400))
+        assert(LocalUsageScanner.deduplicated(claudeRecs + resumedCopy).count == 2)
+
+        let codexRepeat = """
+        {"timestamp":"2026-12-05T22:10:00Z","type":"turn_context","payload":{"model":"gpt-5.1-codex"}}
+        {"timestamp":"2026-12-05T22:11:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":1500},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":500,"reasoning_output_tokens":300}}}}
+        {"timestamp":"2026-12-05T22:11:05Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":1500},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":500,"reasoning_output_tokens":300}}}}
+        {"timestamp":"2026-12-05T22:12:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":2100}}}}
+        """
+        let repeatRecs = LocalUsageScanner.parseCodexJSONL(codexRepeat, since: now.addingTimeInterval(-86_400))
+        assert(repeatRecs.count == 2)
+        assert(repeatRecs[0].model == "gpt-5.1-codex" && repeatRecs[0].inputTokens == 800 && repeatRecs[0].cacheReadTokens == 200 && repeatRecs[0].outputTokens == 500)
+        assert(repeatRecs[1].inputTokens == 600 && repeatRecs[1].outputTokens == 0)
+
+        let fm = FileManager.default
+        let tmpHome = fm.temporaryDirectory.appendingPathComponent("poolbar-tests-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tmpHome) }
+        let claudeDir = tmpHome.appendingPathComponent(".claude/projects/-tmp-demo")
+        let claudeProfileDir = tmpHome.appendingPathComponent(".claude-work/projects/-tmp-demo")
+        let codexDir = tmpHome.appendingPathComponent(".codex/sessions/2026/12/05")
+        for dir in [claudeDir, claudeProfileDir, codexDir, tmpHome.appendingPathComponent(".config/claude-alt/projects")] {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        fm.createFile(atPath: tmpHome.appendingPathComponent(".claude.json").path, contents: Data("{}".utf8))
+        let roots = LocalUsageRoots.discover(home: tmpHome, environment: [:])
+        assert(roots.claudeProjects.map { $0.deletingLastPathComponent().lastPathComponent } == [".claude", ".claude-work", "claude-alt"])
+        assert(roots.codexSessions.map { $0.deletingLastPathComponent().lastPathComponent } == [".codex"])
+
+        func appendText(_ text: String, to url: URL) {
+            if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: nil) }
+            guard let handle = try? FileHandle(forWritingTo: url) else { return }
+            handle.seekToEndOfFile()
+            handle.write(Data(text.utf8))
+            try? handle.close()
+        }
+        let msgA1 = #"{"timestamp":"2026-12-05T22:00:00Z","message":{"id":"msg_a","role":"assistant","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#
+        let msgA2 = #"{"timestamp":"2026-12-05T22:00:01Z","message":{"id":"msg_a","role":"assistant","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#
+        let msgB = #"{"timestamp":"2026-12-05T23:00:00Z","message":{"id":"msg_b","role":"assistant","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#
+        let msgC = #"{"timestamp":"2026-12-05T23:30:00Z","message":{"id":"msg_c","role":"assistant","model":"claude-haiku-4-5","usage":{"input_tokens":7,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#
+        let claudeFile = claudeDir.appendingPathComponent("s1.jsonl")
+        appendText(msgA1 + "\n" + msgA2 + "\n", to: claudeFile)
+        appendText(msgA2 + "\n", to: claudeProfileDir.appendingPathComponent("s2.jsonl"))
+        let index = LocalUsageIndex()
+        let scan1 = await index.overview(period: .week, now: now, roots: roots)
+        assert(scan1?.totalRequests == 1 && scan1?.totalTokens == 60)
+        appendText(msgB + "\n" + String(msgC.prefix(40)), to: claudeFile)
+        let scan2 = await index.overview(period: .week, now: now, roots: roots)
+        assert(scan2?.totalRequests == 2 && scan2?.totalTokens == 180)
+        appendText(String(msgC.dropFirst(40)) + "\n", to: claudeFile)
+        let scan3 = await index.overview(period: .week, now: now, roots: roots)
+        assert(scan3?.totalRequests == 3 && scan3?.totalTokens == 190)
+        let rollout = codexDir.appendingPathComponent("rollout-1.jsonl")
+        appendText(codexRepeat + "\n", to: rollout)
+        let scan4 = await index.overview(period: .week, now: now, roots: roots)
+        assert(scan4?.totalRequests == 5)
+        try? (msgB + "\n").write(to: claudeFile, atomically: false, encoding: .utf8)
+        let scan5 = await index.overview(period: .week, now: now, roots: roots)
+        assert(scan5?.totalRequests == 4)
+        try? fm.removeItem(at: rollout)
+        let scan6 = await index.overview(period: .week, now: now, roots: roots)
+        assert(scan6?.totalRequests == 2 && scan6?.totalTokens == 180)
+
+        let linesFile = tmpHome.appendingPathComponent("lines.jsonl")
+        try? "short\nmiddle\npartial".write(to: linesFile, atomically: false, encoding: .utf8)
+        var seenLines: [String] = []
+        let linesEnd = LocalUsageIndex.readLines(path: linesFile.path, from: 0) { seenLines.append(String(decoding: $0, as: UTF8.self)) }
+        assert(seenLines == ["short", "middle"] && linesEnd == 13)
+        var resumedLines: [String] = []
+        _ = LocalUsageIndex.readLines(path: linesFile.path, from: 6) { resumedLines.append(String(decoding: $0, as: UTF8.self)) }
+        assert(resumedLines == ["middle"])
+        let hugeFile = tmpHome.appendingPathComponent("huge.jsonl")
+        try? (String(repeating: "x", count: 9 << 20) + "\nnext\n").write(to: hugeFile, atomically: false, encoding: .utf8)
+        var keptLengths: [Int] = []
+        _ = LocalUsageIndex.readLines(path: hugeFile.path, from: 0) { keptLengths.append($0.count) }
+        assert(keptLengths == [9 << 20, 4])
+        var droppedLengths: [Int] = []
+        let hugeEnd = LocalUsageIndex.readLines(path: hugeFile.path, from: 0, keepLongLine: { _ in false }) { droppedLengths.append($0.count) }
+        assert(droppedLengths == [4] && hugeEnd == UInt64((9 << 20) + 6))
+        var cappedLengths: [Int] = []
+        _ = LocalUsageIndex.readLines(path: hugeFile.path, from: 0, maxLineBytes: 1 << 20) { cappedLengths.append($0.count) }
+        assert(cappedLengths == [4])
+
+        let personal = DirectAccountRecord(provider: .codex, email: "dev@example.com", accountID: "acct-personal")
+        let team = DirectAccountRecord(provider: .codex, email: "dev@example.com", accountID: "acct-team")
+        assert(!directAccountMatches(existing: personal, incoming: team))
+        assert(directAccountMatches(existing: personal, incoming: DirectAccountRecord(provider: .codex, email: "renamed@example.com", accountID: "acct-personal")))
+        let ompOld = DirectAccountRecord(provider: .claude, email: "claude · 1a2b", accountID: "key:1a2b3c4d", importSource: "omp:7")
+        let ompRotated = DirectAccountRecord(provider: .claude, email: "claude · 9f8e", accountID: "key:9f8e7d6c", importSource: "omp:7")
+        assert(directAccountMatches(existing: ompOld, incoming: ompRotated))
+        assert(!directAccountMatches(existing: ompOld, incoming: DirectAccountRecord(provider: .claude, email: "claude · 5555", accountID: "key:55555555", importSource: "omp:8")))
+        let legacyOMP = DirectAccountRecord(provider: .claude, email: "claude · 1a2b", accountID: "key:1a2b3c4d", note: "Imported from OMP", importSource: legacyImportSource(note: "Imported from OMP"))
+        assert(legacyOMP.importSource == "omp" && directAccountMatches(existing: legacyOMP, incoming: ompRotated))
+        assert(legacyImportSource(note: "Imported from Codex CLI") == "codex-cli" && legacyImportSource(note: "Work account") == nil)
+        let orgA = DirectAccountRecord(provider: .claude, email: "dev@example.com", organizationID: "org-a")
+        let orgB = DirectAccountRecord(provider: .claude, email: "dev@example.com", organizationID: "org-b")
+        assert(!directAccountMatches(existing: orgA, incoming: orgB))
+        assert(directAccountMatches(existing: orgA, incoming: DirectAccountRecord(provider: .claude, email: "dev@example.com", importSource: "claude-cli")))
+
+        let staleTokens = DirectOAuthTokens(accessToken: "a1", refreshToken: "r1", expiresAt: now.addingTimeInterval(60))
+        let freshTokens = DirectOAuthTokens(accessToken: "a2", refreshToken: "r2", expiresAt: now.addingTimeInterval(3_600))
+        assert(DirectProviderService.sharedTokenDecision(current: staleTokens, isShared: true, latest: freshTokens, forceRefresh: false, now: now) == .adopt(freshTokens))
+        assert(DirectProviderService.sharedTokenDecision(current: staleTokens, isShared: true, latest: staleTokens, forceRefresh: false, now: now) == .useCurrent)
+        assert(DirectProviderService.sharedTokenDecision(current: staleTokens, isShared: true, latest: staleTokens, forceRefresh: true, now: now) == .expired)
+        assert(DirectProviderService.sharedTokenDecision(current: staleTokens, isShared: true, latest: nil, forceRefresh: false, now: now.addingTimeInterval(120)) == .expired)
+        assert(DirectProviderService.sharedTokenDecision(current: staleTokens, isShared: false, latest: nil, forceRefresh: true, now: now) == .refreshSelf)
+
+        let jwtBody = base64URLEncode(Data(#"{"exp":1796600000}"#.utf8))
+        assert(jwtExpiry("header.\(jwtBody).sig") == Date(timeIntervalSince1970: 1_796_600_000))
+        assert(joinServerURL(URL(string: "https://lb.example.com/cpa")!, "/api/rpc/get_core_status")?.absoluteString == "https://lb.example.com/cpa/api/rpc/get_core_status")
+        assert(joinServerURL(URL(string: "http://127.0.0.1:2455")!, "/api/dashboard/overview?timeframe=1d")?.absoluteString == "http://127.0.0.1:2455/api/dashboard/overview?timeframe=1d")
+        assert(buildPercentEncodedQuery([("refresh_token", "ab+c/d=e&f g")]) == "refresh_token=ab%2Bc%2Fd%3De%26f%20g")
+
+        let weeklyLow = QuotaWindow(label: "Weekly", remaining: 20, reset: now.addingTimeInterval(3 * 86_400), duration: 604_800)
+        let alertBefore = lowQuotaAlertKeys(accountID: "acct", windows: [QuotaWindow(label: "5h", remaining: 80, reset: now.addingTimeInterval(3_600), duration: 18_000), weeklyLow])
+        let alertAfter = lowQuotaAlertKeys(accountID: "acct", windows: [QuotaWindow(label: "5h", remaining: 95, reset: now.addingTimeInterval(5 * 3_600), duration: 18_000), weeklyLow])
+        assert(alertBefore != nil && alertBefore?.low == alertAfter?.low && alertBefore?.remaining == 20)
+
+        for raw in ["2026-12-11T14:59:59Z", "2026-12-11T14:59:59.943648+00:00", "2026-12-11T23:59:59.5-05:00", "2024-02-29T00:00:00Z", "1999-12-31T23:59:59.123Z"] {
+            let expected = ISO8601DateFormatter.fractional.date(from: raw) ?? ISO8601DateFormatter.standard.date(from: raw)
+            let fast = parseInternetDateTime(raw)
+            assert(expected != nil && fast != nil && abs(fast!.timeIntervalSince(expected!)) < 0.001)
+        }
+        assert(parseInternetDateTime("2026-12-11T14:59:59+0900") == parseInternetDateTime("2026-12-11T14:59:59+09:00"))
+        assert(parseInternetDateTime("2023-02-29T00:00:00Z") == nil && parseInternetDateTime("2026-12-11 14:59:59Z") == nil)
 
         print("PoolBarTests passed")
     }
