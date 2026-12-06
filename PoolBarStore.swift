@@ -566,28 +566,95 @@ final class PoolBarStore: ObservableObject {
         var overviews: [UsageOverview] = []
         var healthMap: [String: SourceHealth] = [:]
 
-        // 1. Direct Accounts
+        // 1. Direct Accounts & 2. Server Sources in parallel
+        let directSnapshot = directAccounts
+        let enabledServers = serverSources.filter(\.enabled)
+
+        enum ServerResult: Sendable {
+            case success(PoolServerSourceConfig, ServerSourceSnapshot)
+            case totp(PoolServerSourceConfig)
+            case failure(PoolServerSourceConfig, String)
+        }
+
+        // Launch Direct quota fetch concurrently with Server fetches
+        let service = self.directService
+        let directTask: Task<[(String, Result<(AccountQuota, String?, String?), Error>)], Never> = Task {
+            guard !directSnapshot.isEmpty, needDirectQuotas else { return [] }
+            var fetched: [(String, Result<(AccountQuota, String?, String?), Error>)] = []
+            await withTaskGroup(of: (String, Result<(AccountQuota, String?, String?), Error>).self) { group in
+                for record in directSnapshot where !record.disabled {
+                    group.addTask {
+                        do {
+                            let res = try await service.fetchQuota(for: record)
+                            return (record.id, .success(res))
+                        } catch {
+                            return (record.id, .failure(error))
+                        }
+                    }
+                }
+                for await item in group { fetched.append(item) }
+            }
+            return fetched
+        }
+
+        // Prepare server clients on MainActor, then fetch all servers concurrently
+        enum ServerJob {
+            case cpa(PoolServerSourceConfig, EasyCLIProxyAPIClient)
+            case codexLB(PoolServerSourceConfig, CodexLBClient)
+            case failed(PoolServerSourceConfig, String)
+        }
+        let serverJobs: [ServerJob] = enabledServers.compactMap { server in
+            do {
+                switch server.kind {
+                case .easyCLIProxyAPI:
+                    return .cpa(server, try cpaClient(for: server))
+                case .codexLB:
+                    return .codexLB(server, try codexLBClient(for: server))
+                case .direct:
+                    return nil
+                }
+            } catch {
+                return .failed(server, error.localizedDescription)
+            }
+        }
+
+        let serverResults: [ServerResult] = await withTaskGroup(of: ServerResult.self) { group in
+            for job in serverJobs {
+                group.addTask {
+                    switch job {
+                    case .cpa(let server, let client):
+                        do {
+                            let snap = try await client.fetchSnapshot(period: period, includeQuotas: needCPAQuotas)
+                            return .success(server, snap)
+                        } catch {
+                            return .failure(server, error.localizedDescription)
+                        }
+                    case .codexLB(let server, let client):
+                        do {
+                            let snap = try await client.fetchSnapshot(period: period)
+                            return .success(server, snap)
+                        } catch SourceError.totpRequired {
+                            return .totp(server)
+                        } catch {
+                            return .failure(server, error.localizedDescription)
+                        }
+                    case .failed(let server, let msg):
+                        return .failure(server, msg)
+                    }
+                }
+            }
+            var out: [ServerResult] = []
+            for await r in group { out.append(r) }
+            return out
+        }
+
+        let fetchedDirect = await directTask.value
+
         if !directAccounts.isEmpty {
-            let directSnapshot = directAccounts
             var directOKCount = 0
             var directLastErr: String? = nil
 
             if needDirectQuotas {
-                let service = self.directService
-                var fetchedDirect: [(String, Result<(AccountQuota, String?, String?), Error>)] = []
-                await withTaskGroup(of: (String, Result<(AccountQuota, String?, String?), Error>).self) { group in
-                    for record in directSnapshot where !record.disabled {
-                        group.addTask {
-                            do {
-                                let res = try await service.fetchQuota(for: record)
-                                return (record.id, .success(res))
-                            } catch {
-                                return (record.id, .failure(error))
-                            }
-                        }
-                    }
-                    for await item in group { fetchedDirect.append(item) }
-                }
                 for (recID, result) in fetchedDirect {
                     let fullID = "direct:\(recID)"
                     switch result {
@@ -627,42 +694,24 @@ final class PoolBarStore: ObservableObject {
             )
         }
 
-        // 2. Server Sources (EasyCLIProxyAPI & codex-lb) in parallel
-        let enabledServers = serverSources.filter(\.enabled)
         if !enabledServers.isEmpty {
-            enum ServerResult {
-                case success(PoolServerSourceConfig, ServerSourceSnapshot)
-                case failure(PoolServerSourceConfig, String)
-            }
-            var serverResults: [ServerResult] = []
-            for server in enabledServers {
-                do {
-                    switch server.kind {
-                    case .easyCLIProxyAPI:
-                        let client = try cpaClient(for: server)
-                        let snap = try await client.fetchSnapshot(period: period, includeQuotas: needCPAQuotas)
-                        serverResults.append(.success(server, snap))
-                    case .codexLB:
-                        let client = try codexLBClient(for: server)
-                        let snap = try await client.fetchSnapshot(period: period)
-                        if pendingTotpSource?.id == server.id { pendingTotpSource = nil }
-                        serverResults.append(.success(server, snap))
-                    case .direct:
-                        break
-                    }
-                } catch SourceError.totpRequired {
-                    pendingTotpSource = server
-                    serverResults.append(.failure(server, "2FA TOTP code required"))
-                } catch {
-                    serverResults.append(.failure(server, error.localizedDescription))
-                }
-            }
             if needCPAQuotas && enabledServers.contains(where: { $0.kind == .easyCLIProxyAPI }) {
                 lastCPAQuotaFetch = Date()
             }
-            for result in serverResults {
+            // Preserve configured server order
+            let orderedResults = enabledServers.compactMap { srv in
+                serverResults.first {
+                    switch $0 {
+                    case .success(let s, _), .totp(let s), .failure(let s, _): return s.id == srv.id
+                    }
+                }
+            }
+            for result in orderedResults {
                 switch result {
                 case .success(let server, let snap):
+                    if server.kind == .codexLB && pendingTotpSource?.id == server.id {
+                        pendingTotpSource = nil
+                    }
                     mergedAccounts.append(contentsOf: snap.accounts)
                     for (id, q) in snap.quotas {
                         mergedQuotas[id] = q
@@ -674,8 +723,15 @@ final class PoolBarStore: ObservableObject {
                         sourceID: server.id, name: server.name, kind: server.kind,
                         ok: true, summary: snap.statusSummary, error: nil
                     )
+                case .totp(let server):
+                    pendingTotpSource = server
+                    let existing = accounts.filter { $0.sourceID == server.id }
+                    mergedAccounts.append(contentsOf: existing)
+                    healthMap[server.id] = SourceHealth(
+                        sourceID: server.id, name: server.name, kind: server.kind,
+                        ok: false, summary: server.name, error: "2FA TOTP code required"
+                    )
                 case .failure(let server, let msg):
-                    // Keep last known accounts for this server dimmed instead of vanishing
                     let existing = accounts.filter { $0.sourceID == server.id }
                     mergedAccounts.append(contentsOf: existing)
                     healthMap[server.id] = SourceHealth(

@@ -245,8 +245,8 @@ final class DirectProviderService: @unchecked Sendable {
 
     init() {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 30
+        cfg.timeoutIntervalForRequest = 8
+        cfg.timeoutIntervalForResource = 12
         cfg.httpMaximumConnectionsPerHost = 6
         self.session = URLSession(configuration: cfg)
     }

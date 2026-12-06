@@ -813,6 +813,150 @@ private func renderStatusBarImage(
     return img
 }
 
+// MARK: - Instant Hover Tooltip for Truncated Account Text inside NSMenu
+
+@MainActor
+private final class CardHoverTooltip {
+    static let shared = CardHoverTooltip()
+    private var panel: NSPanel?
+    private weak var ownerView: NSView?
+
+    func show(primary: String, secondary: String?, anchorView: NSView) {
+        ownerView = anchorView
+        guard let window = anchorView.window else { return }
+
+        let content = NSView()
+        content.wantsLayer = true
+        content.layer?.cornerRadius = 7
+        content.layer?.borderWidth = 1
+        let isDark = (NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+        content.layer?.backgroundColor = (isDark
+            ? NSColor(calibratedRed: 0.13, green: 0.14, blue: 0.16, alpha: 0.97)
+            : NSColor(calibratedRed: 0.98, green: 0.98, blue: 0.99, alpha: 0.98)).cgColor
+        content.layer?.borderColor = (isDark
+            ? NSColor.white.withAlphaComponent(0.18)
+            : NSColor.black.withAlphaComponent(0.14)).cgColor
+
+        var rows: [NSView] = [makeLabel(primary, size: 12, weight: .semibold, color: isDark ? .white : .black)]
+        if let secondary, !secondary.isEmpty, secondary != primary {
+            rows.append(makeLabel(secondary, size: 10.5, color: isDark ? NSColor(white: 1, alpha: 0.72) : NSColor(white: 0, alpha: 0.62)))
+        }
+        for case let lbl as NSTextField in rows {
+            lbl.lineBreakMode = .byClipping
+            lbl.maximumNumberOfLines = 1
+        }
+        let stack = NSStackView(views: rows)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 9),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -9),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -6),
+        ])
+        content.layoutSubtreeIfNeeded()
+        let fit = stack.fittingSize
+        let size = NSSize(width: ceil(fit.width) + 18, height: ceil(fit.height) + 12)
+
+        let rectInWin = anchorView.convert(anchorView.bounds, to: nil)
+        let screenRect = window.convertToScreen(rectInWin)
+        var origin = NSPoint(x: screenRect.minX - 4, y: screenRect.maxY + 6)
+        if let screen = window.screen ?? NSScreen.main {
+            let vf = screen.visibleFrame
+            origin.x = max(vf.minX + 6, min(origin.x, vf.maxX - size.width - 6))
+            if origin.y + size.height > vf.maxY - 6 {
+                origin.y = screenRect.minY - size.height - 6
+            }
+        }
+
+        let p: NSPanel
+        if let existing = panel {
+            p = existing
+        } else {
+            p = NSPanel(
+                contentRect: NSRect(origin: origin, size: size),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = true
+            p.ignoresMouseEvents = true
+            p.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
+            p.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
+            panel = p
+        }
+        p.contentView = content
+        p.setFrame(NSRect(origin: origin, size: size), display: true)
+        p.orderFront(nil)
+    }
+
+    func hide(for view: NSView? = nil) {
+        if let view, ownerView !== view { return }
+        ownerView = nil
+        panel?.orderOut(nil)
+    }
+}
+
+private final class HoverIdentityView: NSView {
+    private let fullTitle: String
+    private let fullSubtitle: String?
+    private let titleLabel: NSTextField
+    private let subtitleLabel: NSTextField
+    private var area: NSTrackingArea?
+
+    init(
+        content: NSView,
+        titleLabel: NSTextField,
+        subtitleLabel: NSTextField,
+        fullTitle: String,
+        fullSubtitle: String?
+    ) {
+        self.titleLabel = titleLabel
+        self.subtitleLabel = subtitleLabel
+        self.fullTitle = fullTitle
+        self.fullSubtitle = fullSubtitle
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor),
+            content.topAnchor.constraint(equalTo: topAnchor),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    override func updateTrackingAreas() {
+        if let area { removeTrackingArea(area) }
+        area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        if let area { addTrackingArea(area) }
+        super.updateTrackingAreas()
+    }
+
+    private func isTruncated(_ label: NSTextField) -> Bool {
+        guard !label.stringValue.isEmpty else { return false }
+        let fullW = label.attributedStringValue.size().width
+        return fullW > label.bounds.width + 1
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if isTruncated(titleLabel) || isTruncated(subtitleLabel) {
+            CardHoverTooltip.shared.show(primary: fullTitle, secondary: fullSubtitle, anchorView: self)
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        CardHoverTooltip.shared.hide(for: self)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
 // MARK: - Popover Account Card & Usage Panel
 
 private final class PoolAccountCardView: NSView {
@@ -868,9 +1012,11 @@ private final class PoolAccountCardView: NSView {
         let icon = ProviderIconView(kind: account.providerKind, size: 18)
         let title = makeLabel(account.displayName, size: 13, weight: .semibold)
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        title.toolTip = account.displayName
         let planName = accountQuota?.plan ?? account.plan
         let subtitle = makeLabel(account.detailSubtitle, size: 11, color: VisualStyle.textMuted)
         subtitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        subtitle.toolTip = account.detailSubtitle
 
         let subtitleRow: NSView
         if let planName {
@@ -882,9 +1028,16 @@ private final class PoolAccountCardView: NSView {
         } else {
             subtitleRow = subtitle
         }
-        let identity = NSStackView(views: [title, subtitleRow])
-        identity.orientation = .vertical; identity.alignment = .leading; identity.spacing = 3
-        identity.translatesAutoresizingMaskIntoConstraints = false
+        let identityStack = NSStackView(views: [title, subtitleRow])
+        identityStack.orientation = .vertical; identityStack.alignment = .leading; identityStack.spacing = 3
+        identityStack.translatesAutoresizingMaskIntoConstraints = false
+        let identity = HoverIdentityView(
+            content: identityStack,
+            titleLabel: title,
+            subtitleLabel: subtitle,
+            fullTitle: account.displayName,
+            fullSubtitle: account.detailSubtitle
+        )
 
         var topViews: [NSView] = [icon, identity]
 
@@ -1488,6 +1641,37 @@ private final class StackedPanelView: NSView {
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
 }
 
+private final class MenuContentContainerView: NSView {
+    private var currentContent: NSView
+
+    init(content: NSView) {
+        self.currentContent = content
+        super.init(frame: content.frame)
+        attach(content)
+    }
+
+    func replaceContent(with newContent: NSView) {
+        currentContent.removeFromSuperview()
+        currentContent = newContent
+        frame.size = newContent.frame.size
+        attach(newContent)
+    }
+
+    private func attach(_ view: NSView) {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(view)
+        NSLayoutConstraint.activate([
+            view.leadingAnchor.constraint(equalTo: leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: trailingAnchor),
+            view.topAnchor.constraint(equalTo: topAnchor),
+            view.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        layoutSubtreeIfNeeded()
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
 // MARK: - App Delegate & Menu Controller
 
 @MainActor
@@ -1524,7 +1708,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
 
         store.objectWillChange
-            .debounce(for: .milliseconds(40), scheduler: RunLoop.main)
+            .debounce(for: .milliseconds(40), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
                 self.applyTheme()
@@ -1532,7 +1716,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 self.updateStatusItem()
                 self.evaluateAlerts()
                 self.handlePendingTotpIfNeeded()
-                if self.trackingMenu { self.rebuildMenu() }
+                if self.trackingMenu { self.updateVisibleMenuInPlace() }
             }
             .store(in: &cancellables)
 
@@ -1732,6 +1916,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     func menuDidClose(_ menu: NSMenu) {
         trackingMenu = false
         prioritizedProvider = nil
+        CardHoverTooltip.shared.hide()
         if let m = rightClickMonitor { NSEvent.removeMonitor(m); rightClickMonitor = nil }
     }
 
@@ -1953,8 +2138,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         return lines.joined(separator: "\n")
     }
 
-    private func rebuildMenu() {
-        menu.removeAllItems()
+    private func buildStackedPanels() -> StackedPanelView {
         let prefs = store.preferences
         let all = store.visibleAccounts
 
@@ -2043,8 +2227,26 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 periodAction: #selector(cycleUsagePeriodAction)
             ))
         }
+        return StackedPanelView(panels: panels)
+    }
+
+    private func updateVisibleMenuInPlace() {
+        CardHoverTooltip.shared.hide()
+        if let container = menu.items.first?.view as? MenuContentContainerView {
+            container.replaceContent(with: buildStackedPanels())
+            menu.update()
+        } else {
+            rebuildMenu()
+        }
+    }
+
+    private func rebuildMenu() {
+        CardHoverTooltip.shared.hide()
+        menu.removeAllItems()
+        let all = store.visibleAccounts
+
         let mainItem = NSMenuItem()
-        mainItem.view = StackedPanelView(panels: panels)
+        mainItem.view = MenuContentContainerView(content: buildStackedPanels())
         menu.addItem(mainItem)
         menu.addItem(.separator())
         if let totpServer = store.pendingTotpSource {
@@ -2236,7 +2438,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         } else {
             selectedProviderFilter = providers.first
         }
-        if trackingMenu { rebuildMenu() }
+        if trackingMenu { updateVisibleMenuInPlace() }
     }
 
     @objc private func cycleSourceFilter() {
@@ -2247,7 +2449,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         } else {
             selectedSourceFilter = sources.first
         }
-        if trackingMenu { rebuildMenu() }
+        if trackingMenu { updateVisibleMenuInPlace() }
     }
 
     @objc private func promptPendingTotpAction(_ sender: NSMenuItem) {
