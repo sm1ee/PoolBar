@@ -204,6 +204,8 @@ func legacyImportSource(note: String?) -> String? {
     case "Imported from Qwen CLI": return "qwen-cli"
     case "Imported from OpenCode": return "opencode"
     case "Imported from OMP": return "omp"
+    case "Imported from Hermes": return "hermes"
+    case "Imported from Pi": return "pi"
     default: return nil
     }
 }

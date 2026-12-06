@@ -868,6 +868,12 @@ final class DirectProviderService: @unchecked Sendable {
         let importedOMPDevin = ompAccounts.contains { $0.record.provider == .devin }
         imported.append(contentsOf: ompAccounts)
 
+        // 8b. Hermes (~/.hermes/auth.json & ~/.hermes/profiles/*/auth.json — providers & credential_pool)
+        imported.append(contentsOf: importHermesAccounts(home: home, seenKeyIDs: &seenKeyIDs))
+
+        // 8c. Pi (~/.pi/agent/auth.json or ~/.pi/auth.json)
+        imported.append(contentsOf: importPiAccounts(home: home, seenKeyIDs: &seenKeyIDs))
+
         // 9. Z.ai / ZCode (~/.zcode/v2/credentials.json plaintext fallback, ~/.agents/.glm.env, or GLM_API_KEY / ZAI_API_KEY)
         var zcodeKey: String? = nil
         var zcodeNote = "Imported from Z.ai / ZCode"
@@ -1071,6 +1077,157 @@ final class DirectProviderService: @unchecked Sendable {
             }
         }
 
+        return imported
+    }
+
+    private func importHermesAccounts(home: URL, seenKeyIDs: inout Set<String>) -> [(record: DirectAccountRecord, tokens: DirectOAuthTokens)] {
+        let fm = FileManager.default
+        let hermesRoot = home.appendingPathComponent(".hermes")
+        guard fm.fileExists(atPath: hermesRoot.path) else { return [] }
+
+        var authFiles: [(profile: String, url: URL)] = []
+        let mainAuth = hermesRoot.appendingPathComponent("auth.json")
+        if fm.fileExists(atPath: mainAuth.path) {
+            authFiles.append(("default", mainAuth))
+        }
+        let profilesDir = hermesRoot.appendingPathComponent("profiles")
+        if let children = try? fm.contentsOfDirectory(at: profilesDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+            for dir in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let authURL = dir.appendingPathComponent("auth.json")
+                if fm.fileExists(atPath: authURL.path) {
+                    authFiles.append((dir.lastPathComponent, authURL))
+                }
+            }
+        }
+
+        let supported: Set<String> = ["openai-codex", "codex", "anthropic", "claude", "opencode-go", "opencode_go", "copilot", "github-copilot", "openrouter", "deepseek"]
+        var imported: [(record: DirectAccountRecord, tokens: DirectOAuthTokens)] = []
+        var seenStableIDs: Set<String> = []
+
+        func ingest(rawProvider: String, token: String, refresh: String?, idToken: String?, expires: Date?, emailHint: String?, accountIDHint: String?, sourceTag: String, profile: String) {
+            let lower = rawProvider.lowercased()
+            guard supported.contains(lower), !token.isEmpty else { return }
+            let provider = ProviderKind(rawProvider: lower)
+            let fp = shortSHA256Hex(token, length: 8)
+            let keyID = "key:\(fp)"
+            let tokens = DirectOAuthTokens(
+                accessToken: token,
+                refreshToken: refresh,
+                idToken: idToken,
+                expiresAt: expires,
+                clientID: provider == .claude ? Self.claudeClientID : (provider == .codex ? Self.codexClientID : nil)
+            )
+            let (codexEmail, codexAID, codexPlan) = provider == .codex ? extractCodexIdentity(from: tokens) : (nil, nil, nil)
+            let stableID = accountIDHint ?? codexAID
+            if let stableID, !stableID.isEmpty {
+                guard seenStableIDs.insert("\(provider.rawIdentifier):\(stableID.lowercased())").inserted else { return }
+            }
+            guard seenKeyIDs.insert("\(provider.rawIdentifier):\(keyID)").inserted else { return }
+
+            let payload = idToken.flatMap(decodeJWTPayload) ?? decodeJWTPayload(token)
+            let label: String = {
+                if let e = codexEmail ?? (payload?["email"] as? String), !e.isEmpty { return e }
+                if let e = emailHint, !e.isEmpty, e.contains("@") { return e }
+                if lower.contains("opencode-go") || lower.contains("opencode_go") { return "opencode-go · \(fp.prefix(4))" }
+                return "\(provider.rawIdentifier) · \(fp.prefix(4))"
+            }()
+            let note = profile == "default" ? "Imported from Hermes" : "Imported from Hermes (\(profile))"
+            let plan = lower.contains("opencode-go") ? "Go" : codexPlan
+            let record = DirectAccountRecord(
+                provider: provider,
+                email: label,
+                accountID: stableID ?? keyID,
+                note: note,
+                cachedPlan: plan,
+                importSource: sourceTag
+            )
+            imported.append((record, tokens))
+        }
+
+        for (profile, url) in authFiles {
+            guard let data = try? Data(contentsOf: url),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+
+            if let providers = json["providers"] as? [String: Any] {
+                for (rawKey, rawVal) in providers.sorted(by: { $0.key < $1.key }) {
+                    guard let entry = rawVal as? [String: Any] else { continue }
+                    let tokObj = (entry["tokens"] as? [String: Any]) ?? entry
+                    guard let token = ((tokObj["access_token"] ?? tokObj["accessToken"] ?? tokObj["access"] ?? tokObj["key"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !token.isEmpty else { continue }
+                    let refresh = (tokObj["refresh_token"] ?? tokObj["refreshToken"] ?? tokObj["refresh"]) as? String
+                    let idToken = (tokObj["id_token"] ?? tokObj["idToken"]) as? String
+                    let expires = quotaDate(tokObj["expires_at"] ?? tokObj["expiresAt"] ?? tokObj["expires"]) ?? jwtExpiry(token)
+                    let aid = (tokObj["account_id"] ?? tokObj["accountId"]) as? String
+                    let emailHint = (entry["email"] ?? entry["label"]) as? String
+                    ingest(rawProvider: rawKey, token: token, refresh: refresh, idToken: idToken, expires: expires, emailHint: emailHint, accountIDHint: aid, sourceTag: "hermes:\(profile):\(rawKey)", profile: profile)
+                }
+            }
+
+            if let pool = json["credential_pool"] as? [String: Any] {
+                for (rawKey, rawList) in pool.sorted(by: { $0.key < $1.key }) {
+                    guard let items = rawList as? [[String: Any]] else { continue }
+                    for (idx, item) in items.enumerated() {
+                        guard let token = ((item["access_token"] ?? item["accessToken"] ?? item["key"] ?? item["api_key"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !token.isEmpty else { continue }
+                        let refresh = (item["refresh_token"] ?? item["refreshToken"]) as? String
+                        let idToken = (item["id_token"] ?? item["idToken"]) as? String
+                        let expires = quotaDate(item["expires_at"] ?? item["expiresAt"]) ?? jwtExpiry(token)
+                        let aid = (item["account_id"] ?? item["accountId"]) as? String
+                        let itemID = (item["id"] as? String) ?? "\(idx)"
+                        let emailHint = (item["email"] ?? item["label"]) as? String
+                        ingest(rawProvider: rawKey, token: token, refresh: refresh, idToken: idToken, expires: expires, emailHint: emailHint, accountIDHint: aid, sourceTag: "hermes:\(profile):\(rawKey):\(itemID)", profile: profile)
+                    }
+                }
+            }
+        }
+        return imported
+    }
+
+    private func importPiAccounts(home: URL, seenKeyIDs: inout Set<String>) -> [(record: DirectAccountRecord, tokens: DirectOAuthTokens)] {
+        let supported: Set<String> = ["anthropic", "claude", "openai-codex", "codex", "opencode-go", "opencode_go", "github-copilot", "copilot", "openrouter", "deepseek"]
+        var imported: [(record: DirectAccountRecord, tokens: DirectOAuthTokens)] = []
+        for rel in [".pi/agent/auth.json", ".pi/auth.json"] {
+            let path = home.appendingPathComponent(rel)
+            guard let data = try? Data(contentsOf: path),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+            for (rawKey, rawVal) in json.sorted(by: { $0.key < $1.key }) {
+                let lower = rawKey.lowercased()
+                guard supported.contains(lower), let entry = rawVal as? [String: Any] else { continue }
+                guard let token = ((entry["access"] ?? entry["access_token"] ?? entry["key"] ?? entry["apiKey"]) as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                      !token.isEmpty else { continue }
+                let provider = ProviderKind(rawProvider: lower)
+                let fp = shortSHA256Hex(token, length: 8)
+                let keyID = "key:\(fp)"
+                guard seenKeyIDs.insert("\(provider.rawIdentifier):\(keyID)").inserted else { continue }
+                let refresh = (entry["refresh"] ?? entry["refresh_token"]) as? String
+                let expires = quotaDate(entry["expires"] ?? entry["expires_at"]) ?? jwtExpiry(token)
+                let tokens = DirectOAuthTokens(
+                    accessToken: token,
+                    refreshToken: refresh,
+                    idToken: nil,
+                    expiresAt: expires,
+                    clientID: provider == .claude ? Self.claudeClientID : (provider == .codex ? Self.codexClientID : nil)
+                )
+                let (codexEmail, codexAID, codexPlan) = provider == .codex ? extractCodexIdentity(from: tokens) : (nil, nil, nil)
+                let payload = decodeJWTPayload(token)
+                let label = (entry["email"] as? String)
+                    ?? codexEmail
+                    ?? (payload?["email"] as? String)
+                    ?? (lower.contains("opencode-go") ? "opencode-go · \(fp.prefix(4))" : "\(provider.rawIdentifier) · \(fp.prefix(4))")
+                let plan = lower.contains("opencode-go") ? "Go" : codexPlan
+                let record = DirectAccountRecord(
+                    provider: provider,
+                    email: label,
+                    accountID: codexAID ?? keyID,
+                    note: "Imported from Pi",
+                    cachedPlan: plan,
+                    importSource: "pi:\(lower)"
+                )
+                imported.append((record, tokens))
+            }
+            break
+        }
         return imported
     }
 
@@ -1375,6 +1532,8 @@ final class DirectProviderService: @unchecked Sendable {
         guard let source else { return "the local CLI" }
         if source.hasPrefix("opencode") { return "OpenCode" }
         if source.hasPrefix("omp") { return "OMP" }
+        if source.hasPrefix("hermes") { return "Hermes" }
+        if source.hasPrefix("pi") { return "Pi" }
         switch source {
         case "codex-cli": return "Codex CLI"
         case "claude-cli": return "Claude Code"

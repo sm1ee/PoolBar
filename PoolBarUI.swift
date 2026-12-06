@@ -1062,7 +1062,8 @@ private final class PoolAccountCardView: NSView {
             fullSubtitle: account.detailSubtitle
         )
 
-        var topViews: [NSView] = [icon, identity]
+        identity.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        var topViews: [NSView] = [icon, identity, NSView.spacer()]
 
         if account.securityWorkAuthorized {
             let shield = NSImageView()
@@ -2874,8 +2875,8 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     self.showMessage(
                         "Local CLI Import",
                         count > 0
-                            ? "Imported \(count) local account(s) from CLI & OMP."
-                            : "No local Codex, Claude, Copilot, Gemini, OMP, OpenCode, Devin, Z.ai, Kimi, or Qwen credentials were found."
+                            ? "Imported \(count) local account(s) from CLI, OMP, Hermes & Pi."
+                            : "No local Codex, Claude, Copilot, Gemini, OMP, Hermes, Pi, OpenCode, Devin, Z.ai, Kimi, or Qwen credentials were found."
                     )
                 },
                 onImportLegacyServers: { [weak self] in

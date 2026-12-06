@@ -65,7 +65,7 @@ Download the latest universal (`arm64` + `x86_64`) disk image from [GitHub Relea
   <img src="assets/settings-sources.png" alt="PoolBar Settings — Sources tab" width="580">
 </p>
 
-- **1-Click `Auto-Detect` & `Import CLI`** — automatically discovers local logins from **Codex CLI**, **Claude Code**, **OMP (`~/.omp/agent/agent.db`)**, **OpenCode**, **Devin CLI**, **GitHub Copilot**, **Gemini CLI**, **Kimi**, **Qwen**, and **Z.ai**, imports existing server URLs from `CLIProxyAPI-Statusbar` / `codex-lb-statusbar`, and scans local loopback ports (`:9317`, `:2455`, `:8000`) for running servers.
+- **1-Click `Auto-Detect` & `Import CLI`** — automatically discovers local logins from **Codex CLI**, **Claude Code**, **OMP (`~/.omp/agent/agent.db`)**, **Hermes (`~/.hermes/auth.json` + profiles)**, **Pi (`~/.pi/agent/auth.json`)**, **OpenCode**, **Devin CLI**, **GitHub Copilot**, **Gemini CLI**, **Kimi**, **Qwen**, and **Z.ai**, imports existing server URLs from `CLIProxyAPI-Statusbar` / `codex-lb-statusbar`, and scans local loopback ports (`:9317`, `:2455`, `:8000`) for running servers.
 - **URL Auto-Probe** — paste any `EasyCLIProxyAPI` or `codex-lb` URL (including subpath proxies like `https://host/cpa`) and PoolBar detects the server type, version, and auth mode (`Admin`, `Guest`, or `2FA TOTP`) with automatic session re-login.
 - **Live Popover Controls** — cycle routing priority/policy (`Normal`, `Burn first` / `Priority +1`, `Preserve` / `Priority -1`), pause/resume accounts, toggle `codex-lb` limit warm-up, reset cooldowns, redeem banked reset credits directly from the card footer (`↺ 1 full`, `↺ 1 fable`, `↺ 2 resets`), and switch usage periods (`24h` / `7d` / `30d`) in place without closing the menu.
 
@@ -73,7 +73,7 @@ Download the latest universal (`arm64` + `x86_64`) disk image from [GitHub Relea
 
 ## Background Usage Scanner & Live Outage Monitor
 
-- **Incremental Local CLI & OMP Usage Scanner** — runs completely off the main refresh path using file-offset cursors across Claude Code (`~/.claude/projects`, `~/.claude-*`, `~/.config/claude*`, `CLAUDE_CONFIG_DIR`), Codex CLI (`~/.codex*/sessions`, `CODEX_HOME`), and OMP (`~/.omp/agent/agent.db` `client_usage`), deduplicating resumed sessions and updating in ~0.3s after initial indexing.
+- **Incremental Local CLI, OMP & Hermes Usage Scanner** — runs completely off the main refresh path using file-offset cursors across Claude Code (`~/.claude/projects`, `~/.claude-*`, `~/.config/claude*`, `CLAUDE_CONFIG_DIR`), Codex CLI (`~/.codex*/sessions`, `CODEX_HOME`), OMP (`~/.omp/agent/agent.db` `client_usage`), and Hermes (`~/.hermes/state.db` + profiles `sessions`), deduplicating resumed sessions and updating in ~0.3s after initial indexing.
 - **Live Service Outage Monitor** — checks `status.claude.com`, `status.openai.com`, and `githubstatus.com` in the background and surfaces clickable incident banners in the popover plus native macOS notifications.
 - **Global Shortcut & Alerts** — press `⌥⌘P` from anywhere (no Accessibility permission required) to toggle PoolBar; get native notifications for low quota (`<30%` / `<10%`), expiring reset credits, and provider incidents.
 
@@ -82,7 +82,7 @@ Download the latest universal (`arm64` + `x86_64`) disk image from [GitHub Relea
 ## Security & Privacy
 
 - **Zero Keychain Prompt Spam Across Updates** — PoolBar stores its own OAuth tokens and dashboard passwords locally in `~/Library/Application Support/PoolBar/credentials.json` with strict user-only permissions (`0600`, directory `0700`), migrating any legacy Keychain entries automatically once so ad-hoc signed updates never trigger repeated macOS Keychain prompts.
-- **Never Rotates Other CLIs' Tokens** — credentials imported from Codex CLI, Claude Code, OpenCode, OMP, or Kimi are treated as shared read-only tokens and re-synced from their source files instead of rotating single-use refresh tokens behind the original CLI's back.
+- **Never Rotates Other CLIs' Tokens** — credentials imported from Codex CLI, Claude Code, OpenCode, OMP, Hermes, Pi, or Kimi are treated as shared read-only tokens and re-synced from their source files instead of rotating single-use refresh tokens behind the original CLI's back.
 - **No Other-App Keychain Access** — local CLI import reads only standard user-owned config/session files and never queries other applications' Keychain items.
 - **Direct Network Only** — PoolBar communicates strictly with the providers, official status pages, and servers you configure, plus GitHub Releases for app update checks.
 

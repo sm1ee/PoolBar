@@ -278,6 +278,67 @@ enum LocalUsageScanner {
         }
         return out
     }
+
+    /// Reads Hermes (`~/.hermes/state.db` and `~/.hermes/profiles/*/state.db`) `sessions` rows recorded since `cutoff`.
+    static func scanHermesSessions(home: URL, since cutoff: Date) -> [LocalTokenRecord] {
+        let fm = FileManager.default
+        let hermesRoot = home.appendingPathComponent(".hermes")
+        guard fm.fileExists(atPath: hermesRoot.path) else { return [] }
+
+        var dbURLs: [URL] = []
+        let mainDB = hermesRoot.appendingPathComponent("state.db")
+        if fm.fileExists(atPath: mainDB.path) { dbURLs.append(mainDB) }
+        let profilesDir = hermesRoot.appendingPathComponent("profiles")
+        if let children = try? fm.contentsOfDirectory(at: profilesDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for dir in children {
+                let db = dir.appendingPathComponent("state.db")
+                if fm.fileExists(atPath: db.path) { dbURLs.append(db) }
+            }
+        }
+
+        var out: [LocalTokenRecord] = []
+        let cutoffSec = cutoff.timeIntervalSince1970
+        let sql = """
+            SELECT started_at, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, actual_cost_usd, estimated_cost_usd
+            FROM sessions
+            WHERE started_at >= ? AND (COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) > 0
+            ORDER BY started_at ASC
+            """
+        for dbURL in dbURLs {
+            var db: OpaquePointer?
+            guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+                if let db { sqlite3_close(db) }
+                continue
+            }
+            defer { sqlite3_close(db) }
+            sqlite3_busy_timeout(db, 1000)
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { continue }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_double(stmt, 1, cutoffSec)
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let ts = sqlite3_column_double(stmt, 0)
+                let model = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? "hermes"
+                let inTok = Int(sqlite3_column_int64(stmt, 2))
+                let outTok = Int(sqlite3_column_int64(stmt, 3))
+                let cacheRead = Int(sqlite3_column_int64(stmt, 4))
+                let cacheWrite = Int(sqlite3_column_int64(stmt, 5))
+                let actualCost = sqlite3_column_type(stmt, 6) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 6)
+                let estCost = sqlite3_column_type(stmt, 7) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 7)
+                guard inTok + outTok + cacheRead + cacheWrite > 0 else { continue }
+                out.append(LocalTokenRecord(
+                    timestamp: Date(timeIntervalSince1970: ts),
+                    model: model,
+                    inputTokens: inTok,
+                    outputTokens: outTok,
+                    cacheReadTokens: cacheRead,
+                    cacheWriteTokens: cacheWrite,
+                    explicitCostUSD: actualCost ?? estCost
+                ))
+            }
+        }
+        return out
+    }
 }
 
 private struct LooseInt: Decodable {
@@ -465,7 +526,8 @@ final class LocalUsageIndex: @unchecked Sendable {
             loose.append(contentsOf: entry.unkeyed.filter { $0.time >= cutoffTime })
         }
         let omp = roots.ompHome.map { LocalUsageScanner.scanOMPClientUsage(home: $0, since: cutoff) } ?? []
-        return summarize(Array(best.values) + loose, extra: omp)
+        let hermes = roots.ompHome.map { LocalUsageScanner.scanHermesSessions(home: $0, since: cutoff) } ?? []
+        return summarize(Array(best.values) + loose, extra: omp + hermes)
     }
 
     private func summarize(_ records: [StoredRecord], extra: [LocalTokenRecord]) -> UsageOverview? {
