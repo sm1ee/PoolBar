@@ -13,7 +13,7 @@ private enum VisualStyle {
     static let contentWidth: CGFloat = menuWidth - horizontalInset * 2
     static let cardPadding: CGFloat = 12
     static let cardRadius: CGFloat = 10
-    static let accountCardHeight: CGFloat = 158
+    static let accountCardHeight: CGFloat = 138
     static let usageCardHeight: CGFloat = 132
 
     static let green = NSColor(srgbRed: 0.16, green: 0.78, blue: 0.36, alpha: 1)
@@ -984,7 +984,7 @@ private final class HoverIdentityView: NSView {
 
 private final class PoolAccountCardView: NSView {
     static let baseHeight: CGFloat = VisualStyle.accountCardHeight
-    static let extraRowHeight: CGFloat = 38
+    static let extraRowHeight: CGFloat = 36
     let cardHeight: CGFloat
     private let accountId: String
     private let contextMenuProvider: (String) -> Void
@@ -1126,12 +1126,16 @@ private final class PoolAccountCardView: NSView {
             header.orientation = .horizontal; header.translatesAutoresizingMaskIntoConstraints = false
             let track = QuotaTrack(percent: percent, expected: pace?.expected)
             let resetLabel = reset.map { $0 > Date() ? "Resets in \(shortDuration($0.timeIntervalSinceNow))" : "Reset due" }
-            let detail = makeLabel(resetLabel ?? note ?? "", size: 10, color: VisualStyle.textMuted)
-            let isEmptyPace = pace?.text == "Empty until reset"
-            let paceLabel = makeLabel(pace?.text ?? "", size: 10, color: isEmptyPace ? VisualStyle.red : VisualStyle.textMuted)
-            let col = NSStackView(views: [header, track, detail, paceLabel])
+            let outSoon: String? = {
+                guard let paceText = pace?.text, paceText.hasPrefix("Runs out in ") else { return nil }
+                return "Out in " + paceText.dropFirst("Runs out in ".count)
+            }()
+            let detailText = [resetLabel ?? note, outSoon].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+            let detail = makeLabel(detailText, size: 10, color: outSoon != nil ? VisualStyle.amber : VisualStyle.textMuted)
+            let col = NSStackView(views: [header, track, detail])
             col.orientation = .vertical; col.alignment = .leading; col.spacing = 2
             col.translatesAutoresizingMaskIntoConstraints = false
+            if let paceText = pace?.text { col.toolTip = paceText }
             NSLayoutConstraint.activate([
                 header.widthAnchor.constraint(equalTo: col.widthAnchor),
                 track.widthAnchor.constraint(equalTo: col.widthAnchor),
@@ -1240,7 +1244,7 @@ private final class PoolAccountCardView: NSView {
             topRow.topAnchor.constraint(equalTo: topAnchor, constant: pad),
             quotaStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
             quotaStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
-            quotaStack.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 14),
+            quotaStack.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 10),
             divider.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
             divider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
             divider.heightAnchor.constraint(equalToConstant: 1),
@@ -2836,15 +2840,15 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let hint: String
         switch provider {
         case .zcode:
-            hint = "Enter your Z.ai / BigModel GLM Coding Plan API key (saved in Keychain).\nTip: Auto-Detect also reads ~/.agents/.glm.env and GLM_API_KEY / ZAI_API_KEY."
+            hint = "Enter your Z.ai / BigModel GLM Coding Plan API key (saved locally, 0600).\nTip: Auto-Detect also reads ~/.agents/.glm.env and GLM_API_KEY / ZAI_API_KEY."
         case .devin:
-            hint = "Enter your Devin / Cognition API key (saved in Keychain).\nTip: Auto-Detect & Import CLI automatically sync Devin quotas from OMP (~/.omp/agent/agent.db) and Devin CLI."
+            hint = "Enter your Devin / Cognition API key (saved locally, 0600).\nTip: Auto-Detect & Import CLI automatically sync Devin quotas from OMP (~/.omp/agent/agent.db) and Devin CLI."
         case .opencode:
-            hint = "Enter your OpenCode Go API key (saved in Keychain).\nTip: Auto-Detect & Import CLI automatically import OpenCode Go keys from ~/.local/share/opencode/auth.json and OMP (~/.omp/agent/agent.db)."
+            hint = "Enter your OpenCode Go API key (saved locally, 0600).\nTip: Auto-Detect & Import CLI automatically import OpenCode Go keys from ~/.local/share/opencode/auth.json and OMP (~/.omp/agent/agent.db)."
         case .openrouter:
-            hint = "Enter your OpenRouter API key (saved in Keychain).\nTip: Auto-Detect also imports OpenRouter from OpenCode and OMP."
+            hint = "Enter your OpenRouter API key (saved locally, 0600).\nTip: Auto-Detect also imports OpenRouter from OpenCode and OMP."
         case .deepseek:
-            hint = "Enter your DeepSeek API key (saved in Keychain).\nTip: Auto-Detect also imports DeepSeek from OMP."
+            hint = "Enter your DeepSeek API key (saved locally, 0600).\nTip: Auto-Detect also imports DeepSeek from OMP."
         default:
             hint = "Enter an API key or OAuth token for \(provider.displayName)."
         }
@@ -2853,7 +2857,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         guard !trimmed.isEmpty else { return }
         let (record, tokens) = store.directService.makeTokenAccount(provider: provider, token: trimmed, label: nil)
         store.upsertDirectAccount(record, tokens: tokens)
-        showMessage("Connected \(provider.displayName)", "Saved \(record.email) to Keychain and refreshing quota.")
+        showMessage("Connected \(provider.displayName)", "Saved \(record.email) and refreshing quota.")
     }
 
     // MARK: - Settings & Dialog Helpers

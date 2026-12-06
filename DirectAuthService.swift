@@ -4,26 +4,44 @@ import Foundation
 import Security
 import SQLite3
 
-// MARK: - Keychain Storage
+// MARK: - Local Credential Storage (0600 file with one-time legacy Keychain migration)
 
 enum PoolBarKeychain {
     private static let service = "io.smlee.poolbar"
+    private static let lock = NSLock()
+    private static var cache: [String: String]?
+    private static var checkedLegacyKeys: Set<String> = []
 
-    static func save(_ value: String, account: String) {
-        let data = Data(value.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        SecItemDelete(query as CFDictionary)
-        var add = query
-        add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(add as CFDictionary, nil)
+    static var storeURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("PoolBar", isDirectory: true).appendingPathComponent("credentials.json")
     }
 
-    static func read(account: String) -> String? {
+    private static func loadStoreLocked() -> [String: String] {
+        if let cache { return cache }
+        var loaded: [String: String] = [:]
+        if let data = try? Data(contentsOf: storeURL),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            loaded = decoded
+        }
+        cache = loaded
+        return loaded
+    }
+
+    private static func persistStoreLocked(_ store: [String: String]) {
+        cache = store
+        let url = storeURL
+        let dir = url.deletingLastPathComponent()
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        _ = dir.path.withCString { chmod($0, 0o700) }
+        guard let data = try? JSONEncoder().encode(store) else { return }
+        try? data.write(to: url, options: .atomic)
+        _ = url.path.withCString { chmod($0, 0o600) }
+    }
+
+    private static func readLegacyKeychain(account: String) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -38,13 +56,52 @@ enum PoolBarKeychain {
         return value
     }
 
-    static func delete(account: String) {
+    private static func deleteLegacyKeychain(account: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
         SecItemDelete(query as CFDictionary)
+    }
+
+    static func save(_ value: String, account: String) {
+        lock.withLock {
+            var store = loadStoreLocked()
+            store[account] = value
+            checkedLegacyKeys.insert(account)
+            persistStoreLocked(store)
+        }
+    }
+
+    /// Reads from the local 0600 credential file only (never touches macOS Keychain).
+    static func readFileOnly(account: String) -> String? {
+        lock.withLock { loadStoreLocked()[account] }
+    }
+
+    static func read(account: String) -> String? {
+        let (cached, shouldCheckLegacy) = lock.withLock { () -> (String?, Bool) in
+            let store = loadStoreLocked()
+            if let existing = store[account] { return (existing, false) }
+            let needLegacy = checkedLegacyKeys.insert(account).inserted
+            return (nil, needLegacy)
+        }
+        if let cached { return cached }
+        guard shouldCheckLegacy else { return nil }
+        guard let legacy = readLegacyKeychain(account: account) else { return nil }
+        save(legacy, account: account)
+        deleteLegacyKeychain(account: account)
+        return legacy
+    }
+
+    static func delete(account: String) {
+        lock.withLock {
+            var store = loadStoreLocked()
+            store.removeValue(forKey: account)
+            checkedLegacyKeys.insert(account)
+            persistStoreLocked(store)
+        }
+        deleteLegacyKeychain(account: account)
     }
 
     static func saveJSON<T: Encodable>(_ object: T, account: String) {
@@ -55,6 +112,12 @@ enum PoolBarKeychain {
 
     static func readJSON<T: Decodable>(_ type: T.Type, account: String) -> T? {
         guard let string = read(account: account),
+              let data = string.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    static func readFileOnlyJSON<T: Decodable>(_ type: T.Type, account: String) -> T? {
+        guard let string = readFileOnly(account: account),
               let data = string.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(type, from: data)
     }
@@ -1000,7 +1063,7 @@ final class DirectProviderService: @unchecked Sendable {
                         email: label,
                         accountID: accountKey,
                         note: "Synced from OMP",
-                        cachedPlan: "OMP"
+                        cachedPlan: "Devin"
                     )
                     let tokens = DirectOAuthTokens(accessToken: "omp-usage-sync")
                     imported.append((record, tokens))
@@ -1098,7 +1161,7 @@ final class DirectProviderService: @unchecked Sendable {
             return (order[a.label.lowercased()] ?? 10) < (order[b.label.lowercased()] ?? 10)
         }
         let syncedText: String? = latestRecorded.map { "OMP · \(shortDuration(max(0, now.timeIntervalSince($0)))) ago" }
-        return AccountQuota(windows: windows, plan: "OMP", balance: syncedText)
+        return AccountQuota(windows: windows, plan: "Devin", balance: syncedText)
     }
 
     func makeTokenAccount(provider: ProviderKind, token: String, label: String?) -> (record: DirectAccountRecord, tokens: DirectOAuthTokens) {
@@ -1259,7 +1322,22 @@ final class DirectProviderService: @unchecked Sendable {
     }
 
     func validTokens(for record: DirectAccountRecord, forceRefresh: Bool = false) async throws -> DirectOAuthTokens {
-        guard let current = loadTokens(for: record.id) else { throw DirectAuthError.missingTokens }
+        let current: DirectOAuthTokens
+        if let fileTokens = PoolBarKeychain.readFileOnlyJSON(DirectOAuthTokens.self, account: Self.tokenKey(for: record.id)) {
+            current = fileTokens
+        } else if record.provider == .devin && record.note?.contains("OMP") == true {
+            let syncTokens = DirectOAuthTokens(accessToken: "omp-usage-sync")
+            saveTokens(syncTokens, for: record.id)
+            current = syncTokens
+        } else if record.importSource != nil,
+                  let reimported = importLocalCLIAccounts().first(where: { directAccountMatches(existing: record, incoming: $0.record) })?.tokens {
+            saveTokens(reimported, for: record.id)
+            current = reimported
+        } else if let migrated = loadTokens(for: record.id) {
+            current = migrated
+        } else {
+            throw DirectAuthError.missingTokens
+        }
         let needsRefresh = forceRefresh || (current.expiresAt.map { $0.timeIntervalSinceNow < 300 } ?? false)
         guard needsRefresh else { return current }
         let shared = sharedLocalCredential(for: record, current: current)
