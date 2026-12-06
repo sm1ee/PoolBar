@@ -5,6 +5,7 @@ import Foundation
 enum SourceError: LocalizedError {
     case invalidURL
     case loginRequired(String)
+    case authFailed(String)
     case totpRequired
     case server(Int, String)
     case invalidResponse(String)
@@ -12,7 +13,8 @@ enum SourceError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidURL: return "Invalid server URL."
-        case .loginRequired(let name): return "\(name): login required."
+        case .loginRequired(let name): return "\(name): password required (click Edit)."
+        case .authFailed(let detail): return detail
         case .totpRequired: return "TOTP code required."
         case .server(let code, let message): return "HTTP \(code): \(message)"
         case .invalidResponse(let message): return message
@@ -117,7 +119,8 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         guard let pw, !pw.isEmpty else { throw SourceError.loginRequired(config.name) }
         let resp = try await send(path: "/api/auth/login", method: "POST", body: ["password": pw, "remember": true])
         guard (resp as? [String: Any])?["ok"] as? Bool == true else {
-            throw SourceError.loginRequired(config.name)
+            let errMsg = ((resp as? [String: Any])?["error"] as? String) ?? "Invalid password"
+            throw SourceError.authFailed(errMsg)
         }
         lock.withLock { authenticated = true; cachedVersion = version }
         return version
@@ -613,20 +616,29 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("webui", forHTTPHeaderField: "X-ECPA-Client")
         if let body {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         let (data, resp) = try await session.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 401 || code == 403 {
+        let parsed = try? JSONSerialization.jsonObject(with: data)
+        let serverError = ((parsed as? [String: Any])?["error"] as? String)
+            ?? ((parsed as? [String: Any])?["message"] as? String)
+            ?? ((parsed as? [String: Any])?["detail"] as? String)
+        if code == 401 {
             resetAuth()
+            if path == "/api/auth/login" {
+                throw SourceError.authFailed(serverError ?? "Invalid password")
+            }
             throw SourceError.loginRequired(config.name)
         }
         guard (200..<300).contains(code) else {
-            throw SourceError.server(code, String((String(data: data, encoding: .utf8) ?? "").prefix(160)))
+            let fallback = String((String(data: data, encoding: .utf8) ?? "").prefix(160))
+            throw SourceError.server(code, serverError ?? (fallback.isEmpty ? "Request failed" : fallback))
         }
-        return try JSONSerialization.jsonObject(with: data)
+        return parsed ?? NSNull()
     }
 }
 
@@ -1042,10 +1054,17 @@ final class CodexLBClient: @unchecked Sendable {
         }
         if code == 401 {
             resetAuth()
+            let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let detail = (parsed?["detail"] as? String) ?? (parsed?["error"] as? String) ?? (parsed?["message"] as? String)
+            if path.contains("/login") || path.contains("/totp/") {
+                throw SourceError.authFailed(detail ?? "Invalid credentials")
+            }
             throw SourceError.loginRequired(config.name)
         }
         guard (200..<300).contains(code) else {
-            throw SourceError.server(code, String((String(data: data, encoding: .utf8) ?? "").prefix(160)))
+            let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let detail = (parsed?["detail"] as? String) ?? (parsed?["error"] as? String) ?? (parsed?["message"] as? String)
+            throw SourceError.server(code, detail ?? String((String(data: data, encoding: .utf8) ?? "").prefix(160)))
         }
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw SourceError.invalidResponse("Expected JSON object")

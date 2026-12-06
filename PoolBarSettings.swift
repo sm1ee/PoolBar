@@ -36,6 +36,7 @@ struct PoolBarSettingsView: View {
     @State private var editRole = "admin"
     @State private var editPassword = ""
     @State private var editError: String?
+    @State private var savingServerID: String?
     @State private var serverTestStatus: [String: (ok: Bool, text: String)] = [:]
     @State private var testingServerIDs: Set<String> = []
 
@@ -373,13 +374,23 @@ struct PoolBarSettingsView: View {
                         }
                     }
                     Text(server.baseURL).font(.caption2).foregroundStyle(.secondary)
-                    if let test = serverTestStatus[server.id] {
+                    if testingServerIDs.contains(server.id) {
+                        HStack(spacing: 4) {
+                            ProgressView().controlSize(.mini)
+                            Text("Testing connection…").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    } else if savingServerID == server.id {
+                        HStack(spacing: 4) {
+                            ProgressView().controlSize(.mini)
+                            Text("Signing in…").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    } else if let test = serverTestStatus[server.id] {
                         Text(test.text)
                             .font(.caption2)
-                            .foregroundStyle(test.ok ? .green : .orange)
+                            .foregroundStyle(test.ok ? .green : .red)
                             .lineLimit(2)
                     } else if let err = health?.error {
-                        Text(err).font(.caption2).foregroundStyle(.orange).lineLimit(1)
+                        Text(err).font(.caption2).foregroundStyle(.orange).lineLimit(2)
                     }
                 }
                 Spacer()
@@ -453,30 +464,24 @@ struct PoolBarSettingsView: View {
                     }
                     HStack {
                         Text("Password:").font(.caption).frame(width: 68, alignment: .trailing)
-                        SecureField("Leave blank to keep saved password", text: $editPassword).controlSize(.small)
+                        SecureField("Leave blank to keep saved password", text: $editPassword)
+                            .controlSize(.small)
+                            .onSubmit { saveEditedServer(server) }
                     }
                     if let editError {
                         Text(editError).font(.caption2).foregroundStyle(.red)
                     }
                     HStack {
+                        if savingServerID == server.id {
+                            ProgressView().controlSize(.small)
+                            Text("Verifying login…").font(.caption2).foregroundStyle(.secondary)
+                        }
                         Spacer()
-                        Button("Save Changes") {
-                            guard let normalized = normalizeServerURL(editURL) else {
-                                editError = "Please enter a valid http(s) URL."
-                                return
-                            }
-                            var updated = server
-                            let trimmedName = editName.trimmingCharacters(in: .whitespacesAndNewlines)
-                            updated.name = trimmedName.isEmpty ? server.kind.displayName : trimmedName
-                            updated.baseURL = normalized
-                            updated.loginRole = editRole
-                            store.updateServerSource(updated, newPassword: editPassword.isEmpty ? nil : editPassword)
-                            serverTestStatus.removeValue(forKey: server.id)
-                            editingServerID = nil
-                            editPassword = ""
-                            editError = nil
+                        Button(savingServerID == server.id ? "Signing in…" : "Save & Connect") {
+                            saveEditedServer(server)
                         }
                         .controlSize(.small)
+                        .disabled(savingServerID == server.id)
                     }
                 }
                 .padding(.top, 2)
@@ -517,23 +522,62 @@ struct PoolBarSettingsView: View {
         }
     }
 
+    private func saveEditedServer(_ server: PoolServerSourceConfig) {
+        guard let normalized = normalizeServerURL(editURL) else {
+            editError = "Please enter a valid http(s) URL."
+            return
+        }
+        var updated = server
+        let trimmedName = editName.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.name = trimmedName.isEmpty ? server.kind.displayName : trimmedName
+        updated.baseURL = normalized
+        updated.loginRole = editRole
+        let newPw = editPassword.isEmpty ? nil : editPassword
+
+        savingServerID = server.id
+        editError = nil
+        serverTestStatus.removeValue(forKey: server.id)
+        Task {
+            defer { savingServerID = nil }
+            do {
+                let res = try await store.saveAndVerifyServerSource(updated, newPassword: newPw)
+                serverTestStatus[server.id] = (true, "✓ Connected: \(res.summary)")
+                editingServerID = nil
+                editPassword = ""
+                editError = nil
+            } catch SourceError.totpRequired {
+                store.pendingTotpSource = updated
+                serverTestStatus[server.id] = (false, "2FA TOTP required — click Enter 2FA.")
+                editingServerID = nil
+                editPassword = ""
+            } catch {
+                let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+                let msg = "✗ \(error.localizedDescription) (\(stamp))"
+                editError = msg
+                serverTestStatus[server.id] = (false, msg)
+            }
+        }
+    }
+
     private func testExistingServer(_ server: PoolServerSourceConfig) {
         testingServerIDs.insert(server.id)
+        serverTestStatus.removeValue(forKey: server.id)
         let pw = (editingServerID == server.id && !editPassword.isEmpty) ? editPassword : nil
         let url = (editingServerID == server.id && !editURL.isEmpty) ? editURL : server.baseURL
         let role = (editingServerID == server.id) ? editRole : (server.loginRole ?? "admin")
         Task {
             defer { testingServerIDs.remove(server.id) }
+            let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
             do {
                 let res = try await store.testServerConnection(
                     kind: server.kind, rawURL: url, password: pw, loginRole: role, existingSourceID: server.id
                 )
-                serverTestStatus[server.id] = (true, res.summary)
+                serverTestStatus[server.id] = (true, "✓ \(res.summary) (\(stamp))")
             } catch SourceError.totpRequired {
                 serverTestStatus[server.id] = (false, "2FA TOTP required — click Enter 2FA.")
                 store.pendingTotpSource = server
             } catch {
-                serverTestStatus[server.id] = (false, error.localizedDescription)
+                serverTestStatus[server.id] = (false, "✗ \(error.localizedDescription) (\(stamp))")
             }
         }
     }

@@ -182,6 +182,7 @@ final class PoolBarStore: ObservableObject {
     private var lastLocalUsageScan: (period: UsagePeriod, date: Date)?
     private var cachedLocalOverview: UsageOverview?
     private var refreshTask: Task<Void, Never>?
+    private var pendingRefreshForceQuotas: Bool?
 
     init() {
         self.preferences = Self.load(PoolPreferences.self, key: Self.prefsKey) ?? PoolPreferences()
@@ -406,6 +407,28 @@ final class PoolBarStore: ObservableObject {
         Task { await refresh(forceQuotas: true) }
     }
 
+    func saveAndVerifyServerSource(_ updated: PoolServerSourceConfig, newPassword: String?) async throws -> ServerConnectionTestResult {
+        guard let idx = serverSources.firstIndex(where: { $0.id == updated.id }) else {
+            throw SourceError.invalidResponse("Server not found.")
+        }
+        serverSources[idx] = updated
+        cpaClients.removeValue(forKey: updated.id)?.invalidate()
+        codexLBClients.removeValue(forKey: updated.id)?.invalidate()
+        if let newPassword, !newPassword.isEmpty {
+            let key = updated.kind == .easyCLIProxyAPI ? EasyCLIProxyAPIClient.passwordKey(for: updated.id) : CodexLBClient.passwordKey(for: updated.id)
+            PoolBarKeychain.save(newPassword, account: key)
+        }
+        let result = try await testServerConnection(
+            kind: updated.kind,
+            rawURL: updated.baseURL,
+            password: newPassword,
+            loginRole: updated.loginRole ?? "admin",
+            existingSourceID: updated.id
+        )
+        Task { await refresh(forceQuotas: true) }
+        return result
+    }
+
     func removeServerSource(id: String) {
         cpaClients.removeValue(forKey: id)?.invalidate()
         codexLBClients.removeValue(forKey: id)?.invalidate()
@@ -518,9 +541,18 @@ final class PoolBarStore: ObservableObject {
     // MARK: - Refresh Pipeline
 
     func refresh(forceQuotas: Bool = false) async {
-        guard !refreshing else { return }
+        if refreshing {
+            pendingRefreshForceQuotas = (pendingRefreshForceQuotas ?? false) || forceQuotas
+            return
+        }
         refreshing = true
-        defer { refreshing = false }
+        defer {
+            refreshing = false
+            if let queuedForce = pendingRefreshForceQuotas {
+                pendingRefreshForceQuotas = nil
+                Task { await self.refresh(forceQuotas: queuedForce) }
+            }
+        }
 
         let now = Date()
         let needDirectQuotas = forceQuotas || lastDirectQuotaFetch == nil || now.timeIntervalSince(lastDirectQuotaFetch!) >= 300
