@@ -1,10 +1,34 @@
-# PoolBar
+<p align="center">
+  <img src="assets/icon.png" width="76" alt="PoolBar app icon" />
+</p>
 
-A lightweight, native macOS menu bar app for monitoring and managing all your AI coding subscriptions, quota pace, local CLI spend, service outages, and reset credits in one place — whether you sign in **directly**, import from **local CLIs & OMP**, or pool accounts through **EasyCLIProxyAPI** and **codex-lb**.
+<h1 align="center">PoolBar</h1>
+
+<p align="center">
+  <strong>Unified native macOS menu bar app for AI coding quotas, pace, local spend, outages, and reset credits</strong><br/>
+  Direct OAuth · Local CLIs (Claude, Codex, OMP, Hermes, Pi, OpenCode, Devin) · EasyCLIProxyAPI (CLIProxyAPI) · codex-lb
+</p>
+
+<p align="center">
+  <a href="https://github.com/sm1ee/PoolBar/releases/latest"><img src="https://img.shields.io/github/v/release/sm1ee/PoolBar?style=flat-square&label=release&color=d4a017&labelColor=1c1c1c" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/lang-Swift-orange?style=flat-square&logo=swift" alt="Swift" />
+  <a href="https://github.com/sm1ee/PoolBar/releases/latest"><img src="https://img.shields.io/badge/platform-macOS_13+-blue?style=flat-square&logo=apple" alt="macOS 13+" /></a>
+  <a href="https://github.com/sm1ee/homebrew-tap"><img src="https://img.shields.io/badge/homebrew-cask-fbb040?style=flat-square&logo=homebrew" alt="Homebrew Cask" /></a>
+</p>
+
+<p align="center">
+  <strong>English</strong> ·
+  <a href="docs/readme/README.ko.md">한국어</a> ·
+  <a href="docs/readme/README.ja.md">日本語</a> ·
+  <a href="docs/readme/README.zh-CN.md">简体中文</a> ·
+  <a href="docs/readme/README.es.md">Español</a>
+</p>
 
 <p align="center">
   <img src="assets/poolbar.png" alt="PoolBar menu bar strip and popover overview" width="430">
 </p>
+
+---
 
 ## Install
 
@@ -22,26 +46,40 @@ Download the latest universal (`arm64` + `x86_64`) disk image from [GitHub Relea
 
 ---
 
+## Load Balancer & Proxy Support (`EasyCLIProxyAPI` / `CLIProxyAPI` & `codex-lb`)
+
+PoolBar unifies standalone Direct accounts with pooled server backends — replacing separate [CLIProxyAPI-Statusbar](https://github.com/sm1ee/CLIProxyAPI-Statusbar) and [codex-lb-statusbar](https://github.com/sm1ee/codex-lb-statusbar) apps in one native menu bar:
+
+| Backend | Auto-Detection & Auth | Supported Account Controls & Features |
+| --- | --- | --- |
+| **EasyCLIProxyAPI** (`CLIProxyAPI`) | Auto-discovers `:9317` or probes any pasted URL (including subpath proxies like `https://host/cpa`); automatic session re-login | Multi-provider pooled quotas (Claude, Codex, Copilot, Antigravity, Gemini, Grok, Kimi, Qwen, Z.ai, quota plugins), routing priority cycling (`Normal`, `Priority +1`, `Priority -1`), pause/resume, cooldown resets (`Reset All Cooldowns`), Claude `cedar_ember` reset credits, server OAuth re-auth, and unified usage charts |
+| **[codex-lb](https://github.com/Soju06/codex-lb)** | Auto-discovers `:2455` / `:8000` or probes any pasted URL; supports **Admin**, **Guest**, and **2FA TOTP** with automatic session re-login | Pooled OpenAI/Codex `5h` & `Weekly` quotas, routing policy cycling (`Normal`, `Burn first`, `Preserve`), security-work verification badge, pause/resume, limit warm-up toggle, live rate-limit reset credit probing & redemption (`↺ N resets`), server OAuth re-auth, and usage overview |
+
+- **1-Click Migration**: `Import Existing` automatically migrates saved server URLs and roles from `CLIProxyAPI-Statusbar` and `codex-lb-statusbar`.
+- **Multiple Servers Side by Side**: Connect multiple `EasyCLIProxyAPI` and `codex-lb` instances simultaneously alongside Direct & local CLI accounts with automatic deduplication.
+
+---
+
 ## Supported Providers (13 Built-In)
 
 <p align="center">
   <img src="assets/providers-grid.png" alt="13 built-in providers with official vector icons" width="696">
 </p>
 
-| Provider | Direct Sign-In | Local CLI / OMP Auto-Import | Load Balancer | Tracked Quotas & Actions |
+| Provider | Direct Sign-In | Local CLI / Harness Auto-Import | Load Balancer | Tracked Quotas & Actions |
 | --- | --- | --- | --- | --- |
-| **Claude (Anthropic)** | Browser OAuth (PKCE) | Claude Code, OMP | EasyCLIProxyAPI | `Ultra` / `Max` / `Pro` / `Team` tiers, `5h`, `Weekly`, `Fable / Mythos`, direct `cedar_ember` reset credits (`1 full` / `1 fable`) |
-| **Codex / ChatGPT (OpenAI)** | Browser OAuth (PKCE) | `~/.codex/auth.json`, OMP | `codex-lb`, EasyCLIProxyAPI | `5h` / `Weekly` quotas, direct & server rate-limit reset credits (`N resets`), `Burn first` / `Preserve` routing, warmup toggle |
-| **OpenCode Go** | API Key | `~/.local/share/opencode/auth.json`, OMP | — | Live `5h` (rolling), `Weekly`, and `Monthly` limits via `/zen/go/v1/usage` with automatic billing-cycle deduplication |
+| **Claude (Anthropic)** | Browser OAuth (PKCE) | Claude Code, OMP, Hermes, Pi | EasyCLIProxyAPI | `Ultra` / `Max` / `Pro` / `Team` tiers, `5h`, `Weekly`, `Fable / Mythos`, direct `cedar_ember` reset credits (`1 full` / `1 fable`) |
+| **Codex / ChatGPT (OpenAI)** | Browser OAuth (PKCE) | `~/.codex/auth.json`, OMP, Hermes, Pi | `codex-lb`, EasyCLIProxyAPI | `5h` / `Weekly` quotas, direct & server rate-limit reset credits (`N resets`), `Burn first` / `Preserve` routing, warmup toggle |
+| **OpenCode Go** | API Key | `~/.local/share/opencode/auth.json`, OMP, Hermes, Pi | — | Live `5h` (rolling), `Weekly`, and `Monthly` limits via `/zen/go/v1/usage` with automatic billing-cycle deduplication |
 | **Devin (Cognition)** | API Key | OMP (`~/.omp/agent/agent.db`), Devin CLI | — | `Daily` / `Weekly` quotas & Flow/Prompt credits synced from OMP, or ACU consumption via Devin API |
-| **GitHub Copilot** | Device Flow | `~/.config/github-copilot/` | EasyCLIProxyAPI | `Premium`, `Chat`, and `Completions` quotas |
+| **GitHub Copilot** | Device Flow | `~/.config/github-copilot/`, Hermes, Pi | EasyCLIProxyAPI | `Premium`, `Chat`, and `Completions` quotas |
 | **Antigravity (`agy`) & Gemini** | EasyCLIProxyAPI / CLI | `~/.gemini/oauth_creds.json` | EasyCLIProxyAPI | `retrieveUserQuotaSummary` buckets & plugin quotas |
 | **Grok (xAI)** | Device Flow | — | EasyCLIProxyAPI | Billing & rolling quota windows |
 | **Kimi (Moonshot)** | Device Flow | `~/.kimi/` | EasyCLIProxyAPI | `5h`, `Weekly`, and `Monthly` quotas |
 | **Qwen** | — | `~/.qwen/` | EasyCLIProxyAPI | Quota tracking via CLI or EasyCLIProxyAPI |
 | **Z.ai / ZCode (GLM)** | API Key | `~/.agents/.glm.env`, env | EasyCLIProxyAPI | `5h`, `Weekly`, and `MCP Monthly` limits |
-| **OpenRouter** | API Key | OpenCode, OMP | — | Key credit limits, spend, and daily free-model requests |
-| **DeepSeek** | API Key | OMP | — | Live account balance (`USD` / `CNY`) |
+| **OpenRouter** | API Key | OpenCode, OMP, Hermes, Pi | — | Key credit limits, spend, and daily free-model requests |
+| **DeepSeek** | API Key | OMP, Hermes, Pi | — | Live account balance (`USD` / `CNY`) |
 
 ---
 
