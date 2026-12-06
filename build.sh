@@ -34,6 +34,7 @@ FRAMEWORKS=(
   -framework Carbon
   -framework UserNotifications
   -framework CryptoKit
+  -lsqlite3
 )
 
 rm -rf "$APP"

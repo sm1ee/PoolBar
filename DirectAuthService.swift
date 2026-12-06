@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import Security
+import SQLite3
 
 // MARK: - Keychain Storage
 
@@ -748,22 +749,36 @@ final class DirectProviderService: @unchecked Sendable {
         }
 
         // 7. OpenCode (~/.local/share/opencode/auth.json or ~/.config/opencode/auth.json)
+        var seenKeyIDs: Set<String> = []
         for rel in [".local/share/opencode/auth.json", ".config/opencode/auth.json"] {
             let path = home.appendingPathComponent(rel)
             guard let data = try? Data(contentsOf: path),
                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
-            for (rawKey, rawVal) in json {
+            for (rawKey, rawVal) in json.sorted(by: { $0.key < $1.key }) {
                 guard let entry = rawVal as? [String: Any] else { continue }
                 let token = ((entry["access"] ?? entry["access_token"] ?? entry["key"] ?? entry["apiKey"]) as? String)?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard let token, !token.isEmpty else { continue }
-                let provider = ProviderKind(rawProvider: rawKey)
+                let lowerKey = rawKey.lowercased()
+                guard ["opencode-go", "opencode_go", "openrouter", "deepseek", "claude", "anthropic", "codex", "openai", "openai-codex"].contains(lowerKey) else {
+                    continue
+                }
+                let provider = ProviderKind(rawProvider: lowerKey)
+                let fp = shortSHA256Hex(token, length: 8)
+                let keyID = "key:\(fp)"
+                guard seenKeyIDs.insert("\(provider.rawIdentifier):\(keyID)").inserted else { continue }
                 let refresh = (entry["refresh"] ?? entry["refresh_token"]) as? String
                 let expires = quotaDate(entry["expires"] ?? entry["expires_at"])
                 let payload = decodeJWTPayload(token)
+                let defaultLabel: String = {
+                    if lowerKey.contains("opencode-go") || lowerKey.contains("opencode_go") {
+                        return "opencode-go · \(fp.prefix(4))"
+                    }
+                    return "\(provider.rawIdentifier) · \(fp.prefix(4))"
+                }()
                 let email = (entry["email"] as? String)
                     ?? (payload?["email"] as? String)
-                    ?? "\(provider.rawIdentifier)-opencode"
+                    ?? defaultLabel
                 let tokens = DirectOAuthTokens(
                     accessToken: token,
                     refreshToken: refresh,
@@ -771,13 +786,25 @@ final class DirectProviderService: @unchecked Sendable {
                     expiresAt: expires,
                     clientID: provider == .claude ? Self.claudeClientID : (provider == .codex ? Self.codexClientID : nil)
                 )
-                let record = DirectAccountRecord(provider: provider, email: email, note: "Imported from OpenCode")
+                let plan = lowerKey.contains("opencode-go") ? "Go" : nil
+                let record = DirectAccountRecord(
+                    provider: provider,
+                    email: email,
+                    accountID: keyID,
+                    note: "Imported from OpenCode",
+                    cachedPlan: plan
+                )
                 imported.append((record, tokens))
             }
             break
         }
 
-        // 8. Z.ai / ZCode (~/.zcode/v2/credentials.json, ~/.agents/.glm.env, or GLM_API_KEY / ZAI_API_KEY)
+        // 8. OMP / Oh My Pi (~/.omp/agent/agent.db — active auth_credentials & Devin usage_history)
+        let ompAccounts = importOMPAccounts(home: home, seenKeyIDs: &seenKeyIDs)
+        let importedOMPDevin = ompAccounts.contains { $0.record.provider == .devin }
+        imported.append(contentsOf: ompAccounts)
+
+        // 9. Z.ai / ZCode (~/.zcode/v2/credentials.json plaintext fallback, ~/.agents/.glm.env, or GLM_API_KEY / ZAI_API_KEY)
         var zcodeKey: String? = nil
         var zcodeNote = "Imported from Z.ai / ZCode"
         for rel in [".zcode/v2/credentials.json", ".zcode/credentials.json"] {
@@ -814,46 +841,255 @@ final class DirectProviderService: @unchecked Sendable {
             }
         }
         if let zcodeKey {
+            let fp = shortSHA256Hex(zcodeKey, length: 8)
             let tokens = DirectOAuthTokens(accessToken: zcodeKey)
-            let record = DirectAccountRecord(provider: .zcode, email: "z.ai-coding-plan", note: zcodeNote)
+            let record = DirectAccountRecord(provider: .zcode, email: "z.ai-coding-plan", accountID: "key:\(fp)", note: zcodeNote)
             imported.append((record, tokens))
         }
 
-        // 9. Devin CLI (~/.local/share/devin/credentials.toml, ~/.config/devin/config.json, or DEVIN_API_KEY)
-        var devinToken: String? = nil
-        var devinNote = "Imported from Devin CLI"
-        let devinToml = home.appendingPathComponent(".local/share/devin/credentials.toml")
-        if let text = try? String(contentsOf: devinToml, encoding: .utf8) {
-            for line in text.components(separatedBy: .newlines) {
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.hasPrefix("#"), let eq = trimmed.firstIndex(of: "=") else { continue }
-                let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let v = String(trimmed[trimmed.index(after: eq)...])
-                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
-                if ["api_key", "token", "access_token", "session_token"].contains(k), !v.isEmpty {
-                    devinToken = v
-                    break
+        // 10. Devin CLI (~/.local/share/devin/credentials.toml, ~/.config/devin/config.json, or DEVIN_API_KEY)
+        if !importedOMPDevin {
+            var devinToken: String? = nil
+            var devinNote = "Imported from Devin CLI"
+            let devinToml = home.appendingPathComponent(".local/share/devin/credentials.toml")
+            if let text = try? String(contentsOf: devinToml, encoding: .utf8) {
+                for line in text.components(separatedBy: .newlines) {
+                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.hasPrefix("#"), let eq = trimmed.firstIndex(of: "=") else { continue }
+                    let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let v = String(trimmed[trimmed.index(after: eq)...])
+                        .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+                    if ["api_key", "windsurf_api_key", "token", "access_token", "session_token"].contains(k), !v.isEmpty {
+                        devinToken = v
+                        break
+                    }
                 }
             }
-        }
-        if devinToken == nil,
-           let data = try? Data(contentsOf: home.appendingPathComponent(".config/devin/config.json")),
-           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-           let k = (json["api_key"] ?? json["apiKey"] ?? json["token"] ?? json["access_token"]) as? String, !k.isEmpty {
-            devinToken = k
-        }
-        if devinToken == nil,
-           let k = ProcessInfo.processInfo.environment["DEVIN_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty {
-            devinToken = k
-            devinNote = "Imported from DEVIN_API_KEY"
-        }
-        if let devinToken {
-            let tokens = DirectOAuthTokens(accessToken: devinToken)
-            let record = DirectAccountRecord(provider: .devin, email: "devin-account", note: devinNote)
-            imported.append((record, tokens))
+            if devinToken == nil,
+               let data = try? Data(contentsOf: home.appendingPathComponent(".config/devin/config.json")),
+               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let k = (json["api_key"] ?? json["apiKey"] ?? json["windsurf_api_key"] ?? json["token"] ?? json["access_token"]) as? String, !k.isEmpty {
+                devinToken = k
+            }
+            if devinToken == nil,
+               let k = ProcessInfo.processInfo.environment["DEVIN_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty {
+                devinToken = k
+                devinNote = "Imported from DEVIN_API_KEY"
+            }
+            if let devinToken {
+                let fp = shortSHA256Hex(devinToken, length: 8)
+                let tokens = DirectOAuthTokens(accessToken: devinToken)
+                let record = DirectAccountRecord(provider: .devin, email: "devin-cli · \(fp.prefix(4))", accountID: "key:\(fp)", note: devinNote)
+                imported.append((record, tokens))
+            }
         }
 
         return imported
+    }
+
+    private func importOMPAccounts(home: URL, seenKeyIDs: inout Set<String>) -> [(record: DirectAccountRecord, tokens: DirectOAuthTokens)] {
+        let dbURL = home.appendingPathComponent(".omp/agent/agent.db")
+        guard FileManager.default.fileExists(atPath: dbURL.path) else { return [] }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return []
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 1000)
+
+        var imported: [(record: DirectAccountRecord, tokens: DirectOAuthTokens)] = []
+        var activeDevinCredCount = 0
+
+        let credSQL = "SELECT id, provider, credential_type, data FROM auth_credentials WHERE disabled_cause IS NULL ORDER BY id ASC"
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, credSQL, -1, &stmt, nil) == SQLITE_OK, let stmt {
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let provPtr = sqlite3_column_text(stmt, 1),
+                      let dataPtr = sqlite3_column_text(stmt, 3) else { continue }
+                let rawProvider = String(cString: provPtr).lowercased()
+                let rawJSON = String(cString: dataPtr)
+                guard let data = rawJSON.data(using: .utf8),
+                      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+
+                if rawProvider == "devin" {
+                    activeDevinCredCount += 1
+                    continue
+                }
+
+                guard ["opencode-go", "openrouter", "deepseek", "anthropic", "openai-codex"].contains(rawProvider) else {
+                    continue
+                }
+                let provider = ProviderKind(rawProvider: rawProvider)
+                let token = ((obj["key"] ?? obj["access"] ?? obj["access_token"]) as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let token, !token.isEmpty else { continue }
+                let fp = shortSHA256Hex(token, length: 8)
+                let keyID = "key:\(fp)"
+                guard seenKeyIDs.insert("\(provider.rawIdentifier):\(keyID)").inserted else { continue }
+
+                let refresh = (obj["refresh"] ?? obj["refresh_token"]) as? String
+                let expires = quotaDate(obj["expires"] ?? obj["expires_at"])
+                let payload = decodeJWTPayload(token)
+                let label: String = {
+                    if let email = (obj["email"] as? String) ?? (payload?["email"] as? String), !email.isEmpty {
+                        return email
+                    }
+                    if rawProvider == "opencode-go" { return "opencode-go · \(fp.prefix(4))" }
+                    return "\(provider.rawIdentifier) · \(fp.prefix(4))"
+                }()
+                let tokens = DirectOAuthTokens(
+                    accessToken: token,
+                    refreshToken: refresh,
+                    idToken: nil,
+                    expiresAt: expires,
+                    clientID: provider == .claude ? Self.claudeClientID : (provider == .codex ? Self.codexClientID : nil)
+                )
+                let accountID = (obj["accountId"] as? String) ?? keyID
+                let orgID = (obj["orgId"] as? String)?.lowercased()
+                let plan = rawProvider == "opencode-go" ? "Go" : nil
+                let record = DirectAccountRecord(
+                    provider: provider,
+                    email: label,
+                    accountID: accountID,
+                    organizationID: orgID,
+                    note: "Imported from OMP",
+                    cachedPlan: plan
+                )
+                imported.append((record, tokens))
+            }
+        }
+
+        // Import Devin accounts tracked in OMP usage_history (matched to active Devin credential count)
+        if activeDevinCredCount > 0 {
+            let devinSQL = """
+                SELECT account_key, MAX(email) AS email, MAX(recorded_at) AS latest_ts
+                FROM usage_history
+                WHERE provider = 'devin' AND account_key IS NOT NULL AND account_key != ''
+                GROUP BY account_key
+                ORDER BY latest_ts DESC
+                LIMIT ?
+                """
+            var dStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, devinSQL, -1, &dStmt, nil) == SQLITE_OK, let dStmt {
+                defer { sqlite3_finalize(dStmt) }
+                sqlite3_bind_int(dStmt, 1, Int32(activeDevinCredCount))
+                while sqlite3_step(dStmt) == SQLITE_ROW {
+                    guard let keyPtr = sqlite3_column_text(dStmt, 0) else { continue }
+                    let accountKey = String(cString: keyPtr)
+                    let emailCol = sqlite3_column_text(dStmt, 1).map { String(cString: $0) }
+                    let suffix: String = {
+                        if let range = accountKey.range(of: "secret:") {
+                            return String(accountKey[range.upperBound...].prefix(4))
+                        }
+                        return String(shortSHA256Hex(accountKey, length: 4))
+                    }()
+                    let label = (emailCol?.isEmpty == false) ? emailCol! : "devin · \(suffix)"
+                    let record = DirectAccountRecord(
+                        provider: .devin,
+                        email: label,
+                        accountID: accountKey,
+                        note: "Synced from OMP",
+                        cachedPlan: "OMP"
+                    )
+                    let tokens = DirectOAuthTokens(accessToken: "omp-usage-sync")
+                    imported.append((record, tokens))
+                }
+            }
+        }
+
+        return imported
+    }
+
+    func readOMPUsageQuota(provider: String, accountKey: String?, now: Date = Date()) -> AccountQuota? {
+        let dbURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".omp/agent/agent.db")
+        guard FileManager.default.fileExists(atPath: dbURL.path) else { return nil }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return nil
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 1000)
+
+        let targetKey: String? = {
+            if let accountKey, !accountKey.isEmpty, !accountKey.hasPrefix("key:") {
+                return accountKey
+            }
+            let latestKeySQL = "SELECT account_key FROM usage_history WHERE provider = ? ORDER BY recorded_at DESC LIMIT 1"
+            var kStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, latestKeySQL, -1, &kStmt, nil) == SQLITE_OK, let kStmt else { return nil }
+            defer { sqlite3_finalize(kStmt) }
+            sqlite3_bind_text(kStmt, 1, (provider as NSString).utf8String, -1, nil)
+            guard sqlite3_step(kStmt) == SQLITE_ROW, let ptr = sqlite3_column_text(kStmt, 0) else { return nil }
+            return String(cString: ptr)
+        }()
+        guard let targetKey, !targetKey.isEmpty else { return nil }
+
+        let sql = """
+            SELECT u.label, u.window_label, u.used_fraction, u.resets_at, u.recorded_at
+            FROM usage_history u
+            INNER JOIN (
+                SELECT limit_id, MAX(recorded_at) AS max_ts
+                FROM usage_history
+                WHERE provider = ? AND account_key = ?
+                GROUP BY limit_id
+            ) m ON u.limit_id = m.limit_id AND u.recorded_at = m.max_ts
+            WHERE u.provider = ? AND u.account_key = ?
+            ORDER BY u.recorded_at DESC
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        let pC = (provider as NSString).utf8String
+        let kC = (targetKey as NSString).utf8String
+        sqlite3_bind_text(stmt, 1, pC, -1, nil)
+        sqlite3_bind_text(stmt, 2, kC, -1, nil)
+        sqlite3_bind_text(stmt, 3, pC, -1, nil)
+        sqlite3_bind_text(stmt, 4, kC, -1, nil)
+
+        var windows: [QuotaWindow] = []
+        var latestRecorded: Date?
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let rawLabel = sqlite3_column_text(stmt, 0).map { String(cString: $0) }
+                ?? sqlite3_column_text(stmt, 1).map { String(cString: $0) }
+                ?? "Quota"
+            let usedFraction = sqlite3_column_double(stmt, 2)
+            let resetDate: Date? = sqlite3_column_type(stmt, 3) == SQLITE_NULL
+                ? nil
+                : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3) / 1000.0)
+            let recordedDate = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4) / 1000.0)
+            if latestRecorded == nil || recordedDate > latestRecorded! {
+                latestRecorded = recordedDate
+            }
+
+            let lower = rawLabel.lowercased()
+            let (label, duration): (String, TimeInterval?) = {
+                if lower.contains("daily") { return ("Daily", 86_400) }
+                if lower.contains("weekly") { return ("Weekly", 604_800) }
+                if lower.contains("5 hour") || lower == "5h" { return ("5h", 18_000) }
+                if lower.contains("monthly") { return ("Monthly", 2_592_000) }
+                return (rawLabel, nil)
+            }()
+            // If reset already passed since OMP recorded it, treat window as refreshed (100% left)
+            let effectiveRemaining: Double = {
+                if let resetDate, resetDate <= now { return 100 }
+                return min(100, max(0, (1.0 - usedFraction) * 100.0))
+            }()
+            let effectiveReset = (resetDate != nil && resetDate! <= now) ? nil : resetDate
+            if !windows.contains(where: { $0.label.lowercased() == label.lowercased() }) {
+                windows.append(QuotaWindow(label: label, remaining: effectiveRemaining, reset: effectiveReset, duration: duration))
+            }
+        }
+        guard !windows.isEmpty else { return nil }
+        // Keep primary quota windows first (Daily, Weekly, then credits)
+        windows.sort { a, b in
+            let order: [String: Int] = ["5h": 0, "daily": 1, "weekly": 2, "monthly": 3]
+            return (order[a.label.lowercased()] ?? 10) < (order[b.label.lowercased()] ?? 10)
+        }
+        let syncedText: String? = latestRecorded.map { "OMP · \(shortDuration(max(0, now.timeIntervalSince($0)))) ago" }
+        return AccountQuota(windows: windows, plan: "OMP", balance: syncedText)
     }
 
     func makeTokenAccount(provider: ProviderKind, token: String, label: String?) -> (record: DirectAccountRecord, tokens: DirectOAuthTokens) {
@@ -1204,33 +1440,46 @@ final class DirectProviderService: @unchecked Sendable {
             throw DirectAuthError.invalidResponse("Gemini / Antigravity quota unavailable")
 
         case .zcode:
-            let headers = [
-                "Authorization": tokens.accessToken,
-                "Accept": "application/json",
-            ]
-            for endpoint in [
-                "https://api.z.ai/api/monitor/usage/quota/limit",
-                "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
-            ] {
-                if let json = try? await getJSON(endpoint, headers: headers) {
-                    let quota = AccountQuota(provider: "zcode", json: json)
-                    if !quota.windows.isEmpty || quota.plan != nil {
-                        return (quota, nil, nil)
+            for authHeader in [tokens.accessToken, "Bearer \(tokens.accessToken)"] {
+                let headers = [
+                    "Authorization": authHeader,
+                    "Accept": "application/json",
+                    "User-Agent": "PoolBar/0.5.0",
+                ]
+                for endpoint in [
+                    "https://api.z.ai/api/monitor/usage/quota/limit",
+                    "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
+                ] {
+                    if let json = try? await getJSON(endpoint, headers: headers) {
+                        let quota = AccountQuota(provider: "zcode", json: json)
+                        if !quota.windows.isEmpty || quota.plan != nil {
+                            return (quota, nil, nil)
+                        }
                     }
                 }
             }
             throw DirectAuthError.invalidResponse("Z.ai / ZCode quota unavailable — verify your Coding Plan API key.")
 
         case .devin:
+            if tokens.accessToken == "omp-usage-sync" || record.note?.contains("OMP") == true {
+                if let ompQuota = readOMPUsageQuota(provider: "devin", accountKey: record.accountID) {
+                    return (ompQuota, nil, nil)
+                }
+                throw DirectAuthError.invalidResponse("No recent Devin quota snapshot in ~/.omp/agent/agent.db.")
+            }
             let headers = [
                 "Authorization": "Bearer \(tokens.accessToken)",
                 "Accept": "application/json",
+                "User-Agent": "PoolBar/0.5.0",
             ]
             if let json = try? await getJSON("https://api.devin.ai/v2/analytics/consumption", headers: headers) {
                 let quota = AccountQuota(provider: "devin", json: json)
                 if !quota.windows.isEmpty || quota.balance != nil {
                     return (quota, nil, nil)
                 }
+            }
+            if let ompQuota = readOMPUsageQuota(provider: "devin", accountKey: record.accountID) {
+                return (ompQuota, nil, nil)
             }
             if let _ = try? await getJSON("https://api.devin.ai/v1/sessions?limit=1", headers: headers) {
                 let quota = AccountQuota(
@@ -1240,22 +1489,45 @@ final class DirectProviderService: @unchecked Sendable {
                 )
                 return (quota, nil, nil)
             }
-            throw DirectAuthError.invalidResponse("Devin usage unavailable — check your Devin API token.")
+            throw DirectAuthError.invalidResponse("Devin usage unavailable — connect via OMP or provide a Devin API token.")
 
         case .opencode:
             let headers = [
                 "Authorization": "Bearer \(tokens.accessToken)",
                 "Accept": "application/json",
+                "User-Agent": "PoolBar/0.5.0",
             ]
-            if let json = try? await getJSON("https://opencode.ai/zen/v1/usage", headers: headers) {
-                let quota = AccountQuota(provider: "opencode", json: json)
-                return (quota, nil, nil)
+            for endpoint in [
+                "https://opencode.ai/zen/go/v1/usage",
+                "https://opencode.ai/zen/v1/usage",
+            ] {
+                if let json = try? await getJSON(endpoint, headers: headers) {
+                    let quota = AccountQuota(provider: "opencode", json: json)
+                    if !quota.windows.isEmpty || quota.balance != nil {
+                        return (quota, nil, nil)
+                    }
+                }
             }
-            let quota = AccountQuota(
-                windows: [],
-                plan: "Zen",
-                balance: "Connected"
-            )
+            throw DirectAuthError.invalidResponse("OpenCode Go quota unavailable — verify your OpenCode Go API key.")
+
+        case .openrouter:
+            let headers = [
+                "Authorization": "Bearer \(tokens.accessToken)",
+                "Accept": "application/json",
+                "User-Agent": "PoolBar/0.5.0",
+            ]
+            let json = try await getJSON("https://openrouter.ai/api/v1/key", headers: headers)
+            let quota = AccountQuota(provider: "openrouter", json: json)
+            return (quota, nil, nil)
+
+        case .deepseek:
+            let headers = [
+                "Authorization": "Bearer \(tokens.accessToken)",
+                "Accept": "application/json",
+                "User-Agent": "PoolBar/0.5.0",
+            ]
+            let json = try await getJSON("https://api.deepseek.com/user/balance", headers: headers)
+            let quota = AccountQuota(provider: "deepseek", json: json)
             return (quota, nil, nil)
 
         default:

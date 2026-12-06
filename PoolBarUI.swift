@@ -123,13 +123,15 @@ private func providerTint(_ kind: ProviderKind) -> NSColor {
     case .kimi: return NSColor(srgbRed: 0x17 / 255.0, green: 0x83 / 255.0, blue: 0xFF / 255.0, alpha: 1)
     case .devin: return NSColor(srgbRed: 0x19 / 255.0, green: 0xC6 / 255.0, blue: 0xB8 / 255.0, alpha: 1)
     case .zcode: return NSColor(srgbRed: 0x3B / 255.0, green: 0x6C / 255.0, blue: 0xFF / 255.0, alpha: 1)
+    case .openrouter: return NSColor(srgbRed: 0x64 / 255.0, green: 0x66 / 255.0, blue: 0xF1 / 255.0, alpha: 1)
+    case .deepseek: return NSColor(srgbRed: 0x4D / 255.0, green: 0x6B / 255.0, blue: 0xFE / 255.0, alpha: 1)
     case .codex, .copilot, .grok, .antigravity, .opencode, .other: return NSColor.labelColor
     }
 }
 
 private func providerHasBrandColor(_ kind: ProviderKind) -> Bool {
     switch kind {
-    case .claude, .gemini, .qwen, .kimi, .devin, .zcode: return true
+    case .claude, .gemini, .qwen, .kimi, .devin, .zcode, .openrouter, .deepseek: return true
     case .codex, .copilot, .grok, .antigravity, .opencode, .other: return false
     }
 }
@@ -172,6 +174,14 @@ private enum OfficialProviderSVG {
         case .zcode:
             return [
                 "M4 4.5h16v3.2L9.2 16.3H20v3.2H4v-3.2L14.8 7.7H4V4.5z",
+            ]
+        case .openrouter:
+            return [
+                "M3 12h6l3-6h6v3h-4.2l-2.1 4.2L13.8 17H18v3h-6l-3-5H3v-3zm14-8l4 3.5-4 3.5V4zm0 11l4 3.5-4 3.5V15z",
+            ]
+        case .deepseek:
+            return [
+                "M12 3C7.2 3 3.5 6.8 3.5 11.5c0 4.8 3.8 8.5 8.5 8.5 3.6 0 6.8-2.2 8-5.4l-2.9-1.1c-.8 2-2.7 3.4-5.1 3.4-3.1 0-5.5-2.4-5.5-5.4S8.9 6.1 12 6.1c2.4 0 4.4 1.5 5.1 3.7l3-1C19 5.3 15.8 3 12 3z",
             ]
         case .other:
             return nil
@@ -2661,7 +2671,11 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             startDeviceLogin(provider: provider)
             return
         }
-        if provider == .antigravity || provider == .opencode || provider == .devin || provider == .zcode {
+        if provider == .antigravity {
+            startAntigravityConnect()
+            return
+        }
+        if provider == .opencode || provider == .devin || provider == .zcode || provider == .openrouter || provider == .deepseek {
             startTokenLogin(provider: provider)
             return
         }
@@ -2714,17 +2728,67 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    private func startAntigravityConnect() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Connect Antigravity"
+        let cpaServer = store.serverSources.first { $0.kind == .easyCLIProxyAPI && $0.enabled }
+        if let cpaServer {
+            alert.informativeText = """
+            Antigravity CLI (agy) does not export a plaintext token file for third-party apps.
+
+            Sign in to Antigravity in your connected EasyCLIProxyAPI dashboard (\(cpaServer.baseURL)) — PoolBar will automatically display its quota.
+            """
+            alert.addButton(withTitle: "Open EasyCLIProxyAPI")
+            alert.addButton(withTitle: "Import Gemini CLI")
+            alert.addButton(withTitle: "Cancel")
+            let response = alert.runModal()
+            if response == .alertFirstButtonReturn, let url = URL(string: cpaServer.baseURL) {
+                NSWorkspace.shared.open(url)
+            } else if response == .alertSecondButtonReturn {
+                let count = store.importLocalCLIAccounts()
+                showMessage(
+                    "Local CLI Import",
+                    count > 0
+                        ? "Imported \(count) local account(s) from CLI & OMP."
+                        : "No ~/.gemini/oauth_creds.json or other local CLI credentials were found."
+                )
+            }
+        } else {
+            alert.informativeText = """
+            Antigravity CLI (agy) does not export a plaintext OAuth token file for third-party apps.
+
+            Recommended options:
+            • Add an EasyCLIProxyAPI server in Load Balancers & Proxies and sign in to Antigravity there.
+            • Or sign in via Gemini CLI (~/.gemini/oauth_creds.json) and click Import CLI.
+            """
+            alert.addButton(withTitle: "Import CLI")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() == .alertFirstButtonReturn {
+                let count = store.importLocalCLIAccounts()
+                showMessage(
+                    "Local CLI Import",
+                    count > 0
+                        ? "Imported \(count) local account(s) from CLI & OMP."
+                        : "No local CLI credentials were found."
+                )
+            }
+        }
+    }
+
     private func startTokenLogin(provider: ProviderKind) {
         let hint: String
         switch provider {
         case .zcode:
-            hint = "Enter your Z.ai / BigModel GLM Coding Plan API key (saved in Keychain).\nTip: Auto-Detect also reads ~/.zcode/v2/credentials.json and ~/.agents/.glm.env."
+            hint = "Enter your Z.ai / BigModel GLM Coding Plan API key (saved in Keychain).\nTip: Auto-Detect also reads ~/.agents/.glm.env and GLM_API_KEY / ZAI_API_KEY."
         case .devin:
-            hint = "Enter your Devin / Cognition API token (saved in Keychain).\nTip: Auto-Detect also reads ~/.local/share/devin/credentials.toml."
+            hint = "Enter your Devin / Cognition API key (saved in Keychain).\nTip: Auto-Detect & Import CLI automatically sync Devin quotas from OMP (~/.omp/agent/agent.db) and Devin CLI."
         case .opencode:
-            hint = "Enter your OpenCode Zen / Console API key (saved in Keychain).\nTip: Auto-Detect also imports ~/.local/share/opencode/auth.json."
-        case .antigravity:
-            hint = "Enter an Antigravity / Google Cloud Code OAuth access token (saved in Keychain).\nTip: You can also connect Antigravity via EasyCLIProxyAPI or import Gemini CLI."
+            hint = "Enter your OpenCode Go API key (saved in Keychain).\nTip: Auto-Detect & Import CLI automatically import OpenCode Go keys from ~/.local/share/opencode/auth.json and OMP (~/.omp/agent/agent.db)."
+        case .openrouter:
+            hint = "Enter your OpenRouter API key (saved in Keychain).\nTip: Auto-Detect also imports OpenRouter from OpenCode and OMP."
+        case .deepseek:
+            hint = "Enter your DeepSeek API key (saved in Keychain).\nTip: Auto-Detect also imports DeepSeek from OMP."
         default:
             hint = "Enter an API key or OAuth token for \(provider.displayName)."
         }
@@ -2750,8 +2814,8 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     self.showMessage(
                         "Local CLI Import",
                         count > 0
-                            ? "Imported \(count) local account(s)."
-                            : "No local Codex, Copilot, Gemini, Kimi, Qwen, or Claude CLI credentials were found."
+                            ? "Imported \(count) local account(s) from CLI & OMP."
+                            : "No local Codex, Claude, Copilot, Gemini, OMP, OpenCode, Devin, Z.ai, Kimi, or Qwen credentials were found."
                     )
                 },
                 onImportLegacyServers: { [weak self] in

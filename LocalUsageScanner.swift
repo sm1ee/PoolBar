@@ -1,6 +1,7 @@
 import Foundation
+import SQLite3
 
-// MARK: - Local CLI Usage & Cost Scanner (~/.claude/projects & ~/.codex/sessions)
+// MARK: - Local CLI Usage & Cost Scanner (~/.claude/projects, ~/.codex/sessions, ~/.omp/agent/agent.db)
 
 struct LocalTokenRecord: Equatable {
     let timestamp: Date
@@ -9,12 +10,32 @@ struct LocalTokenRecord: Equatable {
     let outputTokens: Int
     let cacheReadTokens: Int
     let cacheWriteTokens: Int
+    let explicitCostUSD: Double?
+
+    init(
+        timestamp: Date,
+        model: String,
+        inputTokens: Int,
+        outputTokens: Int,
+        cacheReadTokens: Int,
+        cacheWriteTokens: Int,
+        explicitCostUSD: Double? = nil
+    ) {
+        self.timestamp = timestamp
+        self.model = model
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.explicitCostUSD = explicitCostUSD
+    }
 
     var totalTokens: Int {
         inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
     }
 
     var estimatedCostUSD: Double {
+        if let explicitCostUSD, explicitCostUSD > 0 { return explicitCostUSD }
         let m = model.lowercased()
         // Per-1M token pricing estimates (standard API equivalents)
         let (inPerM, outPerM, cacheReadPerM, cacheWritePerM): (Double, Double, Double, Double) = {
@@ -213,8 +234,55 @@ enum LocalUsageScanner {
                     allRecords.append(contentsOf: parseCodexJSONL(text, since: cutoff))
                 }
             }
+            allRecords.append(contentsOf: scanOMPClientUsage(home: home, since: cutoff))
 
             return aggregate(allRecords)
         }.value
+    }
+
+    /// Reads OMP (`~/.omp/agent/agent.db`) `client_usage` rows recorded since `cutoff`.
+    static func scanOMPClientUsage(home: URL, since cutoff: Date) -> [LocalTokenRecord] {
+        let dbURL = home.appendingPathComponent(".omp/agent/agent.db")
+        guard FileManager.default.fileExists(atPath: dbURL.path) else { return [] }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return []
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 1000)
+
+        let sql = """
+            SELECT recorded_at, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd
+            FROM client_usage
+            WHERE recorded_at >= ?
+            ORDER BY recorded_at ASC
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, Int64(cutoff.timeIntervalSince1970 * 1000.0))
+
+        var out: [LocalTokenRecord] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let recordedMs = sqlite3_column_double(stmt, 0)
+            let model = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? "omp"
+            let inTok = Int(sqlite3_column_int64(stmt, 2))
+            let outTok = Int(sqlite3_column_int64(stmt, 3))
+            let cacheRead = Int(sqlite3_column_int64(stmt, 4))
+            let cacheWrite = Int(sqlite3_column_int64(stmt, 5))
+            let cost = sqlite3_column_type(stmt, 6) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 6)
+            guard inTok + outTok + cacheRead + cacheWrite > 0 else { continue }
+            out.append(LocalTokenRecord(
+                timestamp: Date(timeIntervalSince1970: recordedMs / 1000.0),
+                model: model,
+                inputTokens: inTok,
+                outputTokens: outTok,
+                cacheReadTokens: cacheRead,
+                cacheWriteTokens: cacheWrite,
+                explicitCostUSD: cost
+            ))
+        }
+        return out
     }
 }

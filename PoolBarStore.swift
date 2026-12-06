@@ -338,7 +338,16 @@ final class PoolBarStore: ObservableObject {
     // MARK: - Source Management
 
     func upsertDirectAccount(_ record: DirectAccountRecord, tokens: DirectOAuthTokens) {
-        if let idx = directAccounts.firstIndex(where: { $0.provider == record.provider && $0.email.lowercased() == record.email.lowercased() }) {
+        let matchIndex = directAccounts.firstIndex { existing in
+            guard existing.provider == record.provider else { return false }
+            if let aid = record.accountID, !aid.isEmpty,
+               let existingAID = existing.accountID, !existingAID.isEmpty,
+               existingAID == aid {
+                return true
+            }
+            return existing.email.lowercased() == record.email.lowercased()
+        }
+        if let idx = matchIndex {
             let existingID = directAccounts[idx].id
             var updated = record
             updated = DirectAccountRecord(

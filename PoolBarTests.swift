@@ -241,6 +241,41 @@ struct PoolBarTests {
         assert(!isAppUpdateAsset("SHA256SUMS"))
         assert(canSelfUpdate(bundlePath: "/Applications/PoolBar.app"))
 
+        // OpenCode Go, OpenRouter, DeepSeek provider normalization & quota parsing
+        assert(ProviderKind(rawProvider: "opencode-go") == .opencode)
+        assert(ProviderKind(rawProvider: "openai-codex") == .codex)
+        assert(ProviderKind(rawProvider: "openrouter") == .openrouter)
+        assert(ProviderKind(rawProvider: "deepseek") == .deepseek)
+
+        let openCodeGo = AccountQuota(provider: "opencode", json: [
+            "usage": [
+                "rolling": ["status": "ok", "percent": 2, "resetsAt": "2026-12-06T12:00:00Z"],
+                "weekly": ["status": "ok", "percent": 11, "resetsAt": "2026-12-10T00:00:00Z"],
+                "monthly": ["status": "ok", "percent": 5, "resetsAt": "2027-01-01T00:00:00Z"],
+            ],
+        ], now: now)
+        assert(openCodeGo.windows.count == 3)
+        assert(openCodeGo.windows[0].label == "5h" && openCodeGo.windows[0].remaining == 98)
+        assert(openCodeGo.windows[1].label == "Weekly" && openCodeGo.windows[1].remaining == 89)
+        assert(openCodeGo.windows[2].label == "Monthly" && openCodeGo.windows[2].remaining == 95)
+        assert(openCodeGo.plan == "Go")
+
+        let openRouter = AccountQuota(provider: "openrouter", json: [
+            "data": [
+                "is_free_tier": true,
+                "usage": 0.19,
+                "free_model_daily_requests": ["used": 10, "limit": 50, "remaining": 40],
+            ],
+        ], now: now)
+        assert(openRouter.windows.first?.label == "Daily Free" && openRouter.windows.first?.remaining == 80)
+        assert(openRouter.plan == "Free" && openRouter.balance == "40/50 free req")
+
+        let deepSeek = AccountQuota(provider: "deepseek", json: [
+            "is_available": true,
+            "balance_infos": [["currency": "USD", "total_balance": "12.50"]],
+        ], now: now)
+        assert(deepSeek.windows.first?.remaining == 100 && deepSeek.balance == "$12.50 USD")
+
         print("PoolBarTests passed")
     }
 }

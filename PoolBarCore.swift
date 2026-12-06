@@ -15,6 +15,8 @@ enum ProviderKind: Hashable, Codable {
     case opencode
     case devin
     case zcode
+    case openrouter
+    case deepseek
     case other(String)
 
     init(rawProvider: String) {
@@ -22,7 +24,7 @@ enum ProviderKind: Hashable, Codable {
         switch lower {
         case "claude", "anthropic":
             self = .claude
-        case "codex", "openai", "chatgpt":
+        case "codex", "openai", "openai-codex", "openai_codex", "chatgpt":
             self = .codex
         case "copilot", "github", "github-copilot", "github_copilot":
             self = .copilot
@@ -36,12 +38,16 @@ enum ProviderKind: Hashable, Codable {
             self = .qwen
         case "kimi", "moonshot":
             self = .kimi
-        case "opencode", "opencode-zen", "opencode_zen":
+        case "opencode", "opencode-go", "opencode_go", "opencode-zen", "opencode_zen":
             self = .opencode
         case "devin", "cognition", "swe2", "swe-2":
             self = .devin
         case "zcode", "zai", "z.ai", "z-ai", "glm", "zhipu", "bigmodel":
             self = .zcode
+        case "openrouter":
+            self = .openrouter
+        case "deepseek":
+            self = .deepseek
         default:
             self = .other(lower.isEmpty ? "other" : lower)
         }
@@ -60,6 +66,8 @@ enum ProviderKind: Hashable, Codable {
         case .opencode: return "opencode"
         case .devin: return "devin"
         case .zcode: return "zcode"
+        case .openrouter: return "openrouter"
+        case .deepseek: return "deepseek"
         case .other(let raw): return raw
         }
     }
@@ -77,6 +85,8 @@ enum ProviderKind: Hashable, Codable {
         case .opencode: return "OpenCode"
         case .devin: return "Devin"
         case .zcode: return "Z.ai"
+        case .openrouter: return "OpenRouter"
+        case .deepseek: return "DeepSeek"
         case .other(let raw):
             return raw.isEmpty ? "Other" : raw.replacingOccurrences(of: "-", with: " ").capitalized
         }
@@ -709,39 +719,104 @@ struct AccountQuota: Equatable {
             if pctLeft != nil || reset != nil {
                 rows.append(QuotaWindow(label: "ACU", remaining: pctLeft, reset: reset, duration: 2_592_000))
             }
-        } else if lowerProvider == "opencode" || lowerProvider == "opencode-zen" {
-            let dataObj = (json["data"] as? [String: Any]) ?? json
-            let limit = quotaNumber(dataObj["limit_usd"] ?? dataObj["limitUsd"] ?? dataObj["limit"])
-            let used = quotaNumber(dataObj["used_usd"] ?? dataObj["usedUsd"] ?? dataObj["used"])
-            let rem = quotaNumber(dataObj["remaining_usd"] ?? dataObj["remainingUsd"] ?? dataObj["balance"])
-            let pctLeft: Double? = {
-                if let p = quotaNumber(dataObj["remaining_percent"] ?? dataObj["remainingPercent"]) { return min(100, max(0, p)) }
-                if let u = quotaNumber(dataObj["used_percent"] ?? dataObj["usedPercent"]) { return min(100, max(0, 100 - u)) }
-                if let limit, limit > 0 {
-                    if let rem { return min(100, max(0, rem / limit * 100)) }
-                    if let used { return min(100, max(0, (limit - used) / limit * 100)) }
+        } else if lowerProvider == "opencode" || lowerProvider == "opencode-go" || lowerProvider == "opencode-zen" {
+            if let usageObj = json["usage"] as? [String: Any] {
+                for (key, label, duration) in [
+                    ("rolling", "5h", 18_000.0),
+                    ("weekly", "Weekly", 604_800.0),
+                    ("monthly", "Monthly", 2_592_000.0),
+                ] {
+                    guard let row = usageObj[key] as? [String: Any] else { continue }
+                    let left = remaining(row["percent"] ?? row["used_percent"] ?? row["usedPercent"])
+                    let reset = quotaDate(row["resetsAt"] ?? row["resets_at"] ?? row["resetAt"] ?? row["reset_at"])
+                    if left != nil || reset != nil {
+                        rows.append(QuotaWindow(label: label, remaining: left, reset: reset, duration: duration))
+                    }
                 }
-                return nil
-            }()
-            let reset = quotaDate(dataObj["reset_at"] ?? dataObj["resetAt"] ?? dataObj["period_end"])
-            if pctLeft != nil || reset != nil {
-                rows.append(QuotaWindow(label: "Quota", remaining: pctLeft, reset: reset, duration: nil))
+            }
+            if rows.isEmpty {
+                let dataObj = (json["data"] as? [String: Any]) ?? json
+                let limit = quotaNumber(dataObj["limit_usd"] ?? dataObj["limitUsd"] ?? dataObj["limit"])
+                let used = quotaNumber(dataObj["used_usd"] ?? dataObj["usedUsd"] ?? dataObj["used"])
+                let rem = quotaNumber(dataObj["remaining_usd"] ?? dataObj["remainingUsd"] ?? dataObj["balance"])
+                let pctLeft: Double? = {
+                    if let p = quotaNumber(dataObj["remaining_percent"] ?? dataObj["remainingPercent"]) { return min(100, max(0, p)) }
+                    if let u = quotaNumber(dataObj["used_percent"] ?? dataObj["usedPercent"]) { return min(100, max(0, 100 - u)) }
+                    if let limit, limit > 0 {
+                        if let rem { return min(100, max(0, rem / limit * 100)) }
+                        if let used { return min(100, max(0, (limit - used) / limit * 100)) }
+                    }
+                    return nil
+                }()
+                let reset = quotaDate(dataObj["reset_at"] ?? dataObj["resetAt"] ?? dataObj["period_end"])
+                if pctLeft != nil || reset != nil {
+                    rows.append(QuotaWindow(label: "Quota", remaining: pctLeft, reset: reset, duration: nil))
+                }
+            }
+        } else if lowerProvider == "openrouter" {
+            let dataObj = (json["data"] as? [String: Any]) ?? json
+            if let limit = quotaNumber(dataObj["limit"]), limit > 0 {
+                let rem = quotaNumber(dataObj["limit_remaining"]) ?? max(0, limit - (quotaNumber(dataObj["usage"]) ?? 0))
+                let pct = min(100, max(0, rem / limit * 100))
+                rows.append(QuotaWindow(label: "Credits", remaining: pct, reset: nil, duration: nil))
+            } else if let freeObj = dataObj["free_model_daily_requests"] as? [String: Any],
+                      let freeLimit = quotaNumber(freeObj["limit"]), freeLimit > 0 {
+                let freeRem = quotaNumber(freeObj["remaining"]) ?? max(0, freeLimit - (quotaNumber(freeObj["used"]) ?? 0))
+                let pct = min(100, max(0, freeRem / freeLimit * 100))
+                rows.append(QuotaWindow(label: "Daily Free", remaining: pct, reset: nil, duration: 86_400))
+            }
+        } else if lowerProvider == "deepseek" {
+            if let infos = json["balance_infos"] as? [[String: Any]], let first = infos.first {
+                let total = quotaNumber(first["total_balance"]) ?? 0
+                let available = (json["is_available"] as? Bool) ?? (total > 0)
+                rows.append(QuotaWindow(label: "Balance", remaining: (available && total > 0) ? 100 : 0, reset: nil, duration: nil))
             }
         }
         windows = rows
         let subscription = json["subscription"] as? [String: Any]
         let claudeProfile = json["claude_profile"] as? [String: Any]
         let dataObj = json["data"] as? [String: Any]
+        let inferredPlan: String? = {
+            if lowerProvider == "opencode" || lowerProvider == "opencode-go" {
+                if (json["usage"] as? [String: Any])?["rolling"] != nil { return "Go" }
+            }
+            if lowerProvider == "openrouter" {
+                if let isFree = dataObj?["is_free_tier"] as? Bool { return isFree ? "Free" : "Paid" }
+            }
+            if lowerProvider == "deepseek" {
+                if let avail = json["is_available"] as? Bool { return avail ? "Active" : "Empty" }
+            }
+            return nil
+        }()
         let rawPlan = parseClaudeProfilePlan(claudeProfile)
             ?? (json["plan_type"] ?? json["planType"] ?? json["copilot_plan"]
                 ?? dataObj?["level"] ?? dataObj?["plan"] ?? dataObj?["tier"]
                 ?? subscription?["plan"] ?? subscription?["tierName"] ?? subscription?["tier_name"]) as? String
+            ?? inferredPlan
         plan = formatPlanName(rawPlan)
         let credits = json["credits"] as? [String: Any]
         if credits?["unlimited"] as? Bool == true {
             balance = "Unlimited"
         } else if let bal = quotaNumber(credits?["balance"]), bal > 0 {
             balance = "\(bal.formatted()) credits"
+        } else if lowerProvider == "openrouter", let dataObj {
+            if let rem = quotaNumber(dataObj["limit_remaining"]) {
+                balance = String(format: "$%.2f left", rem)
+            } else if let freeObj = dataObj["free_model_daily_requests"] as? [String: Any],
+                      let rem = quotaInt(freeObj["remaining"]),
+                      let lim = quotaInt(freeObj["limit"]), lim > 0 {
+                balance = "\(rem)/\(lim) free req"
+            } else if let used = quotaNumber(dataObj["usage"]), used > 0 {
+                balance = String(format: "$%.2f used", used)
+            } else {
+                balance = nil
+            }
+        } else if lowerProvider == "deepseek",
+                  let infos = json["balance_infos"] as? [[String: Any]], let first = infos.first,
+                  let total = quotaNumber(first["total_balance"]) {
+            let cur = (first["currency"] as? String ?? "USD").uppercased()
+            let sym = cur == "CNY" ? "¥" : "$"
+            balance = String(format: "%@%.2f %@", sym, total, cur)
         } else if let remACU = quotaNumber(dataObj?["remaining_acus"] ?? dataObj?["remainingAcus"] ?? json["remaining_acus"]), remACU > 0 {
             balance = "\(remACU.formatted()) ACUs"
         } else if let billedACU = quotaNumber(dataObj?["billed_acus"] ?? dataObj?["billedAcus"] ?? json["billed_acus"]), billedACU > 0 {
@@ -779,6 +854,12 @@ struct AccountQuota: Equatable {
 }
 
 // MARK: - Parsing & Formatting Helpers
+
+func shortSHA256Hex(_ text: String, length: Int = 8) -> String {
+    let digest = SHA256.hash(data: Data(text.utf8))
+    let hex = digest.map { String(format: "%02x", $0) }.joined()
+    return String(hex.prefix(max(1, length)))
+}
 
 func shortDuration(_ seconds: TimeInterval) -> String {
     let minutes = max(0, Int((seconds / 60).rounded()))
