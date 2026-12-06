@@ -396,7 +396,7 @@ private final class HeaderChipButton: NSButton {
         }
         heightAnchor.constraint(equalToConstant: 18).isActive = true
     }
-    override var intrinsicContentSize: NSSize { NSSize(width: super.intrinsicContentSize.width + 10, height: 18) }
+    override var intrinsicContentSize: NSSize { NSSize(width: super.intrinsicContentSize.width + 7, height: 18) }
     override func resetCursorRects() { super.resetCursorRects(); addCursorRect(bounds, cursor: .pointingHand) }
     override func updateTrackingAreas() {
         if let area { removeTrackingArea(area) }
@@ -1282,6 +1282,10 @@ private final class PoolUsagePanelView: NSView {
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
 }
 
+private final class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 private final class PoolAccountsPanelView: NSView {
     init(
         cards: [PoolAccountCardView],
@@ -1337,6 +1341,7 @@ private final class PoolAccountsPanelView: NSView {
 
         let timeText = isRefreshing ? "Refreshing…" : (offline ? "Offline" : DateFormatter.localizedString(from: fetchedAt, dateStyle: .none, timeStyle: .short))
         let meta = makeLabel("\(active)/\(total) · \(timeText)", size: 11, color: offline ? VisualStyle.amber : VisualStyle.textMuted)
+        meta.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         var headerViews: [NSView] = [makeLabel("Accounts", size: 13, weight: .semibold), refreshControl, NSView.spacer(), meta]
         if let srcTitle = sourceFilterTitle, let srcAction = sourceFilterAction {
@@ -1349,7 +1354,7 @@ private final class PoolAccountsPanelView: NSView {
         headerViews.append(HeaderChipButton(title: nil, symbolName: "line.3.horizontal.decrease.circle", active: attentionOnly, target: target, action: filterAction))
 
         let header = NSStackView(views: headerViews)
-        header.orientation = .horizontal; header.alignment = .centerY; header.spacing = 4
+        header.orientation = .horizontal; header.alignment = .centerY; header.spacing = 3
         header.translatesAutoresizingMaskIntoConstraints = false
         addSubview(header)
 
@@ -1422,18 +1427,29 @@ private final class PoolAccountsPanelView: NSView {
             doc.orientation = .vertical; doc.alignment = .leading; doc.spacing = gap
             doc.translatesAutoresizingMaskIntoConstraints = false
             if listHeight > visibleHeight {
+                let container = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: VisualStyle.contentWidth, height: listHeight))
+                container.addSubview(doc)
+                NSLayoutConstraint.activate([
+                    doc.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                    doc.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                    doc.topAnchor.constraint(equalTo: container.topAnchor),
+                    doc.widthAnchor.constraint(equalToConstant: VisualStyle.contentWidth),
+                ])
+                container.layoutSubtreeIfNeeded()
+
                 let scroll = NSScrollView()
                 scroll.translatesAutoresizingMaskIntoConstraints = false
                 scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
-                scroll.documentView = doc
+                scroll.documentView = container
                 addSubview(scroll)
                 NSLayoutConstraint.activate([
                     scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
                     scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
                     scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
                     scroll.heightAnchor.constraint(equalToConstant: visibleHeight),
-                    doc.widthAnchor.constraint(equalToConstant: VisualStyle.contentWidth),
                 ])
+                scroll.contentView.scroll(to: .zero)
+                scroll.reflectScrolledClipView(scroll.contentView)
             } else {
                 addSubview(doc)
                 NSLayoutConstraint.activate([
