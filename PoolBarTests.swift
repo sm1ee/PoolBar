@@ -194,9 +194,15 @@ struct PoolBarTests {
         assert(nextCodexLBRoutingPolicy(after: "burn_first") == "preserve")
         assert(normalizeServerURL("127.0.0.1:9317/") == "http://127.0.0.1:9317")
         let pkce = generatePKCEPair()
-        assert(!pkce.verifier.isEmpty && pkceChallenge(for: pkce.verifier) == pkce.challenge)
-        assert(isNewerVersion("v0.3.0", than: "0.2.0"))
-        assert(isAppUpdateAsset("PoolBar-0.3.0.dmg"))
+        assert(pkce.verifier.count == 128 && pkceChallenge(for: pkce.verifier) == pkce.challenge)
+        assert(generateOAuthState().count == 43)
+        let encodedQuery = buildPercentEncodedQuery([
+            ("redirect_uri", "http://localhost:54545/callback"),
+            ("scope", "org:create_api_key user:profile"),
+        ])
+        assert(encodedQuery == "redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&scope=org%3Acreate_api_key%20user%3Aprofile")
+        assert(isNewerVersion("v0.3.2", than: "0.3.1"))
+        assert(isAppUpdateAsset("PoolBar-0.3.2.dmg"))
         assert(!isAppUpdateAsset("SHA256SUMS"))
         assert(canSelfUpdate(bundlePath: "/Applications/PoolBar.app"))
 

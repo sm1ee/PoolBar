@@ -1119,8 +1119,28 @@ func base64URLEncode(_ data: Data) -> String {
         .replacingOccurrences(of: "=", with: "")
 }
 
-func generatePKCEPair() -> (verifier: String, challenge: String) {
+/// Strict RFC 3986 query value encoding (encodes `:`, `/`, `+`, `=`, `&`, spaces, etc.)
+/// matching Go's `url.Values.Encode()` / JS `encodeURIComponent`, avoiding Swift
+/// `URLComponents.queryItems` leaving `:` and `/` unencoded in `redirect_uri` / `scope`.
+func percentEncodeQueryComponent(_ value: String) -> String {
+    var allowed = CharacterSet.alphanumerics
+    allowed.insert(charactersIn: "-._~")
+    return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+}
+
+func buildPercentEncodedQuery(_ params: [(String, String)]) -> String {
+    params.map { "\(percentEncodeQueryComponent($0.0))=\(percentEncodeQueryComponent($0.1))" }
+        .joined(separator: "&")
+}
+
+func generateOAuthState() -> String {
     var bytes = [UInt8](repeating: 0, count: 32)
+    _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+    return base64URLEncode(Data(bytes))
+}
+
+func generatePKCEPair() -> (verifier: String, challenge: String) {
+    var bytes = [UInt8](repeating: 0, count: 96)
     _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
     let verifier = base64URLEncode(Data(bytes))
     let challenge = pkceChallenge(for: verifier)

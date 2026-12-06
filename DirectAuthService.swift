@@ -224,7 +224,7 @@ final class DirectProviderService: @unchecked Sendable {
     private static let claudeTokenURL = "https://platform.claude.com/v1/oauth/token"
     private static let claudeRedirectPort: UInt16 = 54545
     private static let claudeRedirectPath = "/callback"
-    private static let claudeScope = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+    private static let claudeAuthorizeScope = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
 
     private static let codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
     private static let codexAuthURL = "https://auth.openai.com/oauth/authorize"
@@ -279,28 +279,28 @@ final class DirectProviderService: @unchecked Sendable {
 
     func beginBrowserOAuth(provider: ProviderKind) throws -> PendingBrowserOAuth {
         let pkce = generatePKCEPair()
-        var stateBytes = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, stateBytes.count, &stateBytes)
-        let state = base64URLEncode(Data(stateBytes))
+        let state = generateOAuthState()
 
         switch provider {
         case .claude:
             let server = try? LoopbackOAuthServer(port: Self.claudeRedirectPort)
             let redirectURI = "http://localhost:\(Self.claudeRedirectPort)\(Self.claudeRedirectPath)"
-            var comps = URLComponents(string: Self.claudeAuthURL)!
-            comps.queryItems = [
-                URLQueryItem(name: "code", value: "true"),
-                URLQueryItem(name: "client_id", value: Self.claudeClientID),
-                URLQueryItem(name: "response_type", value: "code"),
-                URLQueryItem(name: "redirect_uri", value: redirectURI),
-                URLQueryItem(name: "scope", value: Self.claudeScope),
-                URLQueryItem(name: "code_challenge", value: pkce.challenge),
-                URLQueryItem(name: "code_challenge_method", value: "S256"),
-                URLQueryItem(name: "state", value: state),
-            ]
+            let query = buildPercentEncodedQuery([
+                ("client_id", Self.claudeClientID),
+                ("code", "true"),
+                ("code_challenge", pkce.challenge),
+                ("code_challenge_method", "S256"),
+                ("redirect_uri", redirectURI),
+                ("response_type", "code"),
+                ("scope", Self.claudeAuthorizeScope),
+                ("state", state),
+            ])
+            guard let authURL = URL(string: "\(Self.claudeAuthURL)?\(query)") else {
+                throw DirectAuthError.invalidResponse("Failed to construct Claude OAuth URL.")
+            }
             return PendingBrowserOAuth(
                 provider: .claude,
-                authURL: comps.url!,
+                authURL: authURL,
                 state: state,
                 verifier: pkce.verifier,
                 redirectURI: redirectURI,
@@ -310,22 +310,24 @@ final class DirectProviderService: @unchecked Sendable {
         case .codex:
             let server = try? LoopbackOAuthServer(port: Self.codexRedirectPort)
             let redirectURI = "http://localhost:\(Self.codexRedirectPort)\(Self.codexRedirectPath)"
-            var comps = URLComponents(string: Self.codexAuthURL)!
-            comps.queryItems = [
-                URLQueryItem(name: "client_id", value: Self.codexClientID),
-                URLQueryItem(name: "response_type", value: "code"),
-                URLQueryItem(name: "redirect_uri", value: redirectURI),
-                URLQueryItem(name: "scope", value: Self.codexScope),
-                URLQueryItem(name: "state", value: state),
-                URLQueryItem(name: "code_challenge", value: pkce.challenge),
-                URLQueryItem(name: "code_challenge_method", value: "S256"),
-                URLQueryItem(name: "prompt", value: "login"),
-                URLQueryItem(name: "id_token_add_organizations", value: "true"),
-                URLQueryItem(name: "codex_cli_simplified_flow", value: "true"),
-            ]
+            let query = buildPercentEncodedQuery([
+                ("client_id", Self.codexClientID),
+                ("code_challenge", pkce.challenge),
+                ("code_challenge_method", "S256"),
+                ("codex_cli_simplified_flow", "true"),
+                ("id_token_add_organizations", "true"),
+                ("prompt", "login"),
+                ("redirect_uri", redirectURI),
+                ("response_type", "code"),
+                ("scope", Self.codexScope),
+                ("state", state),
+            ])
+            guard let authURL = URL(string: "\(Self.codexAuthURL)?\(query)") else {
+                throw DirectAuthError.invalidResponse("Failed to construct Codex OAuth URL.")
+            }
             return PendingBrowserOAuth(
                 provider: .codex,
-                authURL: comps.url!,
+                authURL: authURL,
                 state: state,
                 verifier: pkce.verifier,
                 redirectURI: redirectURI,
@@ -365,13 +367,15 @@ final class DirectProviderService: @unchecked Sendable {
 
         switch pending.provider {
         case .claude:
-            let tokens = try await exchangeClaudeCode(code: code, state: pending.state, verifier: pending.verifier, redirectURI: pending.redirectURI)
-            let profile = try await fetchClaudeProfile(accessToken: tokens.accessToken)
-            let account = profile["account"] as? [String: Any]
-            let org = profile["organization"] as? [String: Any]
-            let email = (account?["email"] as? String) ?? "claude-account"
-            let orgUUID = (org?["uuid"] as? String)?.lowercased()
-            let plan = parseClaudeProfilePlan(profile)
+            let (tokens, tokenEmail, tokenOrgUUID, tokenPlan) = try await exchangeClaudeCode(
+                code: code, state: pending.state, verifier: pending.verifier, redirectURI: pending.redirectURI
+            )
+            let profile = try? await fetchClaudeProfile(accessToken: tokens.accessToken)
+            let account = profile?["account"] as? [String: Any]
+            let org = profile?["organization"] as? [String: Any]
+            let email = (account?["email"] as? String) ?? tokenEmail ?? "claude-account"
+            let orgUUID = ((org?["uuid"] as? String) ?? tokenOrgUUID)?.lowercased()
+            let plan = parseClaudeProfilePlan(profile) ?? tokenPlan
             let record = DirectAccountRecord(provider: .claude, email: email, organizationID: orgUUID, cachedPlan: plan)
             return (record, tokens)
 
@@ -386,19 +390,33 @@ final class DirectProviderService: @unchecked Sendable {
         }
     }
 
-    private func exchangeClaudeCode(code: String, state: String, verifier: String, redirectURI: String) async throws -> DirectOAuthTokens {
+    private struct ClaudeTokenExchangeBody: Encodable {
+        let grant_type: String
+        let code: String
+        let redirect_uri: String
+        let client_id: String
+        let code_verifier: String
+        let state: String
+    }
+
+    private func exchangeClaudeCode(code: String, state: String, verifier: String, redirectURI: String) async throws -> (tokens: DirectOAuthTokens, email: String?, orgUUID: String?, plan: String?) {
+        let parts = code.split(separator: "#", maxSplits: 1).map(String.init)
+        let cleanCode = parts.first ?? code
+        let effectiveState = parts.count > 1 && !parts[1].isEmpty ? parts[1] : state
+
         var req = URLRequest(url: URL(string: Self.claudeTokenURL)!)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "grant_type": "authorization_code",
-            "code": code,
-            "state": state,
-            "client_id": Self.claudeClientID,
-            "redirect_uri": redirectURI,
-            "code_verifier": verifier,
-        ])
+        req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        req.setValue("axios/1.15.2", forHTTPHeaderField: "User-Agent")
+        req.httpBody = try JSONEncoder().encode(ClaudeTokenExchangeBody(
+            grant_type: "authorization_code",
+            code: cleanCode,
+            redirect_uri: redirectURI,
+            client_id: Self.claudeClientID,
+            code_verifier: verifier,
+            state: effectiveState
+        ))
         let (data, resp) = try await session.data(for: req)
         let codeStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(codeStatus),
@@ -408,13 +426,19 @@ final class DirectProviderService: @unchecked Sendable {
             throw DirectAuthError.http(codeStatus, String(msg.prefix(200)))
         }
         let expiresIn = quotaNumber(json["expires_in"])
-        return DirectOAuthTokens(
+        let tokens = DirectOAuthTokens(
             accessToken: access,
             refreshToken: json["refresh_token"] as? String,
             idToken: nil,
             expiresAt: expiresIn.map { Date().addingTimeInterval($0) },
             clientID: Self.claudeClientID
         )
+        let acct = json["account"] as? [String: Any]
+        let org = json["organization"] as? [String: Any]
+        let email = (acct?["email_address"] ?? acct?["email"]) as? String
+        let orgUUID = org?["uuid"] as? String
+        let plan = formatPlanName((org?["rate_limit_tier"] ?? org?["organization_type"]) as? String)
+        return (tokens, email, orgUUID, plan)
     }
 
     private func exchangeCodexCode(code: String, verifier: String, redirectURI: String) async throws -> DirectOAuthTokens {
@@ -422,15 +446,14 @@ final class DirectProviderService: @unchecked Sendable {
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        var form = URLComponents()
-        form.queryItems = [
-            URLQueryItem(name: "grant_type", value: "authorization_code"),
-            URLQueryItem(name: "client_id", value: Self.codexClientID),
-            URLQueryItem(name: "code", value: code),
-            URLQueryItem(name: "redirect_uri", value: redirectURI),
-            URLQueryItem(name: "code_verifier", value: verifier),
-        ]
-        req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
+        let bodyText = buildPercentEncodedQuery([
+            ("grant_type", "authorization_code"),
+            ("client_id", Self.codexClientID),
+            ("code", code),
+            ("redirect_uri", redirectURI),
+            ("code_verifier", verifier),
+        ])
+        req.httpBody = Data(bodyText.utf8)
         let (data, resp) = try await session.data(for: req)
         let codeStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(codeStatus),
@@ -880,7 +903,8 @@ final class DirectProviderService: @unchecked Sendable {
             var req = URLRequest(url: URL(string: Self.claudeTokenURL)!)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+            req.setValue("axios/1.15.2", forHTTPHeaderField: "User-Agent")
             req.httpBody = try JSONSerialization.data(withJSONObject: [
                 "grant_type": "refresh_token",
                 "refresh_token": refreshToken,
