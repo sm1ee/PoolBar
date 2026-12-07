@@ -319,7 +319,8 @@ struct PoolBarSettingsView: View {
             }
             if newServerLocalNetworkBlocked {
                 Button("Open Local Network Settings…") {
-                    NSWorkspace.shared.open(localNetworkPrivacySettingsURL)
+                    triggerLocalNetworkPermissionPrompt(servers: store.serverSources.map(\.baseURL))
+                            NSWorkspace.shared.open(localNetworkPrivacySettingsURL)
                 }
                 .buttonStyle(.link)
                 .font(.caption2)
@@ -473,6 +474,7 @@ struct PoolBarSettingsView: View {
                     }
                     if health?.localNetworkBlocked == true || (health?.ok != true && localNetworkBlockedServerIDs.contains(server.id)) {
                         Button("Open Local Network Settings…") {
+                            triggerLocalNetworkPermissionPrompt(servers: store.serverSources.map(\.baseURL))
                             NSWorkspace.shared.open(localNetworkPrivacySettingsURL)
                         }
                         .buttonStyle(.link)

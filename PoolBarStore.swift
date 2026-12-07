@@ -869,6 +869,7 @@ final class PoolBarStore: ObservableObject {
                         ok: false, summary: server.name, error: "2FA TOTP code required"
                     )
                 case .failure(let server, let msg, let localNetworkBlocked):
+                    if localNetworkBlocked { let urls = serverSources.map(\.baseURL); DispatchQueue.main.async { triggerLocalNetworkPermissionPrompt(servers: urls) } }
                     let existing = accounts.filter { $0.sourceID == server.id }
                     mergedAccounts.append(contentsOf: existing)
                     for acct in existing {

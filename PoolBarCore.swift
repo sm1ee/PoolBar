@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 
 // MARK: - Providers & Sources
 
@@ -1697,6 +1698,32 @@ func isLocalNetworkAccessDenied(_ error: Error, host: String?) -> Bool {
         info["_NSURLErrorNWPathKey"].map { String(describing: $0).localizedCaseInsensitiveContains("local network prohibited") } ?? false
     }
     return prohibited || (host.map(isLocalNetworkHost) ?? false)
+}
+
+/// macOS lists an app under Privacy > Local Network only after it triggers the permission prompt;
+/// a plain TCP connect to a LAN IP can fail as "prohibited" without ever registering the app.
+/// A short Bonjour browse reliably raises the prompt and adds PoolBar to the list.
+private var localNetworkProbe: NWBrowser?
+func triggerLocalNetworkPermissionPrompt(servers: [String] = []) {
+    // A short raw TCP connect to each LAN server is what makes macOS raise the Local Network prompt
+    // for a new code signature (the Bonjour browse alone did not).
+    for raw in servers {
+        guard let url = URL(string: raw), let host = url.host, isLocalNetworkHost(host),
+              let port = NWEndpoint.Port(rawValue: UInt16(url.port ?? 80)) else { continue }
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+        conn.start(queue: .global())
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { conn.cancel() }
+    }
+    guard localNetworkProbe == nil else { return }
+    let browser = NWBrowser(for: .bonjour(type: "_poolbar-probe._tcp", domain: nil), using: NWParameters())
+    browser.stateUpdateHandler = { _ in }
+    browser.browseResultsChangedHandler = { _, _ in }
+    browser.start(queue: .main)
+    localNetworkProbe = browser
+    DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
+        localNetworkProbe?.cancel()
+        localNetworkProbe = nil
+    }
 }
 
 let localNetworkPrivacySettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork")!

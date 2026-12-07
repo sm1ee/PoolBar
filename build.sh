@@ -63,5 +63,7 @@ if [[ -f "$ICON_FILE" ]]; then
 fi
 
 sed "s/<string>0\.1\.0<\/string>/<string>${VERSION}<\/string>/g" "$ROOT/Info.plist" > "$APP/Contents/Info.plist"
-codesign --force --deep --sign - "$APP"
+# Optional stable signing identity (e.g. a local self-signed cert) keeps macOS privacy grants such as
+# Local Network across rebuilds. Defaults to ad-hoc so release builds are unchanged.
+codesign --force --deep --sign "${POOLBAR_SIGN_IDENTITY:--}" "$APP"
 echo "Built $APP ($VERSION)"
