@@ -94,6 +94,46 @@ struct PoolBarTests {
             assert(cid == "c_soon")
         } else { assertionFailure("Expected codexCredit") }
 
+        // A live Claude profile reporting Max 20x shows as Ultra (the stored server tier can be stale Pro)
+        let upgraded = AccountQuota(provider: "claude", json: [
+            "five_hour": ["utilization": 0.0],
+            "claude_profile": [
+                "organization": ["organization_type": "claude_max", "rate_limit_tier": "default_claude_max_20x"],
+                "account": ["has_claude_max": true, "has_claude_pro": false],
+            ],
+        ], now: now)
+        assert(upgraded.plan == "Ultra")
+
+        // Reset credit expiry label and tiered alerts
+        let hour: TimeInterval = 3600
+        assert(resetExpiryInfo(now.addingTimeInterval(55 * hour), now: now)?.urgency == .relaxed)
+        assert(resetExpiryInfo(now.addingTimeInterval(55 * hour), now: now)?.text == "2d 7h left")
+        assert(resetExpiryInfo(now.addingTimeInterval(20 * hour), now: now)?.urgency == .soon)
+        assert(resetExpiryInfo(now.addingTimeInterval(2 * hour), now: now)?.urgency == .urgent)
+        assert(resetExpiryInfo(now.addingTimeInterval(9 * 24 * hour), now: now) == nil)
+        assert(resetExpiryInfo(now.addingTimeInterval(-hour), now: now) == nil)
+        assert(resetExpiryInfo(nil, now: now) == nil)
+        assert(resetExpiryAlertToDeliver(left: 60 * hour, delivered: [], keyPrefix: "k") == nil)
+        let first = resetExpiryAlertToDeliver(left: 40 * hour, delivered: [], keyPrefix: "k")
+        assert(first?.key == "k|48h")
+        assert(resetExpiryAlertToDeliver(left: 30 * hour, delivered: Set(first!.covered), keyPrefix: "k") == nil)
+        // A credit first seen with 2h left yields one 3h alert and counts the wider tiers as delivered
+        let late = resetExpiryAlertToDeliver(left: 2 * hour, delivered: [], keyPrefix: "k")
+        assert(late?.key == "k|3h" && late?.covered.count == 3)
+        assert(resetExpiryAlertToDeliver(left: 10 * hour, delivered: Set(first!.covered), keyPrefix: "k")?.key == "k|12h")
+        assert(resetExpiryAlertToDeliver(left: -1, delivered: [], keyPrefix: "k") == nil)
+
+        // Codex credit balance: spent only after a window is exhausted
+        let creditWindow: (Double, String) -> AccountQuota = { used, balance in
+            AccountQuota(provider: "codex", json: [
+                "rate_limit": ["primary_window": ["limit_window_seconds": 18000, "used_percent": used]],
+                "credits": ["has_credits": true, "unlimited": false, "balance": balance],
+            ], now: now)
+        }
+        assert(creditWindow(100.0, "12.5").balance == "Using credits · 12.5")
+        assert(creditWindow(40.0, "12.5").balance == "12.5 credits")
+        assert(creditWindow(100.0, "0").balance == nil)
+
         // Kimi quota parsing
         let kimi = AccountQuota(provider: "kimi", json: [
             "limits": [
@@ -580,6 +620,32 @@ struct PoolBarTests {
         assert(formatPlanName("default_claude_max_20x") == "Ultra")
         assert(formatPlanName("claude_pro") == "Pro")
 
+        // Sub2API parsing (untested against a live server)
+        do {
+            let cfg = PoolServerSourceConfig(kind: .sub2api, name: "s2a", baseURL: "http://x", enabled: true)
+            let env = try unwrapSub2APIEnvelope(["code": 0, "data": ["items": [["id": 7, "name": "a", "platform": "anthropic", "type": "oauth", "status": "active", "schedulable": true]], "total": 1]])
+            let rows = sub2apiItems(env)
+            assert(rows.count == 1)
+            let acct = parseSub2APIAccount(rows[0], config: cfg)!
+            assert(acct.state == .available && acct.providerKind == .claude && acct.rawAccountID == "7")
+            let future = ISO8601DateFormatter().string(from: Date().addingTimeInterval(600))
+            let cool = parseSub2APIAccount(["id": 8, "name": "b", "platform": "openai", "status": "active", "rate_limit_reset_at": future], config: cfg)!
+            assert(cool.state == .cooling && cool.inCooldown)
+            let off = parseSub2APIAccount(["id": 9, "platform": "openai", "schedulable": false], config: cfg)!
+            assert(off.disabled && off.state == .paused)
+            var threw = false
+            do { _ = try unwrapSub2APIEnvelope(["code": 1, "message": "bad"]) } catch { threw = true }
+            assert(threw)
+        } catch { assertionFailure("sub2api envelope: \(error)") }
+        // codex reset credit expiry comes from the earliest available credit
+        do {
+            let soon = Date().addingTimeInterval(86_400)
+            let later = Date().addingTimeInterval(5 * 86_400)
+            let f = ISO8601DateFormatter()
+            let opt = parseCodexResetOption(["credits": [["status": "available", "expires_at": f.string(from: later)], ["status": "available", "expires_at": f.string(from: soon)]]])
+            assert(opt?.remainingCount == 2)
+            assert(abs((opt?.expiresAt ?? .distantPast).timeIntervalSince(soon)) < 2)
+        }
         print("PoolBarTests passed")
     }
 }

@@ -992,7 +992,6 @@ final class DirectProviderService: @unchecked Sendable {
 
         // 7. OMP / Oh My Pi (~/.omp/agent/agent.db — active auth_credentials & Devin usage_history)
         let ompAccounts = importOMPAccounts(home: home, seenKeyIDs: &seenKeyIDs, seenStableIDs: &seenStableIDs)
-        let importedOMPDevin = ompAccounts.contains { $0.record.provider == .devin }
         imported.append(contentsOf: ompAccounts)
 
         // 7b. Hermes (~/.hermes/auth.json & ~/.hermes/profiles/*/auth.json — providers & credential_pool)
@@ -1046,7 +1045,9 @@ final class DirectProviderService: @unchecked Sendable {
         }
 
         // 9. Devin CLI (~/.local/share/devin/credentials.toml, ~/.config/devin/config.json, or DEVIN_API_KEY)
-        if !importedOMPDevin {
+        // The CLI login can be a different account from the OMP-synced one, so it is
+        // always imported; identical keys are still dropped by markSeen below.
+        do {
             var devinToken: String? = nil
             var devinNote = "Imported from Devin CLI"
             let devinToml = home.appendingPathComponent(".local/share/devin/credentials.toml")

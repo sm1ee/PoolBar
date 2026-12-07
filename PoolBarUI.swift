@@ -532,10 +532,15 @@ private final class ResetCreditButton: NSButton {
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold))
         imagePosition = .imageLeading; imageHugsTitle = true; contentTintColor = color
         let titleText = busy ? "Resetting..." : option.buttonTitle
-        attributedTitle = NSAttributedString(string: titleText, attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
-            .foregroundColor: color,
-        ])
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        let title = NSMutableAttributedString(string: titleText, attributes: [.font: font, .foregroundColor: color])
+        if !busy, let expiry = resetExpiryInfo(option.expiresAt) {
+            let tone: NSColor = !enabled ? VisualStyle.textMuted
+                : expiry.urgency == .urgent ? VisualStyle.red
+                : expiry.urgency == .soon ? NSColor.systemOrange : VisualStyle.textMuted
+            title.append(NSAttributedString(string: " · \(expiry.text)", attributes: [.font: font, .foregroundColor: tone]))
+        }
+        attributedTitle = title
         heightAnchor.constraint(equalToConstant: 18).isActive = true
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -1146,7 +1151,8 @@ private final class PoolAccountCardView: NSView {
             case .cooling: return ("Cooling", .warning, false, "clock.arrow.circlepath", account.capabilities.canResetCooldown ? "cooldown" : nil)
             case .quotaExceeded: return ("Quota exceeded", .danger, false, nil, account.capabilities.canPauseResume ? "pause" : nil)
             case .available: return ("Active", .active, true, nil, account.capabilities.canPauseResume ? "pause" : nil)
-            case .unavailable: return ("Unavailable", .danger, false, nil, nil)
+            // A server-side block (e.g. a stale quota cooldown) can be cleared from here.
+            case .unavailable: return ("Unavailable", .danger, false, account.capabilities.canResetCooldown ? "clock.arrow.circlepath" : nil, account.capabilities.canResetCooldown ? "cooldown" : nil)
             case .unknown: return ("Unknown", .warning, false, nil, nil)
             }
         }()
@@ -1847,6 +1853,23 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private var globalHotKey: GlobalHotKey?
     private var hotKeyRegistrationFailed = false
     private var deliveredAlertKeys: Set<String> = []
+    private static let deliveredExpiryDefaultsKey = "poolbar.deliveredResetExpiryAlerts.v1"
+    private lazy var deliveredExpiryKeys: Set<String> = {
+        let stored = UserDefaults.standard.dictionary(forKey: Self.deliveredExpiryDefaultsKey) as? [String: Double] ?? [:]
+        return Set(stored.keys)
+    }()
+
+    /// Keeps only records whose credit has not expired yet (the key embeds the expiry timestamp).
+    private func persistDeliveredExpiryKeys(now: Date) {
+        var kept: [String: Double] = [:]
+        for key in deliveredExpiryKeys {
+            let parts = key.split(separator: "|")
+            guard parts.count >= 5, let expiry = Double(parts[parts.count - 2]), expiry > now.timeIntervalSince1970 else { continue }
+            kept[key] = expiry
+        }
+        deliveredExpiryKeys = Set(kept.keys)
+        UserDefaults.standard.set(kept, forKey: Self.deliveredExpiryDefaultsKey)
+    }
     private var notificationAuthRequested = false
     private var promptedTotpSourceIDs: Set<String> = []
 
@@ -1988,20 +2011,20 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 }
             }
 
-            for opt in quota.resetOptions {
+            // Unused reset credits are lost on expiry: announce at 48h, 12h and 3h before. The record
+            // is kept on disk so a restart does not repeat a notification that was already shown.
+            for opt in quota.resetOptions where opt.remainingCount > 0 {
                 guard let exp = opt.expiresAt else { continue }
                 let leftSec = exp.timeIntervalSince(now)
-                if leftSec > 0 && leftSec <= 172_800 {
-                    let key = "expiry|\(acct.id)|\(opt.id)"
-                    if !deliveredAlertKeys.contains(key) {
-                        deliveredAlertKeys.insert(key)
-                        postNotification(
-                            id: key,
-                            title: "Reset Credit Expiring Soon",
-                            body: "\(acct.displayName): \(opt.buttonTitle) expires in \(shortDuration(leftSec))."
-                        )
-                    }
-                }
+                let prefix = "expiry|\(acct.id)|\(opt.id)|\(Int(exp.timeIntervalSince1970))"
+                guard let alert = resetExpiryAlertToDeliver(left: leftSec, delivered: deliveredExpiryKeys, keyPrefix: prefix) else { continue }
+                deliveredExpiryKeys.formUnion(alert.covered)
+                persistDeliveredExpiryKeys(now: now)
+                postNotification(
+                    id: alert.key,
+                    title: "Reset Credit Expiring · \(acct.displayName)",
+                    body: "\(opt.buttonTitle) expires in \(shortDuration(leftSec)). Use it before it is lost."
+                )
             }
         }
 
@@ -2469,10 +2492,6 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         if let totpServer = store.pendingTotpSource {
             menu.addItem(menuAction("Enter 2FA Code for \(totpServer.name)…", "lock.shield", #selector(promptPendingTotpAction(_:)), payload: totpServer))
         }
-        let coolingCount = all.filter { $0.inCooldown && $0.capabilities.canResetCooldown }.count
-        if coolingCount > 0 {
-            menu.addItem(menuAction("Reset All Cooldowns (\(coolingCount))", "clock.arrow.circlepath", #selector(resetAllCooldownsAction)))
-        }
         menu.addItem(menuAction("Settings…", "gearshape", #selector(openSettings), key: ","))
         menu.addItem(menuAction("Check for Updates…", "arrow.triangle.2.circlepath", #selector(checkUpdates)))
         menu.addItem(.separator())
@@ -2624,15 +2643,6 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         )
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(report, forType: .string)
-    }
-
-    @objc private func resetAllCooldownsAction() {
-        Task {
-            let result = await store.resetAllCooldowns()
-            if result.failed > 0 {
-                showMessage("Cooldown Reset", "Cleared \(result.succeeded) account(s); \(result.failed) failed.")
-            }
-        }
     }
 
     @objc private func runAutoDetectAllAction() {

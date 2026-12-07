@@ -80,6 +80,10 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
     private var cachedVersion: String?
     private var cachedConnection: (revision: Int, remote: Bool)?
     private var claudeRateLimitUntil: Date?
+    private var claudeProfileFetchedAt: [String: Date] = [:]
+    private var claudeProfileCache: [String: [String: Any]] = [:]
+    private var claudeLivePlan: [String: String] = [:]
+    private static let claudeProfileTTL: TimeInterval = 600
 
     init(config: PoolServerSourceConfig) throws {
         guard let normalized = normalizeServerURL(config.baseURL), let url = URL(string: normalized) else {
@@ -197,7 +201,9 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         // Extract live rate-limit headers already captured by EasyCLIProxyAPI from proxied traffic.
         var embeddedQuotas: [String: AccountQuota] = [:]
         for (acct, file) in zip(accounts, files) {
-            if let embedded = parseEasyCPAEmbeddedQuota(from: file, plan: acct.plan) {
+            // The plan stored on the server can be stale (e.g. Pro after an upgrade); prefer the last live-verified one.
+            let knownPlan = acct.authIndex.flatMap { idx in lock.withLock { claudeLivePlan[idx] } } ?? acct.plan
+            if let embedded = parseEasyCPAEmbeddedQuota(from: file, plan: knownPlan) {
                 embeddedQuotas[acct.id] = embedded
             }
         }
@@ -311,6 +317,23 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             return quota.windows.isEmpty ? nil : quota
         }
         var header = ["Authorization": "Bearer $TOKEN$", "Accept": "application/json"]
+        if account.providerKind == .gemini || account.providerKind == .antigravity {
+            // Google Cloud Code quota summary; CLIProxyAPI substitutes the stored OAuth token for $TOKEN$.
+            header["Content-Type"] = "application/json"
+            var lastCode = 0
+            for endpoint in [
+                "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+                "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+            ] {
+                guard let (code, json) = try? await apiCallPOST(index: index, url: endpoint, header: header, data: "{}", revision: rev, timeoutMs: 10_000) else { continue }
+                lastCode = code
+                if (200..<300).contains(code), let json {
+                    let quota = AccountQuota(provider: account.providerKind.rawIdentifier, json: json)
+                    return quota.windows.isEmpty ? nil : quota
+                }
+            }
+            throw SourceError.server(lastCode, "Quota unavailable")
+        }
         let url: String
         switch account.providerKind {
         case .claude:
@@ -344,7 +367,14 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         let finalCreditHeaders = codexCreditHeaders
 
         async let usageTask = apiCallGET(index: index, url: url, header: reqHeaders, revision: rev)
-        async let claudeProfileTask: [String: Any]? = (account.providerKind == .claude && account.plan == nil)
+        // Read the live Claude profile, but at most once per profile TTL per account: the plan
+        // stored on the server goes stale after an upgrade, yet an extra Anthropic call on every
+        // refresh doubles the traffic and trips HTTP 429, which drops the reset-credit data.
+        let needsProfile = account.providerKind == .claude && lock.withLock {
+            Date().timeIntervalSince(claudeProfileFetchedAt[index] ?? .distantPast) >= Self.claudeProfileTTL
+        }
+        if needsProfile { lock.withLock { claudeProfileFetchedAt[index] = Date() } }
+        async let claudeProfileTask: [String: Any]? = needsProfile
             ? (try? await apiCallGET(index: index, url: "https://api.anthropic.com/api/oauth/profile", header: reqHeaders, revision: rev))
             : nil
         async let codexCreditsTask: [String: Any]? = account.providerKind == .codex
@@ -352,9 +382,17 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             : nil
 
         var quotaJSON = try await usageTask
-        if let profile = await claudeProfileTask { quotaJSON["claude_profile"] = profile }
+        if let profile = await claudeProfileTask {
+            lock.withLock { claudeProfileCache[index] = profile }
+            quotaJSON["claude_profile"] = profile
+        } else if account.providerKind == .claude, let cached = lock.withLock({ claudeProfileCache[index] }) {
+            quotaJSON["claude_profile"] = cached
+        }
         if let credits = await codexCreditsTask { quotaJSON["rate_limit_reset_credits"] = credits }
         let rawQuota = AccountQuota(provider: account.providerKind.rawIdentifier, json: quotaJSON)
+        if account.providerKind == .claude, quotaJSON["claude_profile"] != nil, let livePlan = rawQuota.plan {
+            lock.withLock { claudeLivePlan[index] = livePlan }
+        }
         let quota = rawQuota.plan == nil && account.plan != nil
             ? AccountQuota(
                 windows: rawQuota.windows,
@@ -885,7 +923,16 @@ final class CodexLBClient: @unchecked Sendable {
         let res = try await authorizedJSON(path: "/api/accounts/\(encoded)/usage-reset-credits", method: "GET")
         let inner = (res["rateLimitResetCredits"] ?? res["rate_limit_reset_credits"]) as? [String: Any]
         let count = quotaInt(inner?["availableCount"] ?? inner?["available_count"] ?? res["availableCount"] ?? res["available_count"]) ?? 0
-        let expiry = quotaDate(inner?["nearestExpiresAt"] ?? inner?["nearest_expires_at"] ?? res["nearestExpiresAt"] ?? res["nearest_expires_at"])
+        var expiry = quotaDate(inner?["nearestExpiresAt"] ?? inner?["nearest_expires_at"] ?? res["nearestExpiresAt"] ?? res["nearest_expires_at"])
+        if expiry == nil {
+            let items = (inner?["credits"] ?? inner?["items"] ?? res["credits"] ?? res["items"]) as? [[String: Any]] ?? []
+            let now = Date()
+            expiry = items
+                .filter { (($0["status"] as? String) ?? "available").lowercased() == "available" }
+                .compactMap { quotaDate($0["expiresAt"] ?? $0["expires_at"]) }
+                .filter { $0 > now }
+                .min()
+        }
         return (max(0, count), expiry)
     }
 
@@ -1007,12 +1054,14 @@ final class CodexLBClient: @unchecked Sendable {
         for acct in accounts {
             guard !acct.disabled && !acct.requiresLogin else { continue }
             let overviewCount = quotas[acct.id]?.resetCredits ?? 0
-            guard overviewCount == 0 else { continue }
+            let overviewExpiry = quotas[acct.id]?.creditExpiry
+            // Probe when the overview has no credits (cold snapshot) or has credits but no expiry time.
+            guard overviewCount == 0 || overviewExpiry == nil else { continue }
             let cached = lock.withLock { probedCredits[acct.rawAccountID] }
             if let cached {
                 let ttl: TimeInterval = cached.failed ? 60 : 300
                 if now.timeIntervalSince(cached.fetchedAt) < ttl {
-                    if !cached.failed && cached.count > 0, let existing = quotas[acct.id] {
+                    if !cached.failed && cached.count > 0, cached.expiresAt != nil || overviewCount == 0, let existing = quotas[acct.id] {
                         let exp = cached.expiresAt ?? existing.creditExpiry
                         let opt = QuotaResetOption(
                             id: "codexlb:\(acct.rawAccountID)",
@@ -1047,7 +1096,7 @@ final class CodexLBClient: @unchecked Sendable {
                         continue
                     }
                     lock.withLock { probedCredits[acct.rawAccountID] = (probed.count, probed.expiresAt, Date(), false) }
-                    if probed.count > 0, let existing = quotas[acct.id] {
+                    if probed.count > 0, probed.expiresAt != nil || (quotas[acct.id]?.resetCredits ?? 0) == 0, let existing = quotas[acct.id] {
                         let exp = probed.expiresAt ?? existing.creditExpiry
                         let opt = QuotaResetOption(
                             id: "codexlb:\(acct.rawAccountID)",
@@ -1241,5 +1290,241 @@ final class CodexLBClient: @unchecked Sendable {
             throw SourceError.invalidResponse("Expected JSON object")
         }
         return json
+    }
+}
+
+// MARK: - Sub2API Source Client
+//
+// NOT TESTED against a live Sub2API server. Written from the public source of
+// https://github.com/Wei-Shaw/sub2api (admin routes under /api/v1/admin, `x-api-key` admin key auth).
+// Response shapes are parsed defensively (optional {code,data} envelope, several list keys).
+
+/// Keychain account that stores a server source's secret (password, or the Sub2API admin API key).
+func serverPasswordKey(kind: PoolSourceKind, id: String) -> String {
+    switch kind {
+    case .easyCLIProxyAPI: return EasyCLIProxyAPIClient.passwordKey(for: id)
+    case .codexLB: return CodexLBClient.passwordKey(for: id)
+    case .sub2api: return Sub2APIClient.passwordKey(for: id)
+    case .direct: return "server.direct.password.\(id)"
+    }
+}
+
+/// Unwraps an optional `{ "code": 0, "message": "...", "data": ... }` envelope.
+func unwrapSub2APIEnvelope(_ value: Any?) throws -> Any? {
+    guard let dict = value as? [String: Any] else { return value }
+    if let code = quotaInt(dict["code"]), code != 0 {
+        throw SourceError.invalidResponse((dict["message"] as? String) ?? "Sub2API error \(code)")
+    }
+    return dict.keys.contains("data") ? dict["data"] : dict
+}
+
+/// Account rows from either a bare array or an object holding the array under a common key.
+func sub2apiItems(_ value: Any?) -> [[String: Any]] {
+    if let array = value as? [[String: Any]] { return array }
+    if let dict = value as? [String: Any] {
+        for key in ["items", "list", "accounts", "records", "data"] {
+            if let array = dict[key] as? [[String: Any]] { return array }
+        }
+    }
+    return []
+}
+
+func parseSub2APIAccount(_ file: [String: Any], config: PoolServerSourceConfig, now: Date = Date()) -> PoolAccount? {
+    let rawID = quotaInt(file["id"]).map(String.init) ?? (file["id"] as? String)
+    guard let rawID, !rawID.isEmpty else { return nil }
+    let name = ((file["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "account-\(rawID)"
+    let platform = (file["platform"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let provider = ProviderKind(rawProvider: platform)
+    let type = (file["type"] as? String ?? "").lowercased()
+    let status = (file["status"] as? String ?? "").lowercased()
+    let schedulable = file["schedulable"] as? Bool ?? true
+    let errorMessage = (file["error_message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+    let blockDates = ["rate_limit_reset_at", "overload_until", "temp_unschedulable_until"].compactMap { quotaDate(file[$0]) }.filter { $0 > now }
+    let inCooldown = !blockDates.isEmpty
+    let lowerError = errorMessage.lowercased()
+    let requiresLogin = lowerError.contains("invalid_grant") || lowerError.contains("re-auth") || lowerError.contains("reauth")
+    let hasError = status == "error" || !errorMessage.isEmpty
+    let disabled = ["inactive", "disabled"].contains(status) || !schedulable
+
+    let state: PoolAccountState = disabled ? .paused
+        : requiresLogin ? .reauthRequired
+        : inCooldown ? .cooling
+        : hasError ? .unavailable
+        : (status.isEmpty || status == "active" || status == "ok") ? .available
+        : .unknown
+
+    let authMethod: String? = type.contains("oauth") || type.contains("setup") ? "OAuth" : type.contains("api") ? "API Key" : nil
+    var caps = PoolAccountCapabilities()
+    caps.canPauseResume = true
+    caps.canResetCooldown = true
+    caps.dashboardURL = URL(string: config.baseURL)
+    return PoolAccount(
+        id: "sub2api:\(config.id):\(rawID)",
+        sourceID: config.id,
+        sourceKind: .sub2api,
+        sourceName: config.name,
+        rawAccountID: rawID,
+        authIndex: nil,
+        accountID: nil,
+        providerKind: provider,
+        displayName: name,
+        detailSubtitle: platform.isEmpty ? "#\(rawID)" : "\(platform) · #\(rawID)",
+        note: nil,
+        disabled: disabled,
+        requiresLogin: requiresLogin,
+        inCooldown: inCooldown,
+        cooldownCount: blockDates.count,
+        state: state,
+        plan: nil,
+        priority: quotaInt(file["priority"]),
+        routingPolicy: nil,
+        securityWorkAuthorized: false,
+        limitWarmupEnabled: nil,
+        quotaPlugin: nil,
+        runtimeRequests: nil,
+        authMethod: authMethod,
+        capabilities: caps
+    )
+}
+
+/// Sub2API reports Anthropic windows under the same keys as `/api/oauth/usage`
+/// (`five_hour`, `seven_day`, `seven_day_sonnet`, plus `seven_day_fable`), so Claude reuses that parser.
+/// Other platforms report their own shapes and are not mapped yet.
+func sub2apiQuota(from usage: [String: Any], provider: ProviderKind, now: Date = Date()) -> AccountQuota? {
+    guard provider == .claude else { return nil }
+    var json = usage
+    if json["iguana_necktie"] == nil, let fable = json["seven_day_fable"] as? [String: Any] {
+        json["iguana_necktie"] = fable
+    }
+    let quota = AccountQuota(provider: "claude", json: json, now: now)
+    return quota.windows.isEmpty ? nil : quota
+}
+
+final class Sub2APIClient: @unchecked Sendable {
+    let config: PoolServerSourceConfig
+    private let baseURL: URL
+    private let session: URLSession
+    private let lock = NSLock()
+    private var quotaCache: [String: (at: Date, quota: AccountQuota?)] = [:]
+    private static let quotaTTL: TimeInterval = 60
+    private static let pageSize = 200
+    private static let maxPages = 10
+
+    init(config: PoolServerSourceConfig) throws {
+        guard let normalized = normalizeServerURL(config.baseURL), let url = URL(string: normalized) else {
+            throw SourceError.invalidURL
+        }
+        self.config = config
+        self.baseURL = url
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 30
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.session = URLSession(configuration: cfg)
+    }
+
+    static func passwordKey(for sourceID: String) -> String { "server.sub2api.password.\(sourceID)" }
+
+    func invalidate() { session.invalidateAndCancel() }
+
+    private func send(_ path: String, method: String = "GET", body: [String: Any]? = nil, apiKey: String? = nil) async throws -> Any? {
+        let key = apiKey ?? PoolBarKeychain.read(account: Self.passwordKey(for: config.id))
+        guard let key, !key.isEmpty else { throw SourceError.loginRequired(config.name) }
+        guard let url = joinServerURL(baseURL, "/api/v1/admin" + path) else { throw SourceError.invalidURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue(key, forHTTPHeaderField: "x-api-key")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, resp) = try await sourceData(session, for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let parsed = data.isEmpty ? nil : try? JSONSerialization.jsonObject(with: data)
+        if code == 401 || code == 403 {
+            throw SourceError.authFailed("Sub2API rejected the admin API key (HTTP \(code)).")
+        }
+        guard (200..<300).contains(code) else {
+            let message = ((parsed as? [String: Any])?["message"] as? String) ?? "Request failed"
+            throw SourceError.server(code, message)
+        }
+        return try unwrapSub2APIEnvelope(parsed)
+    }
+
+    private func fetchAccountRows(apiKey: String? = nil, firstPageOnly: Bool = false) async throws -> (rows: [[String: Any]], total: Int?) {
+        var rows: [[String: Any]] = []
+        var total: Int?
+        let size = firstPageOnly ? 1 : Self.pageSize
+        for page in 1...(firstPageOnly ? 1 : Self.maxPages) {
+            let payload = try await send("/accounts?page=\(page)&page_size=\(size)", apiKey: apiKey)
+            let batch = sub2apiItems(payload)
+            if total == nil, let dict = payload as? [String: Any] { total = quotaInt(dict["total"]) }
+            rows.append(contentsOf: batch)
+            if batch.isEmpty || (total ?? rows.count) <= rows.count || batch.count < size { break }
+        }
+        return (rows, total)
+    }
+
+    func testConnection(password: String? = nil) async throws -> ServerConnectionTestResult {
+        let result = try await fetchAccountRows(apiKey: password, firstPageOnly: true)
+        let count = result.total ?? result.rows.count
+        return ServerConnectionTestResult(version: nil, accountCount: count,
+                                          summary: "Sub2API · \(count) account\(count == 1 ? "" : "s") · not tested")
+    }
+
+    func fetchSnapshot(period: UsagePeriod) async throws -> ServerSourceSnapshot {
+        let (rows, _) = try await fetchAccountRows()
+        let accounts = rows.compactMap { parseSub2APIAccount($0, config: config) }
+
+        var quotas: [String: AccountQuota] = [:]
+        var failed: Set<String> = []
+        let now = Date()
+        let targets = accounts.filter { !$0.disabled && $0.providerKind == .claude }
+        for offset in stride(from: 0, to: targets.count, by: 4) {
+            let batch = Array(targets.dropFirst(offset).prefix(4))
+            await withTaskGroup(of: (String, AccountQuota?, Bool).self) { group in
+                for acct in batch {
+                    let cached = lock.withLock { quotaCache[acct.id] }
+                    if let cached, now.timeIntervalSince(cached.at) < Self.quotaTTL {
+                        group.addTask { (acct.id, cached.quota, false) }
+                        continue
+                    }
+                    group.addTask {
+                        do {
+                            let usage = try await self.send("/accounts/\(acct.rawAccountID)/usage") as? [String: Any]
+                            let quota = usage.flatMap { sub2apiQuota(from: $0, provider: acct.providerKind) }
+                            self.lock.withLock { self.quotaCache[acct.id] = (Date(), quota) }
+                            return (acct.id, quota, false)
+                        } catch {
+                            return (acct.id, nil, true)
+                        }
+                    }
+                }
+                for await (id, quota, didFail) in group {
+                    if let quota { quotas[id] = quota } else if didFail { failed.insert(id) }
+                }
+            }
+        }
+        return ServerSourceSnapshot(
+            sourceID: config.id, accounts: accounts, quotas: quotas, failedQuotaIDs: failed,
+            liveQuotasFetched: true, usageByAccount: [:], overview: nil, serverVersion: nil,
+            statusSummary: "Sub2API · \(accounts.count) account\(accounts.count == 1 ? "" : "s") · not tested"
+        )
+    }
+
+    func setSchedulable(_ account: PoolAccount, schedulable: Bool) async throws {
+        _ = try await send("/accounts/\(account.rawAccountID)/schedulable", method: "POST", body: ["schedulable": schedulable])
+        _ = lock.withLock { quotaCache.removeValue(forKey: account.id) }
+    }
+
+    func resetCooldown(for account: PoolAccount) async throws {
+        _ = try await send("/accounts/\(account.rawAccountID)/clear-rate-limit", method: "POST")
+        if account.state == .unavailable {
+            _ = try? await send("/accounts/\(account.rawAccountID)/clear-error", method: "POST")
+        }
+        _ = lock.withLock { quotaCache.removeValue(forKey: account.id) }
     }
 }

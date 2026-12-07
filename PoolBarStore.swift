@@ -177,6 +177,7 @@ final class PoolBarStore: ObservableObject {
     private let statusMonitor = ProviderStatusMonitor()
     private var cpaClients: [String: EasyCLIProxyAPIClient] = [:]
     private var codexLBClients: [String: CodexLBClient] = [:]
+    private var sub2apiClients: [String: Sub2APIClient] = [:]
     private var lastDirectQuotaFetch: Date?
     private var lastCPAQuotaFetch: Date?
     private var lastExpiredResetRefresh: Date?
@@ -356,21 +357,6 @@ final class PoolBarStore: ObservableObject {
         )
     }
 
-    func resetAllCooldowns() async -> (succeeded: Int, failed: Int) {
-        let cooling = visibleAccounts.filter { $0.inCooldown && $0.capabilities.canResetCooldown }
-        var ok = 0
-        var fail = 0
-        for acct in cooling {
-            do {
-                try await resetCooldown(acct)
-                ok += 1
-            } catch {
-                fail += 1
-            }
-        }
-        return (ok, fail)
-    }
-
     // MARK: - Persistence
 
     private func save<T: Encodable>(_ value: T, key: String) {
@@ -452,7 +438,7 @@ final class PoolBarStore: ObservableObject {
             loginRole: loginRole
         )
         if let password, !password.isEmpty {
-            let key = kind == .easyCLIProxyAPI ? EasyCLIProxyAPIClient.passwordKey(for: config.id) : CodexLBClient.passwordKey(for: config.id)
+            let key = serverPasswordKey(kind: kind, id: config.id)
             PoolBarKeychain.save(password, account: key)
         }
         serverSources.append(config)
@@ -466,8 +452,9 @@ final class PoolBarStore: ObservableObject {
         serverSources[idx] = normalizedConfig
         cpaClients.removeValue(forKey: updated.id)?.invalidate()
         codexLBClients.removeValue(forKey: updated.id)?.invalidate()
+        sub2apiClients.removeValue(forKey: updated.id)?.invalidate()
         if let newPassword, !newPassword.isEmpty {
-            let key = updated.kind == .easyCLIProxyAPI ? EasyCLIProxyAPIClient.passwordKey(for: updated.id) : CodexLBClient.passwordKey(for: updated.id)
+            let key = serverPasswordKey(kind: updated.kind, id: updated.id)
             PoolBarKeychain.save(newPassword, account: key)
         }
         Task { await refresh(forceQuotas: true) }
@@ -495,10 +482,9 @@ final class PoolBarStore: ObservableObject {
         serverSources[idx] = normalizedConfig
         cpaClients.removeValue(forKey: normalizedConfig.id)?.invalidate()
         codexLBClients.removeValue(forKey: normalizedConfig.id)?.invalidate()
+        sub2apiClients.removeValue(forKey: normalizedConfig.id)?.invalidate()
         if let newPassword, !newPassword.isEmpty {
-            let key = normalizedConfig.kind == .easyCLIProxyAPI
-                ? EasyCLIProxyAPIClient.passwordKey(for: normalizedConfig.id)
-                : CodexLBClient.passwordKey(for: normalizedConfig.id)
+            let key = serverPasswordKey(kind: normalizedConfig.kind, id: normalizedConfig.id)
             PoolBarKeychain.save(newPassword, account: key)
         }
         Task { await refresh(forceQuotas: true) }
@@ -508,8 +494,10 @@ final class PoolBarStore: ObservableObject {
     func removeServerSource(id: String) {
         cpaClients.removeValue(forKey: id)?.invalidate()
         codexLBClients.removeValue(forKey: id)?.invalidate()
+        sub2apiClients.removeValue(forKey: id)?.invalidate()
         PoolBarKeychain.delete(account: EasyCLIProxyAPIClient.passwordKey(for: id))
         PoolBarKeychain.delete(account: CodexLBClient.passwordKey(for: id))
+        PoolBarKeychain.delete(account: Sub2APIClient.passwordKey(for: id))
         let removedAccountIDs = Set(accounts.filter { $0.sourceID == id }.map(\.id))
         serverSources.removeAll { $0.id == id }
         accounts.removeAll { $0.sourceID == id }
@@ -543,10 +531,7 @@ final class PoolBarStore: ObservableObject {
         let effectivePassword: String? = {
             if let password, !password.isEmpty { return password }
             if let existingSourceID {
-                let key = kind == .easyCLIProxyAPI
-                    ? EasyCLIProxyAPIClient.passwordKey(for: existingSourceID)
-                    : CodexLBClient.passwordKey(for: existingSourceID)
-                return PoolBarKeychain.read(account: key)
+                return PoolBarKeychain.read(account: serverPasswordKey(kind: kind, id: existingSourceID))
             }
             return nil
         }()
@@ -557,6 +542,10 @@ final class PoolBarStore: ObservableObject {
             return try await client.testConnection(password: effectivePassword)
         case .codexLB:
             let client = try CodexLBClient(config: tempConfig)
+            defer { client.invalidate() }
+            return try await client.testConnection(password: effectivePassword)
+        case .sub2api:
+            let client = try Sub2APIClient(config: tempConfig)
             defer { client.invalidate() }
             return try await client.testConnection(password: effectivePassword)
         case .direct:
@@ -607,6 +596,8 @@ final class PoolBarStore: ObservableObject {
         case .codexLB:
             let client = try codexLBClient(forID: account.sourceID)
             return try await client.startOAuth(account: account)
+        case .sub2api:
+            throw SourceError.invalidResponse("Re-authenticate this account in the Sub2API dashboard.")
         case .direct:
             throw SourceError.invalidResponse("Use direct sign-in for direct accounts.")
         }
@@ -620,7 +611,7 @@ final class PoolBarStore: ObservableObject {
         case .codexLB:
             let client = try codexLBClient(forID: session.sourceID)
             try await client.finishOAuth(session, callback: callback)
-        case .direct:
+        case .sub2api, .direct:
             break
         }
         await refresh(forceQuotas: true)
@@ -718,6 +709,7 @@ final class PoolBarStore: ObservableObject {
         enum ServerJob {
             case cpa(PoolServerSourceConfig, EasyCLIProxyAPIClient)
             case codexLB(PoolServerSourceConfig, CodexLBClient)
+            case sub2api(PoolServerSourceConfig, Sub2APIClient)
             case failed(PoolServerSourceConfig, String)
         }
         let serverJobs: [ServerJob] = enabledServers.compactMap { server in
@@ -727,6 +719,8 @@ final class PoolBarStore: ObservableObject {
                     return .cpa(server, try cpaClient(for: server))
                 case .codexLB:
                     return .codexLB(server, try codexLBClient(for: server))
+                case .sub2api:
+                    return .sub2api(server, try sub2apiClient(for: server))
                 case .direct:
                     return nil
                 }
@@ -752,6 +746,13 @@ final class PoolBarStore: ObservableObject {
                             return .success(server, snap)
                         } catch SourceError.totpRequired {
                             return .totp(server)
+                        } catch {
+                            return .failure(server, error.localizedDescription, isLocalNetworkBlockedError(error))
+                        }
+                    case .sub2api(let server, let client):
+                        do {
+                            let snap = try await client.fetchSnapshot(period: period)
+                            return .success(server, snap)
                         } catch {
                             return .failure(server, error.localizedDescription, isLocalNetworkBlockedError(error))
                         }
@@ -1076,6 +1077,10 @@ final class PoolBarStore: ObservableObject {
                 let client = try codexLBClient(forID: account.sourceID)
                 try await client.pauseOrReactivate(account, pause: nextDisabled)
                 await refresh(forceQuotas: false)
+            case .sub2api:
+                let client = try sub2apiClient(forID: account.sourceID)
+                try await client.setSchedulable(account, schedulable: !nextDisabled)
+                await refresh(forceQuotas: !nextDisabled)
             }
         } catch {
             restoreAccount(previousAccount)
@@ -1103,7 +1108,7 @@ final class PoolBarStore: ObservableObject {
                 let client = try codexLBClient(forID: account.sourceID)
                 try await client.updateRoutingPolicy(account, policy: next)
                 await refresh(forceQuotas: false)
-            case .direct:
+            case .direct, .sub2api:
                 break
             }
         } catch {
@@ -1157,6 +1162,8 @@ final class PoolBarStore: ObservableObject {
                 let client = try codexLBClient(forID: account.sourceID)
                 try await client.updateAlias(account, alias: trimmed)
                 await refresh(forceQuotas: false)
+            case .sub2api:
+                break
             }
         } catch {
             restoreAccount(previousAccount)
@@ -1165,7 +1172,7 @@ final class PoolBarStore: ObservableObject {
     }
 
     func resetCooldown(_ account: PoolAccount) async throws {
-        guard account.sourceKind == .easyCLIProxyAPI, mutatingAccounts[account.id] == nil else { return }
+        guard account.sourceKind == .easyCLIProxyAPI || account.sourceKind == .sub2api, mutatingAccounts[account.id] == nil else { return }
         mutatingAccounts[account.id] = .cooldown
         defer { mutatingAccounts.removeValue(forKey: account.id) }
         let previousAccount = accounts.first(where: { $0.id == account.id })
@@ -1173,8 +1180,11 @@ final class PoolBarStore: ObservableObject {
             $0.updating(inCooldown: false, cooldownCount: 0, state: $0.disabled ? .paused : .available)
         }
         do {
-            let client = try cpaClient(forID: account.sourceID)
-            try await client.resetCooldown(for: account)
+            if account.sourceKind == .sub2api {
+                try await sub2apiClient(forID: account.sourceID).resetCooldown(for: account)
+            } else {
+                try await cpaClient(forID: account.sourceID).resetCooldown(for: account)
+            }
             await refresh(forceQuotas: false)
         } catch {
             restoreAccount(previousAccount)
@@ -1196,7 +1206,7 @@ final class PoolBarStore: ObservableObject {
             let client = try cpaClient(forID: account.sourceID)
             try await client.refreshToken(for: account)
             await refresh(forceQuotas: true)
-        case .codexLB:
+        case .codexLB, .sub2api:
             break
         }
     }
@@ -1238,6 +1248,8 @@ final class PoolBarStore: ObservableObject {
         case .codexLB:
             let client = try codexLBClient(forID: account.sourceID)
             result = try await client.consumeResetCredit(account, redeemRequestID: requestID)
+        case .sub2api:
+            throw SourceError.invalidResponse("Reset credits are not supported for Sub2API accounts.")
         }
         await refresh(forceQuotas: true)
         return result
@@ -1257,6 +1269,20 @@ final class PoolBarStore: ObservableObject {
             throw SourceError.invalidResponse("EasyCLIProxyAPI source not found.")
         }
         return try cpaClient(for: config)
+    }
+
+    private func sub2apiClient(for config: PoolServerSourceConfig) throws -> Sub2APIClient {
+        if let existing = sub2apiClients[config.id] { return existing }
+        let created = try Sub2APIClient(config: config)
+        sub2apiClients[config.id] = created
+        return created
+    }
+
+    private func sub2apiClient(forID id: String) throws -> Sub2APIClient {
+        guard let config = serverSources.first(where: { $0.id == id && $0.kind == .sub2api }) else {
+            throw SourceError.invalidResponse("Sub2API server not found.")
+        }
+        return try sub2apiClient(for: config)
     }
 
     private func codexLBClient(for config: PoolServerSourceConfig) throws -> CodexLBClient {

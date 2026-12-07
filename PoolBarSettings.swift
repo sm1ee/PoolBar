@@ -231,7 +231,7 @@ struct PoolBarSettingsView: View {
             }
 
             if store.serverSources.isEmpty {
-                Text("No EasyCLIProxyAPI or codex-lb servers added.")
+                Text("No EasyCLIProxyAPI, codex-lb or Sub2API servers added.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 6)
@@ -268,6 +268,7 @@ struct PoolBarSettingsView: View {
                 Picker("", selection: $newServerKind) {
                     Text("EasyCLIProxyAPI").tag(PoolSourceKind.easyCLIProxyAPI)
                     Text("codex-lb").tag(PoolSourceKind.codexLB)
+                    Text("Sub2API (not tested)").tag(PoolSourceKind.sub2api)
                 }
                 .labelsHidden()
                 .onValueChange(of: newServerKind) { kind in
@@ -275,10 +276,9 @@ struct PoolBarSettingsView: View {
                         suppressKindChangeClear = false
                         return
                     }
-                    if newServerURL == "http://127.0.0.1:9317" && kind == .codexLB {
-                        newServerURL = "http://127.0.0.1:2455"
-                    } else if newServerURL == "http://127.0.0.1:2455" && kind == .easyCLIProxyAPI {
-                        newServerURL = "http://127.0.0.1:9317"
+                    let defaults = ["http://127.0.0.1:9317", "http://127.0.0.1:2455", "http://127.0.0.1:8080"]
+                    if defaults.contains(newServerURL) {
+                        newServerURL = defaultServerURL(for: kind)
                     }
                     newServerTestMessage = nil
                     newServerLocalNetworkBlocked = false
@@ -307,8 +307,8 @@ struct PoolBarSettingsView: View {
             }
             if detectedInfo == nil || detectedInfo?.authRequired == true {
                 HStack {
-                    Text("Password:").frame(width: 72, alignment: .trailing)
-                    SecureField("Dashboard password (optional if open)", text: $newServerPassword)
+                    Text(newServerKind == .sub2api ? "Admin Key:" : "Password:").frame(width: 72, alignment: .trailing)
+                    SecureField(newServerKind == .sub2api ? "Sub2API admin API key (x-api-key)" : "Dashboard password (optional if open)", text: $newServerPassword)
                 }
             }
             if let formError {
@@ -408,7 +408,7 @@ struct PoolBarSettingsView: View {
             )
             newServerName = ""
             newServerPassword = ""
-            newServerURL = kind == .codexLB ? "http://127.0.0.1:2455" : "http://127.0.0.1:9317"
+            newServerURL = defaultServerURL(for: kind)
             formError = nil
             newServerTestMessage = nil
             newServerLocalNetworkBlocked = false
@@ -851,5 +851,13 @@ private extension View {
         } else {
             onChange(of: value, perform: action)
         }
+    }
+}
+
+private func defaultServerURL(for kind: PoolSourceKind) -> String {
+    switch kind {
+    case .codexLB: return "http://127.0.0.1:2455"
+    case .sub2api: return "http://127.0.0.1:8080"
+    default: return "http://127.0.0.1:9317"
     }
 }

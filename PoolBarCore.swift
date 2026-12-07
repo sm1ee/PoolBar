@@ -108,6 +108,7 @@ enum PoolSourceKind: String, Codable, CaseIterable, Identifiable {
     case direct = "direct"
     case easyCLIProxyAPI = "easycliproxyapi"
     case codexLB = "codex-lb"
+    case sub2api = "sub2api"
 
     var id: Self { self }
 
@@ -116,13 +117,17 @@ enum PoolSourceKind: String, Codable, CaseIterable, Identifiable {
         case .direct: return "Direct"
         case .easyCLIProxyAPI: return "CLIProxyAPI"
         case .codexLB: return "codex-lb"
+        case .sub2api: return "Sub2API"
         }
     }
+
+    /// Sources written from the public docs/source only, never run against a live server.
+    var isExperimental: Bool { self == .sub2api }
 }
 
 struct PoolServerSourceConfig: Codable, Equatable, Identifiable {
     let id: String
-    var kind: PoolSourceKind // .easyCLIProxyAPI or .codexLB
+    var kind: PoolSourceKind // .easyCLIProxyAPI, .codexLB or .sub2api
     var name: String
     var baseURL: String
     var enabled: Bool
@@ -574,6 +579,31 @@ enum QuotaResetKind: Equatable, Codable {
     case codexLBCredit
 }
 
+/// Reset credits are lost when they expire unused, so the remaining time is shown next to them.
+enum ResetExpiryUrgency: Equatable { case relaxed, soon, urgent }
+
+func resetExpiryInfo(_ expiresAt: Date?, now: Date = Date()) -> (text: String, urgency: ResetExpiryUrgency)? {
+    guard let expiresAt else { return nil }
+    let left = expiresAt.timeIntervalSince(now)
+    guard left > 0, left <= 7 * 86_400 else { return nil }
+    let urgency: ResetExpiryUrgency = left <= 6 * 3600 ? .urgent : left <= 48 * 3600 ? .soon : .relaxed
+    return ("\(shortDuration(left)) left", urgency)
+}
+
+/// Notification tiers (seconds before expiry), widest first.
+let resetExpiryAlertTiers: [(seconds: TimeInterval, tag: String)] = [(172_800, "48h"), (43_200, "12h"), (10_800, "3h")]
+
+/// The single tier to announce now, or nil. Already-passed wider tiers are marked delivered
+/// so that a credit first seen close to expiry produces one notification, not three.
+func resetExpiryAlertToDeliver(left: TimeInterval, delivered: Set<String>, keyPrefix: String) -> (key: String, covered: [String])? {
+    guard left > 0 else { return nil }
+    let reached = resetExpiryAlertTiers.filter { left <= $0.seconds }
+    guard let tightest = reached.last else { return nil }
+    let key = "\(keyPrefix)|\(tightest.tag)"
+    guard !delivered.contains(key) else { return nil }
+    return (key, reached.map { "\(keyPrefix)|\($0.tag)" })
+}
+
 struct QuotaResetOption: Equatable, Codable {
     let id: String
     let buttonTitle: String
@@ -926,7 +956,11 @@ struct AccountQuota: Equatable, Codable {
         if credits?["unlimited"] as? Bool == true {
             balance = "Unlimited"
         } else if let bal = quotaNumber(credits?["balance"]), bal > 0 {
-            balance = "\(bal.formatted()) credits"
+            // Codex pays with credits once a window is exhausted; say so instead of
+            // showing a bare 0% bar next to a balance.
+            let exhausted = (lowerProvider == "codex" || lowerProvider == "openai")
+                && windows.contains { ($0.remaining ?? 100) <= 0 }
+            balance = exhausted ? "Using credits · \(bal.formatted())" : "\(bal.formatted()) credits"
         } else if lowerProvider == "openrouter", let dataObj {
             if let rem = quotaNumber(dataObj["limit_remaining"]) {
                 balance = String(format: "$%.2f left", rem)
