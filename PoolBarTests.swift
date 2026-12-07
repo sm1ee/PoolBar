@@ -524,6 +524,62 @@ struct PoolBarTests {
         let expiredZero = QuotaWindow(label: "5h", remaining: 0, reset: now.addingTimeInterval(-60), duration: 18_000)
         assert(lowQuotaAlertKeys(accountID: "acct", windows: [expiredZero], now: now) == nil)
 
+        // 8. v0.5.9: EasyCLIProxyAPI embedded quota/model_quotas parser & Codable round-trip
+        let futureResetSec = Int(now.addingTimeInterval(3600 * 48).timeIntervalSince1970)
+        let pastResetSec = Int(now.addingTimeInterval(-3600).timeIntervalSince1970)
+        let cpaFileSample: [String: Any] = [
+            "quota": [
+                "observed_at": ISO8601DateFormatter.standard.string(from: now.addingTimeInterval(-10)),
+                "signals": [
+                    "Anthropic-Ratelimit-Unified-7d-Utilization": "0.64",
+                    "Anthropic-Ratelimit-Unified-7d-Reset": "\(futureResetSec)",
+                    "Anthropic-Ratelimit-Unified-7d-Status": "allowed",
+                ],
+            ],
+            "model_quotas": [
+                "claude-mythos-5-2": [
+                    "observed_at": ISO8601DateFormatter.standard.string(from: now.addingTimeInterval(-5)),
+                    "signals": [
+                        "Anthropic-Ratelimit-Unified-7d-Utilization": "0.64",
+                        "Anthropic-Ratelimit-Unified-7d-Reset": "\(futureResetSec)",
+                        "Anthropic-Ratelimit-Unified-7d_oi-Utilization": "1.0",
+                        "Anthropic-Ratelimit-Unified-7d_oi-Reset": "\(futureResetSec)",
+                        "Anthropic-Ratelimit-Unified-7d_oi-Status": "rejected",
+                    ],
+                ],
+                "claude-haiku-5-5": [
+                    "observed_at": ISO8601DateFormatter.standard.string(from: now.addingTimeInterval(-300)),
+                    "signals": [
+                        "Anthropic-Ratelimit-Unified-5h-Utilization": "0.90",
+                        "Anthropic-Ratelimit-Unified-5h-Reset": "\(pastResetSec)",
+                        "Anthropic-Ratelimit-Unified-7d-Utilization": "0.33",
+                        "Anthropic-Ratelimit-Unified-7d-Reset": "\(futureResetSec)",
+                    ],
+                ],
+            ],
+        ]
+        let embedded = parseEasyCPAEmbeddedQuota(from: cpaFileSample, plan: "Ultra", now: now)
+        assert(embedded != nil && embedded?.plan == "Ultra")
+        assert(embedded?.windows.map(\.label) == ["5h", "Weekly", "Fable / Mythos"])
+        assert(embedded?.windows[0].remaining == 100) // past 5h reset -> refreshed
+        assert(abs((embedded?.windows[1].remaining ?? 0) - 36.0) < 0.01) // newer 0.64 beats older 0.33
+        assert(embedded?.windows[2].remaining == 0) // 7d_oi at 1.0 -> 0%
+        let prevWithReset = AccountQuota(
+            windows: [],
+            plan: "Ultra",
+            resetCredits: 1,
+            creditExpiry: now.addingTimeInterval(86_400),
+            resetOptions: [QuotaResetOption(id: "g1", buttonTitle: "1 full", shortTitle: "Full", detailText: "Clears Weekly", remainingCount: 1, expiresAt: nil, kind: .claudeGrant(grantID: "g1", organizationID: "org1", clears: ["seven_day"], label: "Full"))]
+        )
+        let mergedEmbedded = embedded!.mergingMetadata(from: prevWithReset)
+        assert(mergedEmbedded.resetOptions.count == 1 && mergedEmbedded.resetCredits == 1 && mergedEmbedded.windows.count == 3)
+        let encodedQuota = try! JSONEncoder().encode(["k": mergedEmbedded])
+        let decodedQuota = try! JSONDecoder().decode([String: AccountQuota].self, from: encodedQuota)
+        assert(decodedQuota["k"] == mergedEmbedded)
+        assert(formatPlanName("default_claude_ai") == nil)
+        assert(formatPlanName("default_claude_max_20x") == "Ultra")
+        assert(formatPlanName("claude_pro") == "Pro")
+
         print("PoolBarTests passed")
     }
 }

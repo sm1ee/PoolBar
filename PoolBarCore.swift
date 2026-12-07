@@ -540,7 +540,7 @@ enum UsagePeriod: String, CaseIterable, Identifiable, Codable {
 
 // MARK: - Quota Windows & Reset Credits
 
-struct QuotaWindow: Equatable {
+struct QuotaWindow: Equatable, Codable {
     let label: String
     let remaining: Double?
     let reset: Date?
@@ -568,13 +568,13 @@ struct QuotaWindow: Equatable {
     }
 }
 
-enum QuotaResetKind: Equatable {
+enum QuotaResetKind: Equatable, Codable {
     case claudeGrant(grantID: String, organizationID: String?, clears: [String], label: String)
     case codexCredit(creditID: String?)
     case codexLBCredit
 }
 
-struct QuotaResetOption: Equatable {
+struct QuotaResetOption: Equatable, Codable {
     let id: String
     let buttonTitle: String
     let shortTitle: String
@@ -584,7 +584,7 @@ struct QuotaResetOption: Equatable {
     let kind: QuotaResetKind
 }
 
-struct AccountQuota: Equatable {
+struct AccountQuota: Equatable, Codable {
     let windows: [QuotaWindow]
     let plan: String?
     let balance: String?
@@ -981,6 +981,99 @@ struct AccountQuota: Equatable {
         let claudeExpiry = parsedClaudeResets.compactMap(\.expiresAt).filter { $0 > now }.min()
         creditExpiry = claudeExpiry ?? codexExpiry
     }
+
+    func mergingMetadata(from previous: AccountQuota?) -> AccountQuota {
+        guard let previous else { return self }
+        return AccountQuota(
+            windows: windows.isEmpty ? previous.windows : windows,
+            plan: plan ?? previous.plan,
+            balance: balance ?? previous.balance,
+            resetCredits: resetCredits ?? previous.resetCredits,
+            creditExpiry: creditExpiry ?? previous.creditExpiry,
+            resetOptions: resetOptions.isEmpty ? previous.resetOptions : resetOptions
+        )
+    }
+}
+
+/// Extracts live Anthropic unified rate-limit windows (`5h`, `Weekly`, `Fable / Mythos`)
+/// embedded by EasyCLIProxyAPI in each `/credentials` file's `quota` and `model_quotas` fields.
+/// These signals are captured directly from proxied inference responses (zero extra upstream calls).
+func parseEasyCPAEmbeddedQuota(from file: [String: Any], plan: String?, now: Date = Date()) -> AccountQuota? {
+    var entries: [(observedAt: Date, signals: [String: String])] = []
+
+    func appendEntry(_ raw: Any?) {
+        guard let dict = raw as? [String: Any],
+              let rawSignals = dict["signals"] as? [String: Any], !rawSignals.isEmpty else { return }
+        var lowered: [String: String] = [:]
+        for (k, v) in rawSignals {
+            if let s = v as? String {
+                lowered[k.lowercased()] = s
+            } else if let n = quotaNumber(v) {
+                lowered[k.lowercased()] = String(n)
+            }
+        }
+        guard !lowered.isEmpty else { return }
+        let obs = quotaDate(dict["observed_at"] ?? dict["observedAt"]) ?? Date.distantPast
+        entries.append((obs, lowered))
+    }
+
+    appendEntry(file["quota"])
+    if let modelQuotas = (file["model_quotas"] ?? file["modelQuotas"]) as? [String: Any] {
+        for (_, val) in modelQuotas {
+            appendEntry(val)
+        }
+    }
+    guard !entries.isEmpty else { return nil }
+
+    struct BestWindow {
+        let observedAt: Date
+        let window: QuotaWindow
+    }
+    let specs: [(prefix: String, label: String, duration: TimeInterval)] = [
+        ("5h", "5h", 18_000),
+        ("7d", "Weekly", 604_800),
+        ("7d_oi", "Fable / Mythos", 604_800),
+    ]
+    var bestByLabel: [String: BestWindow] = [:]
+
+    for entry in entries {
+        for spec in specs {
+            let base = "anthropic-ratelimit-unified-\(spec.prefix)-"
+            let rawUtil = entry.signals[base + "utilization"]
+            let rawReset = entry.signals[base + "reset"]
+            let rawStatus = entry.signals[base + "status"]?.lowercased()
+            guard rawUtil != nil || rawStatus != nil else { continue }
+
+            let resetDate = rawReset.flatMap { quotaDate($0) }
+            let remaining: Double
+            if let resetDate, resetDate <= now {
+                // Window reset has already passed since this traffic header was observed.
+                remaining = 100
+            } else if let util = rawUtil.flatMap(quotaNumber) {
+                let pctUsed = util <= 1.0 ? util * 100.0 : util
+                remaining = min(100, max(0, 100.0 - pctUsed))
+            } else if rawStatus == "rejected" {
+                remaining = 0
+            } else {
+                continue
+            }
+            let effectiveReset = (resetDate != nil && resetDate! <= now) ? nil : resetDate
+            let candidate = QuotaWindow(label: spec.label, remaining: remaining, reset: effectiveReset, duration: spec.duration)
+            if let existing = bestByLabel[spec.label] {
+                // Prefer the most recent observation; if timestamps tie, keep the tighter remaining value.
+                if entry.observedAt > existing.observedAt
+                    || (entry.observedAt == existing.observedAt && (candidate.remaining ?? 100) < (existing.window.remaining ?? 100)) {
+                    bestByLabel[spec.label] = BestWindow(observedAt: entry.observedAt, window: candidate)
+                }
+            } else {
+                bestByLabel[spec.label] = BestWindow(observedAt: entry.observedAt, window: candidate)
+            }
+        }
+    }
+
+    let orderedWindows = specs.compactMap { bestByLabel[$0.label]?.window }
+    guard !orderedWindows.isEmpty else { return nil }
+    return AccountQuota(windows: orderedWindows, plan: plan)
 }
 
 // MARK: - Parsing & Formatting Helpers
@@ -1132,6 +1225,7 @@ func formatPlanName(_ raw: String?) -> String? {
     case "free": return "Free"
     case "business": return "Business"
     case "individual": return "Individual"
+    case "default_claude_ai", "default", "unknown": return nil
     default:
         return trimmed.replacingOccurrences(of: "_", with: " ").capitalized
     }

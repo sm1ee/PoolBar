@@ -198,8 +198,33 @@ final class PoolBarStore: ObservableObject {
             return migrated
         }
         self.serverSources = Self.load([PoolServerSourceConfig].self, key: Self.serversKey) ?? []
+        self.quotas = Self.loadQuotaCache()
         if directAccounts != storedDirect { save(directAccounts, key: Self.directKey) }
         rebuildDirectAccountsSnapshot()
+    }
+
+    private static var quotaCacheURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("PoolBar", isDirectory: true).appendingPathComponent("quota-cache.json")
+    }
+
+    private static func loadQuotaCache() -> [String: AccountQuota] {
+        guard let data = try? Data(contentsOf: quotaCacheURL),
+              let decoded = try? JSONDecoder().decode([String: AccountQuota].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private static func saveQuotaCache(_ map: [String: AccountQuota]) {
+        let url = quotaCacheURL
+        Task.detached(priority: .utility) {
+            let dir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            guard let data = try? JSONEncoder().encode(map) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
     }
 
     var hasAnyConfiguredSource: Bool {
@@ -604,7 +629,7 @@ final class PoolBarStore: ObservableObject {
     // MARK: - Refresh Pipeline
 
     private func hasExpiredQuotaWindow(for sourceKind: PoolSourceKind, now: Date) -> Bool {
-        if let last = lastExpiredResetRefresh, now.timeIntervalSince(last) < 30 { return false }
+        if let last = lastExpiredResetRefresh, now.timeIntervalSince(last) < 120 { return false }
         return accounts.contains { acct in
             guard acct.sourceKind == sourceKind, !acct.disabled, !acct.requiresLogin,
                   let q = quotas[acct.id] else { return false }
@@ -798,7 +823,7 @@ final class PoolBarStore: ObservableObject {
 
         let liveEnabledServers = serverSources.filter(\.enabled)
         if !liveEnabledServers.isEmpty {
-            var cpaSucceeded = false
+            var cpaLiveFetched = false
             // Preserve configured server order and skip any servers deleted/disabled mid-refresh
             let orderedResults = liveEnabledServers.compactMap { srv in
                 serverResults.first {
@@ -811,13 +836,15 @@ final class PoolBarStore: ObservableObject {
             for result in orderedResults {
                 switch result {
                 case .success(let server, let snap):
-                    if server.kind == .easyCLIProxyAPI { cpaSucceeded = true }
+                    if server.kind == .easyCLIProxyAPI && snap.liveQuotasFetched {
+                        cpaLiveFetched = true
+                    }
                     if server.kind == .codexLB && pendingTotpSource?.id == server.id {
                         pendingTotpSource = nil
                     }
                     mergedAccounts.append(contentsOf: snap.accounts)
                     for (id, q) in snap.quotas {
-                        mergedQuotas[id] = q
+                        mergedQuotas[id] = q.mergingMetadata(from: mergedQuotas[id])
                         mergedErrors.remove(id)
                     }
                     for failedID in snap.failedQuotaIDs {
@@ -852,7 +879,7 @@ final class PoolBarStore: ObservableObject {
                     )
                 }
             }
-            if needCPAQuotas && cpaSucceeded {
+            if needCPAQuotas && cpaLiveFetched {
                 lastCPAQuotaFetch = Date()
             }
         }
@@ -863,7 +890,10 @@ final class PoolBarStore: ObservableObject {
         mergedErrors = mergedErrors.intersection(activeAccountIDs)
 
         accounts = mergedAccounts
-        quotas = mergedQuotas
+        if quotas != mergedQuotas {
+            quotas = mergedQuotas
+            Self.saveQuotaCache(mergedQuotas)
+        }
         quotaErrors = mergedErrors
         accountUsage = mergedUsage
         if let serverOverview = UsageOverview.merge(overviews) {

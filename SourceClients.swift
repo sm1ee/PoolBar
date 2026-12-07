@@ -43,6 +43,7 @@ struct ServerSourceSnapshot {
     let accounts: [PoolAccount]
     let quotas: [String: AccountQuota]
     let failedQuotaIDs: Set<String>
+    let liveQuotasFetched: Bool
     let usageByAccount: [String: AccountUsage]
     let overview: UsageOverview?
     let serverVersion: String?
@@ -78,6 +79,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
     private var authEpoch: UInt64 = 0
     private var cachedVersion: String?
     private var cachedConnection: (revision: Int, remote: Bool)?
+    private var claudeRateLimitUntil: Date?
 
     init(config: PoolServerSourceConfig) throws {
         guard let normalized = normalizeServerURL(config.baseURL), let url = URL(string: normalized) else {
@@ -192,6 +194,14 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             parseAccount(from: file, position: idx)
         }
 
+        // Extract live rate-limit headers already captured by EasyCLIProxyAPI from proxied traffic.
+        var embeddedQuotas: [String: AccountQuota] = [:]
+        for (acct, file) in zip(accounts, files) {
+            if let embedded = parseEasyCPAEmbeddedQuota(from: file, plan: acct.plan) {
+                embeddedQuotas[acct.id] = embedded
+            }
+        }
+
         var usageByAccountID: [String: AccountUsage] = [:]
         for acct in accounts {
             if let authIndex = acct.authIndex, let u = usageByAuth[authIndex] {
@@ -199,11 +209,18 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             }
         }
 
-        var quotas: [String: AccountQuota] = [:]
+        var quotas: [String: AccountQuota] = embeddedQuotas
         var failedQuotaIDs: Set<String> = []
+        var liveAttempted = 0
+        var liveSucceeded = 0
         if includeQuotas {
-            for offset in stride(from: 0, to: accounts.count, by: 4) {
-                let batch = Array(accounts.dropFirst(offset).prefix(4))
+            let activeAccounts = accounts.filter { !$0.disabled && $0.authIndex != nil }
+            let claudeAccounts = activeAccounts.filter { $0.providerKind == .claude }
+            let otherAccounts = activeAccounts.filter { $0.providerKind != .claude }
+
+            for offset in stride(from: 0, to: otherAccounts.count, by: 4) {
+                let batch = Array(otherAccounts.dropFirst(offset).prefix(4))
+                liveAttempted += batch.count
                 await withTaskGroup(of: (String, AccountQuota?, Bool).self) { group in
                     for acct in batch {
                         group.addTask {
@@ -218,13 +235,43 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
                     for await (id, q, failed) in group {
                         if let q {
                             quotas[id] = q
-                        } else if failed {
+                            liveSucceeded += 1
+                        } else if failed && embeddedQuotas[id] == nil {
                             failedQuotaIDs.insert(id)
                         }
                     }
                 }
             }
+
+            // Pace Claude /api/oauth/usage probes sequentially and back off immediately on HTTP 429
+            // so we never trigger Anthropic rate-limit bursts across accounts on the same server IP.
+            let inClaudeBackoff = lock.withLock { claudeRateLimitUntil.map { Date() < $0 } ?? false }
+            if !claudeAccounts.isEmpty && !inClaudeBackoff {
+                for (index, acct) in claudeAccounts.enumerated() {
+                    if index > 0 {
+                        try? await Task.sleep(for: .milliseconds(350))
+                    }
+                    liveAttempted += 1
+                    do {
+                        if let q = try await self.fetchQuota(for: acct, revision: managementRevision) {
+                            quotas[acct.id] = q
+                            liveSucceeded += 1
+                        }
+                    } catch SourceError.server(429, _) {
+                        lock.withLock { claudeRateLimitUntil = Date().addingTimeInterval(180) }
+                        if embeddedQuotas[acct.id] == nil {
+                            failedQuotaIDs.insert(acct.id)
+                        }
+                        break
+                    } catch {
+                        if embeddedQuotas[acct.id] == nil {
+                            failedQuotaIDs.insert(acct.id)
+                        }
+                    }
+                }
+            }
         }
+        let liveQuotasFetched = !includeQuotas || liveAttempted == 0 || liveSucceeded > 0
 
         let overview = (await overviewTask).flatMap(Self.parseOverview)
         let coreResp = await coreTask
@@ -243,6 +290,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             accounts: accounts,
             quotas: quotas,
             failedQuotaIDs: failedQuotaIDs,
+            liveQuotasFetched: liveQuotasFetched,
             usageByAccount: usageByAccountID,
             overview: overview,
             serverVersion: version,
@@ -296,7 +344,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         let finalCreditHeaders = codexCreditHeaders
 
         async let usageTask = apiCallGET(index: index, url: url, header: reqHeaders, revision: rev)
-        async let claudeProfileTask: [String: Any]? = account.providerKind == .claude
+        async let claudeProfileTask: [String: Any]? = (account.providerKind == .claude && account.plan == nil)
             ? (try? await apiCallGET(index: index, url: "https://api.anthropic.com/api/oauth/profile", header: reqHeaders, revision: rev))
             : nil
         async let codexCreditsTask: [String: Any]? = account.providerKind == .codex
@@ -306,7 +354,17 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         var quotaJSON = try await usageTask
         if let profile = await claudeProfileTask { quotaJSON["claude_profile"] = profile }
         if let credits = await codexCreditsTask { quotaJSON["rate_limit_reset_credits"] = credits }
-        let quota = AccountQuota(provider: account.providerKind.rawIdentifier, json: quotaJSON)
+        let rawQuota = AccountQuota(provider: account.providerKind.rawIdentifier, json: quotaJSON)
+        let quota = rawQuota.plan == nil && account.plan != nil
+            ? AccountQuota(
+                windows: rawQuota.windows,
+                plan: account.plan,
+                balance: rawQuota.balance,
+                resetCredits: rawQuota.resetCredits,
+                creditExpiry: rawQuota.creditExpiry,
+                resetOptions: rawQuota.resetOptions
+            )
+            : rawQuota
         guard !quota.windows.isEmpty else { return nil }
         return quota
     }
@@ -508,8 +566,13 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         let status = (file["status"] as? String ?? "").lowercased()
         let statusMsg = (file["status_message"] ?? file["statusMessage"]) as? String ?? ""
         let requiresLogin = !disabled && (status == "reauth" || status == "expired" || statusMsg.lowercased().contains("re-auth") || statusMsg.lowercased().contains("invalid_grant"))
-        let cooldowns = (file["model_cooldowns"] ?? file["modelCooldowns"]) as? [String: Any] ?? [:]
-        let cooldownCount = cooldowns.count
+        let cooldownDict = (file["model_cooldowns"] ?? file["modelCooldowns"]) as? [String: Any] ?? [:]
+        let cooldownArray = (file["cooldowns"] as? [[String: Any]] ?? []).filter { item in
+            let reason = (item["reason"] as? String ?? "").lowercased()
+            let rem = quotaNumber(item["remaining_seconds"] ?? item["remainingSeconds"]) ?? 0
+            return reason != "quota" && rem > 0
+        }
+        let cooldownCount = cooldownDict.count + cooldownArray.count
         let inCooldown = !disabled && (cooldownCount > 0 || status == "cooling" || status == "cooldown")
         let state: PoolAccountState = disabled ? .paused
             : requiresLogin ? .reauthRequired
@@ -529,10 +592,18 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         let accountID = (file["account_id"] ?? file["accountId"] ?? file["chatgpt_account_id"]) as? String
         let note = ((file["note"] ?? file["remark"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let priority = quotaInt(file["priority"])
-        let rawPlan = (file["plan_type"] ?? file["planType"] ?? file["chatgpt_plan_type"] ?? file["plan"]) as? String
-        let plan = formatPlanName(rawPlan)
+        let plan: String? = [
+            file["plan_type"],
+            file["planType"],
+            file["chatgpt_plan_type"],
+            file["plan"],
+            file["rate_limit_tier"],
+            file["rateLimitTier"],
+            file["organization_type"],
+            file["organizationType"],
+        ].compactMap { formatPlanName($0 as? String) }.first
         let plugin = (file["quota_plugin"] ?? file["quotaPlugin"]) as? String
-        let reqs = quotaInt(file["success_count"] ?? file["successCount"])
+        let reqs = quotaInt(file["success_count"] ?? file["successCount"] ?? file["success"])
 
         let caps = PoolAccountCapabilities(
             canPauseResume: true,
@@ -1027,6 +1098,7 @@ final class CodexLBClient: @unchecked Sendable {
             accounts: accounts,
             quotas: quotas,
             failedQuotaIDs: [],
+            liveQuotasFetched: true,
             usageByAccount: [:],
             overview: parsedOverview,
             serverVersion: ver,
