@@ -25,9 +25,11 @@ struct PoolBarSettingsView: View {
     @State private var formError: String?
     @State private var newServerTestMessage: String?
     @State private var newServerTestOK = false
+    @State private var newServerLocalNetworkBlocked = false
     @State private var testingNewServer = false
     @State private var detectingServer = false
     @State private var detectedInfo: DetectedServerInfo?
+    @State private var suppressKindChangeClear = false
 
     // Edit server form state
     @State private var editingServerID: String?
@@ -40,6 +42,8 @@ struct PoolBarSettingsView: View {
     @State private var serverTestStatus: [String: (ok: Bool, text: String)] = [:]
     @State private var testingServerIDs: Set<String> = []
     @State private var localNetworkBlockedServerIDs: Set<String> = []
+    @State private var pendingRemoveDirect: DirectAccountRecord?
+    @State private var pendingRemoveServer: PoolServerSourceConfig?
 
     enum SettingsTab: String, CaseIterable, Identifiable {
         case sources = "Sources"
@@ -77,6 +81,37 @@ struct PoolBarSettingsView: View {
             }
         }
         .frame(width: 580, height: 580)
+        .alert("Remove Direct Account?", isPresented: Binding(
+            get: { pendingRemoveDirect != nil },
+            set: { if !$0 { pendingRemoveDirect = nil } }
+        )) {
+            Button("Remove", role: .destructive) {
+                if let rec = pendingRemoveDirect {
+                    store.removeDirectAccount(id: rec.id)
+                }
+                pendingRemoveDirect = nil
+            }
+            Button("Cancel", role: .cancel) { pendingRemoveDirect = nil }
+        } message: {
+            Text("This removes \(pendingRemoveDirect?.email ?? "this account") and its saved credentials from PoolBar.")
+        }
+        .alert("Remove Server?", isPresented: Binding(
+            get: { pendingRemoveServer != nil },
+            set: { if !$0 { pendingRemoveServer = nil } }
+        )) {
+            Button("Remove", role: .destructive) {
+                if let srv = pendingRemoveServer {
+                    if editingServerID == srv.id { editingServerID = nil }
+                    localNetworkBlockedServerIDs.remove(srv.id)
+                    serverTestStatus.removeValue(forKey: srv.id)
+                    store.removeServerSource(id: srv.id)
+                }
+                pendingRemoveServer = nil
+            }
+            Button("Cancel", role: .cancel) { pendingRemoveServer = nil }
+        } message: {
+            Text("This removes \(pendingRemoveServer?.name ?? "this server") and its saved password from PoolBar.")
+        }
     }
 
     // MARK: - Sources Tab
@@ -106,7 +141,9 @@ struct PoolBarSettingsView: View {
                     directLoginButton(.antigravity, label: "Antigravity")
                     directLoginButton(.opencode, label: "OpenCode")
                     directLoginButton(.devin, label: "Devin")
-                    directLoginButton(.zcode, label: "Z.ai / ZCode")
+                    directLoginButton(.zcode, label: "Z.ai")
+                    directLoginButton(.openrouter, label: "OpenRouter")
+                    directLoginButton(.deepseek, label: "DeepSeek")
                 }
             }
             .controlSize(.small)
@@ -129,9 +166,16 @@ struct PoolBarSettingsView: View {
                                 .background(Color.accentColor.opacity(0.14))
                                 .clipShape(RoundedRectangle(cornerRadius: 4))
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(rec.email).font(.system(size: 12, weight: .medium))
+                                Text(rec.email)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
                                 if let note = rec.note, !note.isEmpty {
-                                    Text(note).font(.caption2).foregroundStyle(.secondary)
+                                    Text(note)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
                                 }
                             }
                             Spacer()
@@ -148,7 +192,7 @@ struct PoolBarSettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Button("Remove") {
-                                store.removeDirectAccount(id: rec.id)
+                                pendingRemoveDirect = rec
                             }
                             .controlSize(.small)
                         }
@@ -173,7 +217,11 @@ struct PoolBarSettingsView: View {
                     showingAddServer.toggle()
                     formError = nil
                     newServerTestMessage = nil
+                    newServerLocalNetworkBlocked = false
                     detectedInfo = nil
+                    if !showingAddServer {
+                        newServerPassword = ""
+                    }
                 }
                 .controlSize(.small)
             }
@@ -203,12 +251,17 @@ struct PoolBarSettingsView: View {
             HStack {
                 Text("URL:").frame(width: 72, alignment: .trailing)
                 TextField("Paste server URL (e.g. 127.0.0.1:9317 or :2455)", text: $newServerURL)
-                    .onChange(of: newServerURL) { _ in detectedInfo = nil }
+                    .onValueChange(of: newServerURL) { updatedURL in
+                        if updatedURL != detectedInfo?.baseURL {
+                            detectedInfo = nil
+                            newServerLocalNetworkBlocked = false
+                        }
+                    }
                 Button(detectingServer ? "Detecting…" : "Detect") {
                     detectNewServer()
                 }
                 .controlSize(.small)
-                .disabled(detectingServer)
+                .disabled(detectingServer || newServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             HStack {
                 Text("Type:").frame(width: 72, alignment: .trailing)
@@ -217,13 +270,18 @@ struct PoolBarSettingsView: View {
                     Text("codex-lb").tag(PoolSourceKind.codexLB)
                 }
                 .labelsHidden()
-                .onChange(of: newServerKind) { kind in
+                .onValueChange(of: newServerKind) { kind in
+                    if suppressKindChangeClear {
+                        suppressKindChangeClear = false
+                        return
+                    }
                     if newServerURL == "http://127.0.0.1:9317" && kind == .codexLB {
                         newServerURL = "http://127.0.0.1:2455"
                     } else if newServerURL == "http://127.0.0.1:2455" && kind == .easyCLIProxyAPI {
                         newServerURL = "http://127.0.0.1:9317"
                     }
                     newServerTestMessage = nil
+                    newServerLocalNetworkBlocked = false
                 }
                 if let info = detectedInfo {
                     Text(info.authRequired ? "Detected · Auth required" : "Detected · Open")
@@ -259,17 +317,23 @@ struct PoolBarSettingsView: View {
             if let msg = newServerTestMessage {
                 Text(msg).font(.caption).foregroundStyle(newServerTestOK ? .green : .orange)
             }
+            if newServerLocalNetworkBlocked {
+                Button("Open Local Network Settings…") {
+                    NSWorkspace.shared.open(localNetworkPrivacySettingsURL)
+                }
+                .buttonStyle(.link)
+                .font(.caption2)
+            }
             HStack {
                 Button(testingNewServer ? "Testing…" : "Test Connection") {
                     testNewServer()
                 }
-                .disabled(testingNewServer)
+                .disabled(testingNewServer || newServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Spacer()
                 Button("Connect") {
                     connectNewServerSmart()
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(detectingServer)
+                .disabled(detectingServer || testingNewServer || newServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(12)
@@ -281,12 +345,16 @@ struct PoolBarSettingsView: View {
         detectingServer = true
         formError = nil
         newServerTestMessage = nil
+        newServerLocalNetworkBlocked = false
         let raw = newServerURL
         Task {
             defer { detectingServer = false }
             if let info = await store.probeServer(rawURL: raw) {
                 detectedInfo = info
-                newServerKind = info.kind
+                if newServerKind != info.kind {
+                    suppressKindChangeClear = true
+                    newServerKind = info.kind
+                }
                 newServerURL = info.baseURL
                 if newServerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     newServerName = info.suggestedName
@@ -325,6 +393,11 @@ struct PoolBarSettingsView: View {
     }
 
     private func commitNewServer(kind: PoolSourceKind, name: String, url: String) {
+        if let normalized = normalizeServerURL(url),
+           store.serverSources.contains(where: { $0.kind == kind && (normalizeServerURL($0.baseURL) ?? $0.baseURL) == normalized }) {
+            formError = "This \(kind.displayName) server URL is already added."
+            return
+        }
         do {
             try store.addServerSource(
                 kind: kind,
@@ -335,8 +408,10 @@ struct PoolBarSettingsView: View {
             )
             newServerName = ""
             newServerPassword = ""
+            newServerURL = kind == .codexLB ? "http://127.0.0.1:2455" : "http://127.0.0.1:9317"
             formError = nil
             newServerTestMessage = nil
+            newServerLocalNetworkBlocked = false
             detectedInfo = nil
             showingAddServer = false
         } catch {
@@ -353,11 +428,14 @@ struct PoolBarSettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(health?.ok == true ? Color.green : (server.enabled ? Color.orange : Color.gray))
+                    .fill(!server.enabled ? Color.gray : (health?.ok == true ? Color.green : Color.orange))
                     .frame(width: 7, height: 7)
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
-                        Text(server.name).font(.system(size: 12, weight: .semibold))
+                        Text(server.name)
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         Text(server.kind.displayName)
                             .font(.caption2)
                             .padding(.horizontal, 5)
@@ -370,7 +448,11 @@ struct PoolBarSettingsView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    Text(server.baseURL).font(.caption2).foregroundStyle(.secondary)
+                    Text(server.baseURL)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     if testingServerIDs.contains(server.id) {
                         HStack(spacing: 4) {
                             ProgressView().controlSize(.mini)
@@ -389,7 +471,7 @@ struct PoolBarSettingsView: View {
                     } else if let err = health?.error {
                         Text(err).font(.caption2).foregroundStyle(.orange).lineLimit(3)
                     }
-                    if health?.localNetworkBlocked == true || localNetworkBlockedServerIDs.contains(server.id) {
+                    if health?.localNetworkBlocked == true || (health?.ok != true && localNetworkBlockedServerIDs.contains(server.id)) {
                         Button("Open Local Network Settings…") {
                             NSWorkspace.shared.open(localNetworkPrivacySettingsURL)
                         }
@@ -436,8 +518,7 @@ struct PoolBarSettingsView: View {
                 .controlSize(.small)
 
                 Button("Remove") {
-                    if editingServerID == server.id { editingServerID = nil }
-                    store.removeServerSource(id: server.id)
+                    pendingRemoveServer = server
                 }
                 .controlSize(.small)
             }
@@ -447,11 +528,15 @@ struct PoolBarSettingsView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("Name:").font(.caption).frame(width: 68, alignment: .trailing)
-                        TextField("Server name", text: $editName).controlSize(.small)
+                        TextField("Server name", text: $editName)
+                            .controlSize(.small)
+                            .onSubmit { saveEditedServer(server) }
                     }
                     HStack {
                         Text("URL:").font(.caption).frame(width: 68, alignment: .trailing)
-                        TextField("http://127.0.0.1:9317", text: $editURL).controlSize(.small)
+                        TextField("http://127.0.0.1:9317", text: $editURL)
+                            .controlSize(.small)
+                            .onSubmit { saveEditedServer(server) }
                     }
                     if server.kind == .codexLB {
                         HStack {
@@ -500,6 +585,7 @@ struct PoolBarSettingsView: View {
     private func testNewServer() {
         testingNewServer = true
         newServerTestMessage = nil
+        newServerLocalNetworkBlocked = false
         formError = nil
         let rawURL = newServerURL
         let pw = newServerPassword.isEmpty ? nil : newServerPassword
@@ -510,17 +596,23 @@ struct PoolBarSettingsView: View {
             if detectedInfo == nil, let info = await store.probeServer(rawURL: rawURL) {
                 detectedInfo = info
                 kind = info.kind
-                newServerKind = info.kind
+                if newServerKind != info.kind {
+                    suppressKindChangeClear = true
+                    newServerKind = info.kind
+                }
             }
             do {
                 let res = try await store.testServerConnection(kind: kind, rawURL: rawURL, password: pw, loginRole: role)
                 newServerTestOK = true
+                newServerLocalNetworkBlocked = false
                 newServerTestMessage = "Connected: \(res.summary)"
             } catch SourceError.totpRequired {
                 newServerTestOK = false
+                newServerLocalNetworkBlocked = false
                 newServerTestMessage = "Server reachable — 2FA TOTP code will be requested after connecting."
             } catch {
                 newServerTestOK = false
+                newServerLocalNetworkBlocked = isLocalNetworkBlockedError(error)
                 newServerTestMessage = error.localizedDescription
             }
         }
@@ -631,8 +723,9 @@ struct PoolBarSettingsView: View {
             }
             let activeProviders = Array(NSOrderedSet(array: store.visibleAccounts.map(\.providerKind))) as? [ProviderKind] ?? []
             if !activeProviders.isEmpty {
-                row("Providers:") {
-                    HStack(spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    Text("Providers:").frame(width: 96, alignment: .trailing).padding(.top, 2)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), alignment: .leading)], alignment: .leading, spacing: 6) {
                         ForEach(activeProviders, id: \.self) { provider in
                             Toggle(isOn: Binding(
                                 get: { !store.preferences.hiddenMenuBarProviders.contains(provider.rawIdentifier) },
@@ -644,7 +737,7 @@ struct PoolBarSettingsView: View {
                                 HStack(spacing: 4) {
                                     Image(nsImage: providerIconImage(provider, size: 12))
                                         .frame(width: 13, height: 13)
-                                    Text(provider.displayName)
+                                    Text(provider.displayName).lineLimit(1)
                                 }
                             }
                         }
@@ -666,8 +759,15 @@ struct PoolBarSettingsView: View {
             Text("Appearance & Menu").font(.system(size: 13, weight: .bold))
             row("Theme:") { picker(PoolTheme.allCases, $store.preferences.themeRaw) }
             row("Brightness:") {
-                Slider(value: $store.preferences.brightness, in: 0.3...2).frame(width: 180)
+                Slider(value: $store.preferences.brightness, in: 0.3...2)
+                    .frame(width: 165)
+                    .disabled(store.preferences.colors == .mono)
+                Text("\(Int((store.preferences.brightness * 100).rounded()))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 38, alignment: .trailing)
                 Button("Reset") { store.preferences.brightness = 1 }
+                    .disabled(store.preferences.colors == .mono)
             }
             row("Menu:") {
                 Toggle("Show usage summary", isOn: $store.preferences.showUsage)
@@ -685,13 +785,16 @@ struct PoolBarSettingsView: View {
             Text("General").font(.system(size: 13, weight: .bold))
             row("") {
                 Toggle("Launch PoolBar at login", isOn: $loginEnabled)
-                    .onChange(of: loginEnabled) { enabled in
+                    .onValueChange(of: loginEnabled) { enabled in
+                        let current = SMAppService.mainApp.status == .enabled
+                        guard enabled != current else { return }
                         do {
                             if enabled { try SMAppService.mainApp.register() }
                             else { try SMAppService.mainApp.unregister() }
                             loginError = SMAppService.mainApp.status == .requiresApproval
                                 ? "Approve in System Settings → Login Items." : nil
                         } catch {
+                            loginEnabled = SMAppService.mainApp.status == .enabled
                             loginError = error.localizedDescription
                         }
                     }
@@ -737,5 +840,16 @@ struct PoolBarSettingsView: View {
         Picker("", selection: selection) {
             ForEach(values, id: \.self) { value in Text(value.rawValue).tag(value.rawValue) }
         }.labelsHidden().fixedSize()
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func onValueChange<V: Equatable>(of value: V, perform action: @escaping (V) -> Void) -> some View {
+        if #available(macOS 14.0, *) {
+            onChange(of: value) { _, newValue in action(newValue) }
+        } else {
+            onChange(of: value, perform: action)
+        }
     }
 }

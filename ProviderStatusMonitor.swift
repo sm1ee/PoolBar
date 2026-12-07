@@ -19,6 +19,12 @@ struct ProviderIncident: Equatable {
     let pageURL: URL
 }
 
+enum ProviderStatusFetchResult: Equatable {
+    case operational
+    case incident(ProviderIncident)
+    case failed
+}
+
 final class ProviderStatusMonitor: @unchecked Sendable {
     private let session: URLSession
 
@@ -26,7 +32,14 @@ final class ProviderStatusMonitor: @unchecked Sendable {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 6
         cfg.timeoutIntervalForResource = 10
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpCookieStorage = nil
         self.session = URLSession(configuration: cfg)
+    }
+
+    deinit {
+        session.invalidateAndCancel()
     }
 
     static func endpoint(for provider: ProviderKind) -> (apiURL: URL, pageURL: URL)? {
@@ -54,23 +67,32 @@ final class ProviderStatusMonitor: @unchecked Sendable {
     static func parseStatusPage(provider: ProviderKind, data: Data, fallbackPageURL: URL) -> ProviderIncident? {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let status = json["status"] as? [String: Any],
-              let indicator = (status["indicator"] as? String)?.lowercased() else { return nil }
-        let severity = IncidentSeverity(rawValue: indicator) ?? (indicator == "none" ? .none : .minor)
+              let rawIndicator = status["indicator"] as? String else { return nil }
+        let indicator = rawIndicator.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if indicator.isEmpty || indicator == "none" || indicator == "operational" { return nil }
+        let severity = IncidentSeverity(rawValue: indicator) ?? .minor
         guard severity.isActive else { return nil }
-        let desc = (status["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Service disruption"
-        let pageURL = ((json["page"] as? [String: Any])?["url"] as? String).flatMap(URL.init(string:)) ?? fallbackPageURL
+        let rawDesc = (status["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let desc = rawDesc.isEmpty ? "Service disruption" : rawDesc
+        let parsedURL = ((json["page"] as? [String: Any])?["url"] as? String).flatMap(URL.init(string:))
+        let pageURL: URL = {
+            if let u = parsedURL, u.scheme?.lowercased() == "https", let h = u.host, !h.isEmpty {
+                return u
+            }
+            return fallbackPageURL
+        }()
         return ProviderIncident(provider: provider, severity: severity, description: desc, pageURL: pageURL)
     }
 
-    func fetchIncidents(for providers: Set<ProviderKind>) async -> [ProviderKind: ProviderIncident] {
+    func fetchStatusResults(for providers: Set<ProviderKind>) async -> [ProviderKind: ProviderStatusFetchResult] {
         let targets = providers.compactMap { p -> (ProviderKind, URL, URL)? in
             guard let ep = Self.endpoint(for: p) else { return nil }
             return (p, ep.apiURL, ep.pageURL)
         }
         guard !targets.isEmpty else { return [:] }
 
-        var results: [ProviderKind: ProviderIncident] = [:]
-        await withTaskGroup(of: (ProviderKind, ProviderIncident?).self) { group in
+        var results: [ProviderKind: ProviderStatusFetchResult] = [:]
+        await withTaskGroup(of: (ProviderKind, ProviderStatusFetchResult).self) { group in
             for (provider, apiURL, pageURL) in targets {
                 group.addTask {
                     var req = URLRequest(url: apiURL)
@@ -78,16 +100,29 @@ final class ProviderStatusMonitor: @unchecked Sendable {
                     guard let (data, resp) = try? await self.session.data(for: req),
                           let http = resp as? HTTPURLResponse,
                           (200..<300).contains(http.statusCode) else {
-                        return (provider, nil)
+                        return (provider, .failed)
                     }
-                    let incident = Self.parseStatusPage(provider: provider, data: data, fallbackPageURL: pageURL)
-                    return (provider, incident)
+                    if let incident = Self.parseStatusPage(provider: provider, data: data, fallbackPageURL: pageURL) {
+                        return (provider, .incident(incident))
+                    }
+                    return (provider, .operational)
                 }
             }
-            for await (provider, incident) in group {
-                if let incident { results[provider] = incident }
+            for await (provider, result) in group {
+                results[provider] = result
             }
         }
         return results
+    }
+
+    func fetchIncidents(for providers: Set<ProviderKind>) async -> [ProviderKind: ProviderIncident] {
+        let results = await fetchStatusResults(for: providers)
+        var incidents: [ProviderKind: ProviderIncident] = [:]
+        for (provider, result) in results {
+            if case .incident(let incident) = result {
+                incidents[provider] = incident
+            }
+        }
+        return incidents
     }
 }

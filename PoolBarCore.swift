@@ -415,7 +415,10 @@ func inferDirectAuthMethod(for record: DirectAccountRecord) -> String {
     case .claude, .codex, .copilot, .gemini, .antigravity, .grok, .kimi, .qwen:
         return "OAuth"
     case .devin:
-        return record.note?.contains("OMP") == true ? "OAuth" : "API Key"
+        if record.importSource?.hasPrefix("omp") == true || record.note?.contains("OMP") == true {
+            return "OAuth"
+        }
+        return "API Key"
     case .opencode, .zcode, .openrouter, .deepseek, .other:
         return "API Key"
     }
@@ -451,9 +454,18 @@ struct UsageOverview: Equatable {
     let timeline: [(date: Date, tokens: Double)]
 
     static func == (lhs: UsageOverview, rhs: UsageOverview) -> Bool {
-        lhs.totalRequests == rhs.totalRequests && lhs.successCount == rhs.successCount
-            && lhs.failureCount == rhs.failureCount && lhs.totalTokens == rhs.totalTokens
-            && lhs.estimatedCost == rhs.estimatedCost && lhs.timeline.count == rhs.timeline.count
+        guard lhs.totalRequests == rhs.totalRequests,
+              lhs.successCount == rhs.successCount,
+              lhs.failureCount == rhs.failureCount,
+              lhs.canceledCount == rhs.canceledCount,
+              lhs.totalTokens == rhs.totalTokens,
+              lhs.estimatedCost == rhs.estimatedCost,
+              lhs.pricedRequests == rhs.pricedRequests,
+              lhs.timeline.count == rhs.timeline.count else { return false }
+        for (a, b) in zip(lhs.timeline, rhs.timeline) {
+            if a.date != b.date || a.tokens != b.tokens { return false }
+        }
+        return true
     }
 
     var errorRate: Double {
@@ -520,7 +532,7 @@ enum UsagePeriod: String, CaseIterable, Identifiable, Codable {
         [
             "startMs": Int64(end.addingTimeInterval(-seconds).timeIntervalSince1970 * 1000),
             "endMs": Int64(end.timeIntervalSince1970 * 1000),
-            "bucket": self == .day ? "hour" : "day",
+            "bucket": self == .month ? "day" : "hour",
             "timezoneOffsetMinutes": -TimeZone.current.secondsFromGMT(for: end) / 60,
         ]
     }
@@ -535,21 +547,22 @@ struct QuotaWindow: Equatable {
     let duration: TimeInterval?
 
     func pace(now: Date = Date()) -> (expected: Double, text: String)? {
-        guard let remaining, let reset, let duration, duration > 0 else { return nil }
+        guard let rawRemaining = remaining, let reset, let duration, duration > 0 else { return nil }
+        let clampedRemaining = min(100, max(0, rawRemaining))
         let until = reset.timeIntervalSince(now)
         guard until > 0, until < duration else { return nil }
         let expected = min(100, max(0, until / duration * 100))
+        if clampedRemaining <= 0.1 { return (expected, "Empty until reset") }
         let elapsed = duration - until
-        let used = 100 - remaining
+        let used = 100 - clampedRemaining
         guard elapsed >= max(300, duration * 0.05) else { return nil }
         if used <= 0.1 { return (expected, "Unused") }
-        if remaining <= 0.1 { return (expected, "Empty until reset") }
         let rate = used / elapsed
-        let remainingTime = remaining / rate
+        let remainingTime = clampedRemaining / rate
         if remainingTime < until - 60 {
             return (expected, "Runs out in \(shortDuration(remainingTime))")
         }
-        let reserve = Int((remaining - rate * until).rounded())
+        let reserve = Int((clampedRemaining - rate * until).rounded())
         if reserve >= 5 { return (expected, "\(reserve)% in reserve") }
         return (expected, "On pace")
     }
@@ -954,15 +967,17 @@ struct AccountQuota: Equatable {
         resetOptions = parsedClaudeResets + (parsedCodexReset.map { [$0] } ?? [])
 
         let reset = (json["rate_limit_reset_credits"] ?? json["rateLimitResetCredits"]) as? [String: Any]
-        let codexCount = (reset?["applicable_available_count"] ?? reset?["applicableAvailableCount"]
-            ?? reset?["available_count"] ?? reset?["availableCount"]).flatMap(quotaInt)
+        let codexCount = parsedCodexReset?.remainingCount
+            ?? (reset?["applicable_available_count"] ?? reset?["applicableAvailableCount"]
+                ?? reset?["available_count"] ?? reset?["availableCount"]).flatMap(quotaInt)
         let claudeCount = parsedClaudeResets.isEmpty ? nil : parsedClaudeResets.reduce(0) { $0 + $1.remainingCount }
         resetCredits = claudeCount ?? codexCount
 
         let items = (reset?["credits"] ?? reset?["items"]) as? [[String: Any]] ?? []
-        let codexExpiry = items.filter { ($0["status"] as? String ?? "available") == "available" }
-            .compactMap { quotaDate($0["expires_at"] ?? $0["expiresAt"]) }
-            .filter { $0 > now }.min()
+        let codexExpiry = parsedCodexReset?.expiresAt
+            ?? items.filter { (($0["status"] as? String) ?? "available").lowercased() == "available" }
+                .compactMap { quotaDate($0["expires_at"] ?? $0["expiresAt"]) }
+                .filter { $0 > now }.min()
         let claudeExpiry = parsedClaudeResets.compactMap(\.expiresAt).filter { $0 > now }.min()
         creditExpiry = claudeExpiry ?? codexExpiry
     }
@@ -1085,10 +1100,18 @@ func parseInternetDateTime(_ text: String) -> Date? {
     }
 }
 
+private let isoDateFallbackLock = NSLock()
+
 func quotaDate(_ value: Any?) -> Date? {
-    if let raw = value as? String, let date = parseInternetDateTime(raw)
-        ?? ISO8601DateFormatter.fractional.date(from: raw)
-        ?? ISO8601DateFormatter.standard.date(from: raw) { return date }
+    if let raw = value as? String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let date = parseInternetDateTime(trimmed) { return date }
+        isoDateFallbackLock.lock()
+        let parsed = ISO8601DateFormatter.fractional.date(from: trimmed)
+            ?? ISO8601DateFormatter.standard.date(from: trimmed)
+        isoDateFallbackLock.unlock()
+        if let parsed { return parsed }
+    }
     guard let number = quotaNumber(value), number > 0 else { return nil }
     return Date(timeIntervalSince1970: number > 100_000_000_000 ? number / 1000 : number)
 }
@@ -1322,11 +1345,21 @@ func selectMenuBarWindows(
     return selected
 }
 
-func lowQuotaAlertKeys(accountID: String, windows: [QuotaWindow]) -> (critical: String, low: String, remaining: Double)? {
-    guard let (window, remaining) = windows
+func lowQuotaAlertKeys(accountID: String, windows: [QuotaWindow], now: Date = Date()) -> (critical: String, low: String, remaining: Double)? {
+    let activeWindows = windows.filter { w in
+        if let reset = w.reset, reset <= now { return false }
+        return w.remaining != nil
+    }
+    guard let (window, remaining) = activeWindows
         .compactMap({ w in w.remaining.map { (w, $0) } })
         .min(by: { $0.1 < $1.1 }) else { return nil }
-    let resetBucket = Int((window.reset?.timeIntervalSince1970 ?? 0) / 3600)
+    let resetBucket: Int
+    if let reset = window.reset {
+        resetBucket = Int((reset.timeIntervalSince1970 / 3600).rounded())
+    } else {
+        // Balance-based providers without reset timestamps bucket by UTC day so alerts can re-trigger next day.
+        resetBucket = Int(now.timeIntervalSince1970 / 86_400)
+    }
     let scope = "\(accountID)|\(window.label)|\(resetBucket)"
     return ("low10|\(scope)", "low30|\(scope)", remaining)
 }
@@ -1386,8 +1419,12 @@ func deduplicatePoolAccounts(_ accounts: [PoolAccount], quotas: [String: Account
     guard enabled else { return accounts }
     var serverIdentities: Set<String> = []
     var serverAccountIDs: Set<String> = []
-    for account in accounts where account.sourceKind != .direct {
+    for account in accounts where account.sourceKind != .direct && !account.disabled {
         serverIdentities.insert(canonicalAccountIdentity(account))
+        let sub = account.detailSubtitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if sub.contains("@") {
+            serverIdentities.insert("\(account.providerKind.rawIdentifier)|\(sub)")
+        }
         if let aid = account.accountID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !aid.isEmpty {
             serverAccountIDs.insert("\(account.providerKind.rawIdentifier)|\(aid)")
         }
@@ -1400,8 +1437,8 @@ func deduplicatePoolAccounts(_ accounts: [PoolAccount], quotas: [String: Account
            serverAccountIDs.contains("\(account.providerKind.rawIdentifier)|\(aid)") {
             return false
         }
-        // Multiple OpenCode Go API keys belonging to the same account share the exact same Monthly billing reset timestamp.
-        if account.providerKind == .opencode,
+        // Multiple active OpenCode Go API keys belonging to the same account share the exact same Monthly billing reset timestamp.
+        if account.providerKind == .opencode, !account.disabled,
            let monthlyReset = quotas[account.id]?.windows.first(where: { $0.label.lowercased() == "monthly" })?.reset {
             let sec = Int(monthlyReset.timeIntervalSince1970.rounded())
             if !seenOpenCodeBillingResets.insert(sec).inserted {

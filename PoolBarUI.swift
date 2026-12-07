@@ -105,11 +105,24 @@ private func compactNumber(_ value: Int) -> String {
     return value.formatted()
 }
 
-private func currencyText(_ value: Double) -> String {
+private let usdCurrencyFormatter2: NumberFormatter = {
     let f = NumberFormatter()
     f.numberStyle = .currency
     f.currencyCode = "USD"
-    f.maximumFractionDigits = value >= 100 ? 2 : 4
+    f.maximumFractionDigits = 2
+    return f
+}()
+
+private let usdCurrencyFormatter4: NumberFormatter = {
+    let f = NumberFormatter()
+    f.numberStyle = .currency
+    f.currencyCode = "USD"
+    f.maximumFractionDigits = 4
+    return f
+}()
+
+private func currencyText(_ value: Double) -> String {
+    let f = abs(value) >= 1 ? usdCurrencyFormatter2 : usdCurrencyFormatter4
     return f.string(from: NSNumber(value: value)) ?? String(format: "$%.2f", value)
 }
 
@@ -353,13 +366,19 @@ func drawProviderIcon(_ kind: ProviderKind, in rect: NSRect, color: NSColor) {
 }
 
 @MainActor
+private var cachedProviderIconImages: [String: NSImage] = [:]
+
+@MainActor
 func providerIconImage(_ kind: ProviderKind, size: CGFloat = 14) -> NSImage {
+    let key = "\(kind.rawIdentifier)_\(Int((size * 2).rounded()))"
+    if let cached = cachedProviderIconImages[key] { return cached }
     let color = providerTint(kind)
     let img = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
         drawProviderIcon(kind, in: rect, color: color)
         return true
     }
     img.isTemplate = !providerHasBrandColor(kind)
+    cachedProviderIconImages[key] = img
     return img
 }
 
@@ -388,6 +407,8 @@ private final class PlanPillView: NSView {
         layer?.backgroundColor = tint.withAlphaComponent(0.16).resolvedCG
         let label = makeLabel(text, size: 10, weight: .semibold, color: tint)
         addSubview(label)
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 15),
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5),
@@ -418,6 +439,8 @@ private final class HeaderChipButton: NSButton {
             imagePosition = .imageOnly; self.title = ""
         }
         heightAnchor.constraint(equalToConstant: 18).isActive = true
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
     }
     override var intrinsicContentSize: NSSize { NSSize(width: super.intrinsicContentSize.width + 7, height: 18) }
     override func resetCursorRects() { super.resetCursorRects(); addCursorRect(bounds, cursor: .pointingHand) }
@@ -470,6 +493,8 @@ private final class BadgeView: NSButton {
         }
         attributedTitle = NSAttributedString(string: display, attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: tone.text])
         heightAnchor.constraint(equalToConstant: 22).isActive = true
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
     }
     override var intrinsicContentSize: NSSize { NSSize(width: super.intrinsicContentSize.width + 16, height: 22) }
     override func resetCursorRects() { super.resetCursorRects(); if isEnabled { addCursorRect(bounds, cursor: .pointingHand) } }
@@ -512,6 +537,8 @@ private final class ResetCreditButton: NSButton {
             .foregroundColor: color,
         ])
         heightAnchor.constraint(equalToConstant: 18).isActive = true
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
     }
     override var intrinsicContentSize: NSSize { NSSize(width: super.intrinsicContentSize.width + 12, height: 18) }
     override func resetCursorRects() { super.resetCursorRects(); if isEnabled { addCursorRect(bounds, cursor: .pointingHand) } }
@@ -668,7 +695,13 @@ private func renderStatusBarImage(
 ) -> NSImage? {
     let perAccount = meterStyle == .compact || meterStyle == .accounts || meterStyle == .named
     let includeLabel = meterStyle == .named
-    let height: CGFloat = 20
+    let height: CGFloat = 22
+
+    let minCombinedVal = meterValues.compactMap { $0 }.min()
+    let combinedPctString: String? = (meterStyle == .percent) ? minCombinedVal.map(formatQuotaPercent) : nil
+    let combinedPctWidth: CGFloat = combinedPctString.map {
+        ceil(($0 as NSString).size(withAttributes: [.font: AccountMeterMetrics.percentFont]).width)
+    } ?? 0
 
     let meterWidth: CGFloat
     if !showMeter {
@@ -677,8 +710,7 @@ private func renderStatusBarImage(
         meterWidth = AccountMeterMetrics.groupedLayout(groups: groups, overflow: overflowCount, includeLabel: includeLabel).width
     } else if !meterValues.isEmpty {
         let bars = max(1, meterValues.count)
-        let pctW: CGFloat = meterStyle == .percent ? 28 : 0
-        meterWidth = CGFloat(bars) * 28 + CGFloat(max(0, bars - 1)) * 4 + (pctW > 0 ? 4 + pctW : 0)
+        meterWidth = CGFloat(bars) * 28 + CGFloat(max(0, bars - 1)) * 4 + (combinedPctWidth > 0 ? 4 + combinedPctWidth : 0)
     } else {
         meterWidth = 0
     }
@@ -730,7 +762,7 @@ private func renderStatusBarImage(
                         if ci > 0 { x += AccountMeterMetrics.intraGroupGap }
                         let barY: CGFloat = includeLabel ? 2.5 : (height - AccountMeterMetrics.barHeight) / 2
                         if includeLabel, let lbl = cell.label {
-                            (lbl as NSString).draw(at: NSPoint(x: x, y: 9.5), withAttributes: [.font: AccountMeterMetrics.labelFont, .foregroundColor: ink])
+                            (lbl as NSString).draw(at: NSPoint(x: x, y: 10.5), withAttributes: [.font: AccountMeterMetrics.labelFont, .foregroundColor: ink])
                         }
                         let wins = cell.windows.compactMap { $0 }
                         if wins.count > 1 {
@@ -748,7 +780,7 @@ private func renderStatusBarImage(
                             if let tag = cell.bottleneckLabel {
                                 let t = tag as NSString
                                 let tSize = t.size(withAttributes: [.font: AccountMeterMetrics.windowTagFont])
-                                t.draw(at: NSPoint(x: tx + (colW - tSize.width) / 2, y: 11), withAttributes: [
+                                t.draw(at: NSPoint(x: tx + (colW - tSize.width) / 2, y: 12), withAttributes: [
                                     .font: AccountMeterMetrics.windowTagFont, .foregroundColor: ink.withAlphaComponent(0.72)
                                 ])
                                 pct.draw(at: NSPoint(x: tx + (colW - pctSize.width) / 2, y: 0.5), withAttributes: [
@@ -766,7 +798,7 @@ private func renderStatusBarImage(
                     }
                 }
                 if overflowCount > 0 {
-                    ("+\(overflowCount)" as NSString).draw(at: NSPoint(x: x + 5, y: 4), withAttributes: [
+                    ("+\(overflowCount)" as NSString).draw(at: NSPoint(x: x + 5, y: 5), withAttributes: [
                         .font: AccountMeterMetrics.labelFont, .foregroundColor: ink.withAlphaComponent(0.7)
                     ])
                 }
@@ -776,8 +808,8 @@ private func renderStatusBarImage(
                     drawBar(NSRect(x: x, y: (height - 6) / 2, width: 28, height: 6), v)
                     x += 32
                 }
-                if meterStyle == .percent, let minVal = meterValues.compactMap({ $0 }).min() {
-                    let pct = formatQuotaPercent(minVal) as NSString
+                if let combinedPctString {
+                    let pct = combinedPctString as NSString
                     let sz = pct.size(withAttributes: [.font: AccountMeterMetrics.percentFont])
                     pct.draw(at: NSPoint(x: x, y: (height - sz.height) / 2), withAttributes: [
                         .font: AccountMeterMetrics.percentFont, .foregroundColor: ink
@@ -852,7 +884,8 @@ private final class CardHoverTooltip {
         content.wantsLayer = true
         content.layer?.cornerRadius = 7
         content.layer?.borderWidth = 1
-        let isDark = (NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+        let appearance = anchorView.effectiveAppearance
+        let isDark = (appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
         content.layer?.backgroundColor = (isDark
             ? NSColor(calibratedRed: 0.13, green: 0.14, blue: 0.16, alpha: 0.97)
             : NSColor(calibratedRed: 0.98, green: 0.98, blue: 0.99, alpha: 0.98)).cgColor
@@ -860,13 +893,16 @@ private final class CardHoverTooltip {
             ? NSColor.white.withAlphaComponent(0.18)
             : NSColor.black.withAlphaComponent(0.14)).cgColor
 
+        let screenFrame = (window.screen ?? NSScreen.main)?.visibleFrame
+        let maxBubbleWidth: CGFloat = min(460, max(220, (screenFrame?.width ?? 600) - 16))
         var rows: [NSView] = [makeLabel(primary, size: 12, weight: .semibold, color: isDark ? .white : .black)]
         if let secondary, !secondary.isEmpty, secondary != primary {
             rows.append(makeLabel(secondary, size: 10.5, color: isDark ? NSColor(white: 1, alpha: 0.72) : NSColor(white: 0, alpha: 0.62)))
         }
         for case let lbl as NSTextField in rows {
-            lbl.lineBreakMode = .byClipping
+            lbl.lineBreakMode = .byTruncatingTail
             lbl.maximumNumberOfLines = 1
+            lbl.widthAnchor.constraint(lessThanOrEqualToConstant: maxBubbleWidth - 18).isActive = true
         }
         let stack = NSStackView(views: rows)
         stack.orientation = .vertical
@@ -882,17 +918,17 @@ private final class CardHoverTooltip {
         ])
         content.layoutSubtreeIfNeeded()
         let fit = stack.fittingSize
-        let size = NSSize(width: ceil(fit.width) + 18, height: ceil(fit.height) + 12)
+        let size = NSSize(width: min(maxBubbleWidth, ceil(fit.width) + 18), height: ceil(fit.height) + 12)
 
         let rectInWin = anchorView.convert(anchorView.bounds, to: nil)
         let screenRect = window.convertToScreen(rectInWin)
         var origin = NSPoint(x: screenRect.minX - 4, y: screenRect.maxY + 6)
-        if let screen = window.screen ?? NSScreen.main {
-            let vf = screen.visibleFrame
+        if let vf = screenFrame {
             origin.x = max(vf.minX + 6, min(origin.x, vf.maxX - size.width - 6))
             if origin.y + size.height > vf.maxY - 6 {
                 origin.y = screenRect.minY - size.height - 6
             }
+            origin.y = max(vf.minY + 6, origin.y)
         }
 
         let p: NSPanel
@@ -913,6 +949,7 @@ private final class CardHoverTooltip {
             p.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
             panel = p
         }
+        p.appearance = appearance
         p.contentView = content
         p.setFrame(NSRect(origin: origin, size: size), display: true)
         p.orderFront(nil)
@@ -963,8 +1000,16 @@ private final class HoverIdentityView: NSView {
 
     private func isTruncated(_ label: NSTextField) -> Bool {
         guard !label.stringValue.isEmpty else { return false }
-        let fullW = label.attributedStringValue.size().width
-        return fullW > label.bounds.width + 1
+        let fullW = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)).width
+            ?? label.attributedStringValue.size().width
+        return fullW > label.bounds.width + 0.5
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            CardHoverTooltip.shared.hide(for: self)
+        }
+        super.viewWillMove(toWindow: newWindow)
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -1063,7 +1108,8 @@ private final class PoolAccountCardView: NSView {
         )
 
         identity.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        var topViews: [NSView] = [icon, identity, NSView.spacer()]
+        let topSpacer = NSView.spacer()
+        var topViews: [NSView] = [icon, identity, topSpacer]
 
         if account.securityWorkAuthorized {
             let shield = NSImageView()
@@ -1117,6 +1163,7 @@ private final class PoolAccountCardView: NSView {
         let topRow = NSStackView(views: topViews)
         topRow.orientation = .horizontal; topRow.alignment = .centerY; topRow.spacing = 6
         topRow.setCustomSpacing(8, after: icon)
+        topRow.setCustomSpacing(0, after: topSpacer)
         topRow.translatesAutoresizingMaskIntoConstraints = false
         addSubview(topRow)
 
@@ -1227,12 +1274,16 @@ private final class PoolAccountCardView: NSView {
             footerLeadingOffset = -5
         } else {
             let leftText = [requestInfo, accountQuota?.balance].compactMap { $0 }.joined(separator: " · ")
-            footerViews.append(makeLabel(leftText, size: 11, color: VisualStyle.textMuted))
+            let leftLbl = makeLabel(leftText, size: 11, color: VisualStyle.textMuted)
+            leftLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            if !leftText.isEmpty { leftLbl.toolTip = leftText }
+            footerViews.append(leftLbl)
             footerLeadingOffset = 0
         }
         footerViews.append(NSView.spacer())
         let rightLbl = makeLabel(rightLabelText, size: 11, color: VisualStyle.textMuted)
-        if let requestInfo, !resetOptions.isEmpty { rightLbl.toolTip = requestInfo }
+        rightLbl.setContentCompressionResistancePriority(resetOptions.isEmpty ? .defaultHigh : .defaultLow, for: .horizontal)
+        rightLbl.toolTip = (!resetOptions.isEmpty && requestInfo != nil) ? "\(rightLabelText) · \(requestInfo!)" : rightLabelText
         footerViews.append(rightLbl)
 
         let footer = NSStackView(views: footerViews)
@@ -1336,9 +1387,17 @@ private final class IncidentRowButton: NSButton {
         imagePosition = .imageLeading
         imageHugsTitle = true
         contentTintColor = tint
+        alignment = .left
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = .byTruncatingTail
+        para.alignment = .left
         attributedTitle = NSAttributedString(
             string: " \(incident.provider.displayName): \(incident.description)",
-            attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: tint]
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: tint,
+                .paragraphStyle: para,
+            ]
         )
         toolTip = "Open \(incident.pageURL.absoluteString)"
         heightAnchor.constraint(equalToConstant: 26).isActive = true
@@ -1494,18 +1553,20 @@ private final class PoolAccountsPanelView: NSView {
         autoDetectAction: Selector? = nil,
         quickClaudeAction: Selector? = nil,
         quickCodexAction: Selector? = nil,
-        openSettingsAction: Selector? = nil
+        openSettingsAction: Selector? = nil,
+        maxVisibleHeight: CGFloat? = nil
     ) {
         let gap: CGFloat = 8
         let showFilterNotice = attentionOnly && hiddenByFilterCount > 0
         let filterNoticeHeight: CGFloat = showFilterNotice ? 28 : 0
         let chrome: CGFloat = 38 + filterNoticeHeight
         let showOnboarding = cards.isEmpty && total == 0 && autoDetectAction != nil
-        let emptyHeight: CGFloat = showOnboarding ? 114 : 64
+        let emptyHeight: CGFloat = showOnboarding ? 124 : 64
         let listHeight = cards.isEmpty ? emptyHeight : cards.reduce(CGFloat(0)) { $0 + $1.cardHeight } + CGFloat(max(0, cards.count - 1)) * gap
         let firstFour = cards.prefix(4)
         let fourHeight = firstFour.isEmpty ? emptyHeight : firstFour.reduce(CGFloat(0)) { $0 + $1.cardHeight } + CGFloat(max(0, firstFour.count - 1)) * gap
-        let visibleHeight = min(listHeight, fourHeight)
+        let capHeight = maxVisibleHeight.map { min(fourHeight, max(240, $0)) } ?? fourHeight
+        let visibleHeight = min(listHeight, capHeight)
         super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: chrome + visibleHeight))
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -1660,6 +1721,16 @@ private final class PoolAccountsPanelView: NSView {
                 scroll.translatesAutoresizingMaskIntoConstraints = false
                 scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
                 scroll.documentView = container
+                scroll.contentView.postsBoundsChangedNotifications = true
+                NotificationCenter.default.addObserver(
+                    forName: NSView.boundsDidChangeNotification,
+                    object: scroll.contentView,
+                    queue: .main
+                ) { _ in
+                    MainActor.assumeIsolated {
+                        CardHoverTooltip.shared.hide()
+                    }
+                }
                 addSubview(scroll)
                 NSLayoutConstraint.activate([
                     scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
@@ -1718,10 +1789,25 @@ private final class MenuContentContainerView: NSView {
     }
 
     func replaceContent(with newContent: NSView) {
+        let savedScrollY = Self.findScrollView(in: currentContent)?.contentView.bounds.origin.y
         currentContent.removeFromSuperview()
         currentContent = newContent
         frame.size = newContent.frame.size
         attach(newContent)
+        if let savedScrollY, let nextScroll = Self.findScrollView(in: newContent),
+           let docHeight = nextScroll.documentView?.frame.height {
+            let maxY = max(0, docHeight - nextScroll.contentView.bounds.height)
+            nextScroll.contentView.scroll(to: NSPoint(x: 0, y: min(maxY, max(0, savedScrollY))))
+            nextScroll.reflectScrolledClipView(nextScroll.contentView)
+        }
+    }
+
+    private static func findScrollView(in view: NSView) -> NSScrollView? {
+        if let sv = view as? NSScrollView { return sv }
+        for sub in view.subviews {
+            if let found = findScrollView(in: sub) { return found }
+        }
+        return nil
     }
 
     private func attach(_ view: NSView) {
@@ -1742,7 +1828,7 @@ private final class MenuContentContainerView: NSView {
 // MARK: - App Delegate & Menu Controller
 
 @MainActor
-final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private let store = PoolBarStore()
     private let updater = AppUpdater()
     private var statusItem: NSStatusItem!
@@ -1759,6 +1845,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var prioritizedProvider: ProviderKind?
     private var selectedSourceFilter: PoolSourceKind?
     private var globalHotKey: GlobalHotKey?
+    private var hotKeyRegistrationFailed = false
     private var deliveredAlertKeys: Set<String> = []
     private var notificationAuthRequested = false
     private var promptedTotpSourceIDs: Set<String> = []
@@ -1801,22 +1888,46 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        globalHotKey = nil
+        CardHoverTooltip.shared.hide()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let win = notification.object as? NSWindow, win === settingsWindow {
+            settingsWindow = nil
+        }
+    }
+
     private func syncGlobalHotKey() {
         if store.preferences.shortcut {
-            if globalHotKey == nil {
-                globalHotKey = GlobalHotKey { [weak self] in
+            if globalHotKey == nil && !hotKeyRegistrationFailed {
+                let hk = GlobalHotKey { [weak self] in
                     self?.openStatusMenu()
                 }
+                globalHotKey = hk
+                if hk == nil { hotKeyRegistrationFailed = true }
             }
         } else {
             globalHotKey = nil
+            hotKeyRegistrationFailed = false
+        }
+    }
+
+    private func preferredAppearance() -> NSAppearance? {
+        switch store.preferences.theme {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
         }
     }
 
     private func presentMainMenu(anchorX: CGFloat? = nil) {
         guard let button = statusItem.button else { return }
         rebuildMenu()
-        menu.appearance = NSApp.appearance
+        menu.appearance = preferredAppearance()
         menu.minimumWidth = VisualStyle.menuWidth
         let popupX = anchorX.map { max(0, $0 - 6) } ?? 0
         // Use popUp instead of attaching to statusItem.menu so macOS does not stretch
@@ -1826,6 +1937,10 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func openStatusMenu() {
+        if trackingMenu {
+            menu.cancelTracking()
+            return
+        }
         prioritizedProvider = nil
         NSApp.activate(ignoringOtherApps: true)
         presentMainMenu(anchorX: nil)
@@ -1839,9 +1954,12 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
         let now = Date()
+        if deliveredAlertKeys.count > 200 {
+            deliveredAlertKeys.removeAll()
+        }
         for acct in store.visibleAccounts where isCountedForQuota(acct) {
             guard let quota = store.quotas[acct.id] else { continue }
-            if let alert = lowQuotaAlertKeys(accountID: acct.id, windows: quota.windows) {
+            if let alert = lowQuotaAlertKeys(accountID: acct.id, windows: quota.windows, now: now) {
                 let lowest = alert.remaining
                 let key10 = alert.critical
                 let key30 = alert.low
@@ -1915,6 +2033,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             promptedTotpSourceIDs.removeAll()
             return
         }
+        guard !trackingMenu else { return }
         guard !promptedTotpSourceIDs.contains(server.id) else { return }
         promptedTotpSourceIDs.insert(server.id)
         promptForTotp(server)
@@ -1941,11 +2060,11 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func applyTheme() {
-        switch store.preferences.theme {
-        case .system: NSApp.appearance = nil
-        case .light: NSApp.appearance = NSAppearance(named: .aqua)
-        case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
-        }
+        // Keep NSApp.appearance nil so NSStatusBarButton always adapts to the real macOS menu bar appearance.
+        NSApp.appearance = nil
+        let target = preferredAppearance()
+        menu.appearance = target
+        settingsWindow?.appearance = target
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
@@ -1957,7 +2076,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 if let accountId = statusBarAccountId(at: point, in: button),
                    let account = store.accounts.first(where: { $0.id == accountId }) {
                     let cm = accountMenu(account)
-                    cm.appearance = NSApp.appearance
+                    cm.appearance = preferredAppearance()
                     cm.popUp(positioning: nil, at: NSPoint(x: point.x, y: button.bounds.height + 4), in: button)
                     return
                 }
@@ -1984,6 +2103,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         prioritizedProvider = nil
         CardHoverTooltip.shared.hide()
         if let m = rightClickMonitor { NSEvent.removeMonitor(m); rightClickMonitor = nil }
+        handlePendingTotpIfNeeded()
     }
 
     private func installRightClickMonitor() {
@@ -2031,8 +2151,9 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     return sort == .lowest ? ra < rb : ra > rb
                 }
             case .reset:
-                let da = store.quotas[a.id]?.windows.compactMap(\.reset).min() ?? .distantFuture
-                let db = store.quotas[b.id]?.windows.compactMap(\.reset).min() ?? .distantFuture
+                let now = Date()
+                let da = store.quotas[a.id]?.windows.compactMap(\.reset).filter { $0 > now }.min() ?? .distantFuture
+                let db = store.quotas[b.id]?.windows.compactMap(\.reset).filter { $0 > now }.min() ?? .distantFuture
                 if da != db { return da < db }
             case .name, .source: break
             }
@@ -2135,10 +2256,25 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 statusBarProviderHitRanges = []
                 statusBarMeterWidth = 0
                 let labels = [(prefs.showFiveHours, "5h"), (prefs.showWeekly, "Weekly"), (prefs.showFable, "Fable / Mythos")].filter(\.0).map(\.1)
-                meterValues = labels.prefix(2).map { label in
+                var combined = labels.prefix(2).map { label -> Double? in
                     let vals = counted.compactMap { store.quotas[$0.id]?.windows.first(where: { $0.label == label })?.remaining }
                     return vals.isEmpty ? nil : vals.reduce(0, +) / Double(vals.count)
                 }
+                if combined.allSatisfy({ $0 == nil }) {
+                    let fallbackVals = counted.compactMap { acct -> Double? in
+                        let wins = store.quotas[acct.id]?.windows ?? []
+                        return selectMenuBarWindows(
+                            from: wins,
+                            showFiveHours: prefs.showFiveHours,
+                            showWeekly: prefs.showWeekly,
+                            showFable: prefs.showFable
+                        ).map(\.remaining).min()
+                    }
+                    if !fallbackVals.isEmpty {
+                        combined = [fallbackVals.reduce(0, +) / Double(fallbackVals.count)]
+                    }
+                }
+                meterValues = combined
             }
         } else {
             statusBarAccountHitRanges = []
@@ -2200,7 +2336,9 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if accounts.count > 10 {
             lines.append("…and \(accounts.count - 10) more")
         }
-        lines.append("Right-click any bar for quick actions.")
+        if prefs.meter == .accounts || prefs.meter == .named {
+            lines.append("Right-click any bar for quick actions.")
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -2218,8 +2356,11 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if let sf = selectedSourceFilter { filtered = filtered.filter { $0.sourceKind == sf } }
         let preAttentionCount = filtered.count
         if prefs.attentionOnly {
-            filtered = filtered.filter {
-                $0.state != .available || $0.inCooldown || (remaining($0).map { $0 < 30 } ?? false) || store.quotaErrors.contains($0.id)
+            filtered = filtered.filter { acct in
+                if acct.state == .paused { return false }
+                let sourceOffline = store.sourceHealth[acct.sourceID]?.ok == false
+                return acct.state != .available || acct.inCooldown || sourceOffline
+                    || (remaining(acct).map { $0 < 30 } ?? false) || store.quotaErrors.contains(acct.id)
             }
         }
         let hiddenByFilterCount = prefs.attentionOnly ? max(0, preAttentionCount - filtered.count) : 0
@@ -2253,6 +2394,13 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             )
         }
 
+        let activeIncidents = store.providerIncidents.values.sorted { $0.provider.displayName < $1.provider.displayName }
+        let screenVisibleH = (statusItem.button?.window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 800
+        let incidentsH: CGFloat = activeIncidents.isEmpty ? 0 : (CGFloat(activeIncidents.count) * 32 + 12)
+        let usageH: CGFloat = (prefs.showUsage && store.overview != nil) ? 168 : 0
+        let menuOverhead: CGFloat = 175 + incidentsH + usageH
+        let dynamicMaxAccountsH = max(240, screenVisibleH - menuOverhead)
+
         let accountsPanel = PoolAccountsPanelView(
             cards: cards,
             active: all.filter { $0.state == .available }.count,
@@ -2276,11 +2424,11 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             autoDetectAction: #selector(runAutoDetectAllAction),
             quickClaudeAction: #selector(quickAddClaudeAction),
             quickCodexAction: #selector(quickAddCodexAction),
-            openSettingsAction: #selector(openSettings)
+            openSettingsAction: #selector(openSettings),
+            maxVisibleHeight: dynamicMaxAccountsH
         )
 
         var panels: [NSView] = []
-        let activeIncidents = store.providerIncidents.values.sorted { $0.provider.displayName < $1.provider.displayName }
         if !activeIncidents.isEmpty {
             panels.append(ProviderIncidentsPanelView(incidents: activeIncidents, target: self, action: #selector(openIncidentAction(_:))))
         }
@@ -2364,13 +2512,23 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             m.addItem(menuAction("Open Dashboard", "safari", #selector(openURLAction(_:)), payload: url))
         }
         m.addItem(menuAction("Copy Account", "doc.on.doc", #selector(copyText(_:)), payload: account.displayName))
-        let hiddenInBar = store.preferences.hiddenMenuBarAccountIDs.contains(account.id)
-        m.addItem(menuAction(
-            hiddenInBar ? "Show in Menu Bar" : "Hide from Menu Bar",
-            hiddenInBar ? "eye" : "eye.slash",
-            #selector(toggleMenuBarVisibilityAction(_:)),
-            payload: account
-        ))
+        let hiddenByProvider = store.preferences.hiddenMenuBarProviders.contains(account.providerKind.rawIdentifier)
+        let hiddenIndividually = store.preferences.hiddenMenuBarAccountIDs.contains(account.id)
+        if hiddenByProvider && !hiddenIndividually {
+            m.addItem(menuAction(
+                "Show \(account.providerKind.displayName) in Menu Bar",
+                "eye",
+                #selector(toggleMenuBarProviderVisibilityAction(_:)),
+                payload: account.providerKind
+            ))
+        } else {
+            m.addItem(menuAction(
+                hiddenIndividually ? "Show in Menu Bar" : "Hide from Menu Bar",
+                hiddenIndividually ? "eye" : "eye.slash",
+                #selector(toggleMenuBarVisibilityAction(_:)),
+                payload: account
+            ))
+        }
 
         let busy = store.mutatingAccounts[account.id] != nil
         let resetOptions = account.disabled ? [] : (store.quotas[account.id]?.resetOptions ?? [])
@@ -2416,12 +2574,18 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func showAccountMenu(_ accountId: String) {
+        let clickPoint = NSEvent.mouseLocation
         afterMenuCloses { [weak self] in
-            guard let self, let acct = self.store.accounts.first(where: { $0.id == accountId }), let btn = self.statusItem.button else { return }
+            guard let self, let acct = self.store.accounts.first(where: { $0.id == accountId }) else { return }
             let cm = self.accountMenu(acct)
-            cm.appearance = NSApp.appearance
-            cm.popUp(positioning: nil, at: NSPoint(x: 0, y: btn.bounds.height + 4), in: btn)
+            cm.appearance = self.preferredAppearance()
+            cm.popUp(positioning: nil, at: clickPoint, in: nil)
         }
+    }
+
+    @objc private func toggleMenuBarProviderVisibilityAction(_ sender: NSMenuItem) {
+        guard let provider = sender.representedObject as? ProviderKind else { return }
+        store.toggleMenuBarProviderVisibility(provider)
     }
 
     // MARK: - Actions
@@ -2431,11 +2595,9 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func quitApp() { NSApp.terminate(nil) }
     @objc private func cycleSort() {
         store.preferences.sortRaw = store.preferences.sort.next.rawValue
-        if trackingMenu { updateVisibleMenuInPlace() }
     }
     @objc private func toggleAttentionOnly() {
         store.preferences.attentionOnly.toggle()
-        if trackingMenu { updateVisibleMenuInPlace() }
     }
     @objc private func cycleUsagePeriodAction() { store.cycleUsagePeriod() }
 
@@ -2905,11 +3067,14 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 580),
                                styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
             win.title = "PoolBar Settings"
+            win.delegate = self
+            win.appearance = preferredAppearance()
             win.isReleasedWhenClosed = false
             win.center()
             win.contentView = NSHostingView(rootView: view)
             settingsWindow = win
         }
+        settingsWindow?.appearance = preferredAppearance()
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
     }

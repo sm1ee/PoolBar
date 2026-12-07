@@ -447,7 +447,82 @@ struct PoolBarTests {
         assert(inferDirectAuthMethod(for: DirectAccountRecord(provider: .claude, email: "a@example.com")) == "OAuth")
         assert(inferDirectAuthMethod(for: DirectAccountRecord(provider: .opencode, email: "opencode-go · abcd")) == "API Key")
         assert(inferDirectAuthMethod(for: DirectAccountRecord(provider: .devin, email: "a@example.com", note: "Synced from OMP")) == "OAuth")
+        assert(inferDirectAuthMethod(for: DirectAccountRecord(provider: .devin, email: "a@example.com", note: "My Custom Note", importSource: "omp:devin:secret:1234")) == "OAuth")
         assert(inferDirectAuthMethod(for: DirectAccountRecord(provider: .devin, email: "a@example.com", note: "Windsurf API key")) == "API Key")
+
+        // v0.5.8 regression tests:
+        // 1. ProviderStatusMonitor URL scheme validation, operational indicator, and blank description fallback
+        let fallbackStatusURL = URL(string: "https://status.claude.com")!
+        let badURLStatus = Data("{\"status\":{\"indicator\":\"major\",\"description\":\"   \"},\"page\":{\"url\":\"javascript:alert(1)\"}}".utf8)
+        let parsedBad = ProviderStatusMonitor.parseStatusPage(provider: .claude, data: badURLStatus, fallbackPageURL: fallbackStatusURL)
+        assert(parsedBad?.pageURL == fallbackStatusURL)
+        assert(parsedBad?.description == "Service disruption")
+        let operationalStatus = Data("{\"status\":{\"indicator\":\"operational\",\"description\":\"All Systems Operational\"}}".utf8)
+        assert(ProviderStatusMonitor.parseStatusPage(provider: .claude, data: operationalStatus, fallbackPageURL: fallbackStatusURL) == nil)
+
+        // 2. QuotaWindow.pace() reports early depletion even before 5% elapsed
+        let earlyDepleted = QuotaWindow(label: "Weekly", remaining: 0, reset: now.addingTimeInterval(604_800 - 120), duration: 604_800)
+        assert(earlyDepleted.pace(now: now)?.text == "Empty until reset")
+
+        // 3. LocalTokenRecord pricing: mini models before flagship + Opus 4.7
+        assert(LocalTokenRecord.pricePerMillion(model: "gpt-5-mini").0 == 1.1)
+        assert(LocalTokenRecord.pricePerMillion(model: "codex-mini-latest").0 == 1.1)
+        assert(LocalTokenRecord.pricePerMillion(model: "o3-mini").0 == 1.1)
+        assert(LocalTokenRecord.pricePerMillion(model: "claude-opus-4-7").0 == 5.0)
+
+        // 4. LocalUsageScanner empty message.id falls back to requestId + Codex non-increasing total ignored
+        let claudeEmptyMsgID: [String: Any] = [
+            "timestamp": "2026-12-07T00:00:00Z",
+            "requestId": "req-fallback-1",
+            "message": ["id": "", "model": "claude-sonnet-4-5", "usage": ["input_tokens": 100, "output_tokens": 50]],
+        ]
+        assert(LocalUsageScanner.claudeRecord(from: claudeEmptyMsgID)?.dedupKey == "claude:req-fallback-1")
+        var codexState = LocalUsageScanner.CodexParseState()
+        let ev1: [String: Any] = ["type": "event_msg", "timestamp": 1_800_000_000, "payload": ["type": "token_count", "info": ["total_token_usage": ["total_tokens": 500], "last_token_usage": ["input_tokens": 300, "output_tokens": 200]]]]
+        let ev2: [String: Any] = ["type": "event_msg", "timestamp": 1_800_000_010, "payload": ["type": "token_count", "info": ["total_token_usage": ["total_tokens": 400], "last_token_usage": ["input_tokens": 100, "output_tokens": 100]]]]
+        let rec1 = codexState.consume(ev1)
+        assert(rec1 != nil && rec1?.dedupKey?.contains("|500") == true && rec1?.dedupKey != "codex:|500")
+        assert(codexState.consume(ev2) == nil)
+
+        // 5. Deduplication: disabled server account must not hide active Direct account; aliased codex-lb matches by email in detailSubtitle
+        let directActive = PoolAccount(
+            id: "direct:codex-1", sourceID: "direct", sourceKind: .direct, sourceName: "Direct",
+            rawAccountID: "codex-1", authIndex: nil, accountID: nil, providerKind: .codex,
+            displayName: "dev@example.com", detailSubtitle: "Direct OAuth", note: nil,
+            disabled: false, requiresLogin: false, inCooldown: false, cooldownCount: 0,
+            state: .available, plan: "Plus", priority: nil, routingPolicy: nil,
+            securityWorkAuthorized: false, limitWarmupEnabled: nil, quotaPlugin: nil,
+            runtimeRequests: nil, capabilities: PoolAccountCapabilities()
+        )
+        let serverPaused = PoolAccount(
+            id: "codexlb:s1:a1", sourceID: "s1", sourceKind: .codexLB, sourceName: "codex-lb",
+            rawAccountID: "a1", authIndex: nil, accountID: "a1", providerKind: .codex,
+            displayName: "dev@example.com", detailSubtitle: "a1", note: nil,
+            disabled: true, requiresLogin: false, inCooldown: false, cooldownCount: 0,
+            state: .paused, plan: "Plus", priority: nil, routingPolicy: nil,
+            securityWorkAuthorized: false, limitWarmupEnabled: nil, quotaPlugin: nil,
+            runtimeRequests: nil, capabilities: PoolAccountCapabilities()
+        )
+        assert(deduplicatePoolAccounts([directActive, serverPaused], enabled: true).count == 2)
+        let serverAliased = PoolAccount(
+            id: "codexlb:s1:a2", sourceID: "s1", sourceKind: .codexLB, sourceName: "codex-lb",
+            rawAccountID: "a2", authIndex: nil, accountID: "a2", providerKind: .codex,
+            displayName: "My Work Alias", detailSubtitle: "dev@example.com", note: "My Work Alias",
+            disabled: false, requiresLogin: false, inCooldown: false, cooldownCount: 0,
+            state: .available, plan: "Plus", priority: nil, routingPolicy: nil,
+            securityWorkAuthorized: false, limitWarmupEnabled: nil, quotaPlugin: nil,
+            runtimeRequests: nil, capabilities: PoolAccountCapabilities()
+        )
+        assert(deduplicatePoolAccounts([directActive, serverAliased], enabled: true).count == 1)
+
+        // 6. sharedTokenDecision must not adopt an already-expired token
+        let curTok = DirectOAuthTokens(accessToken: "old", expiresAt: now.addingTimeInterval(-60))
+        let expLatest = DirectOAuthTokens(accessToken: "newer-but-expired", expiresAt: now.addingTimeInterval(-10))
+        assert(DirectProviderService.sharedTokenDecision(current: curTok, isShared: true, latest: expLatest, forceRefresh: false, now: now) == .expired)
+
+        // 7. lowQuotaAlertKeys ignores already-expired windows
+        let expiredZero = QuotaWindow(label: "5h", remaining: 0, reset: now.addingTimeInterval(-60), duration: 18_000)
+        assert(lowQuotaAlertKeys(accountID: "acct", windows: [expiredZero], now: now) == nil)
 
         print("PoolBarTests passed")
     }

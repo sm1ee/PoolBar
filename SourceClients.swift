@@ -42,6 +42,7 @@ struct ServerSourceSnapshot {
     let sourceID: String
     let accounts: [PoolAccount]
     let quotas: [String: AccountQuota]
+    let failedQuotaIDs: Set<String>
     let usageByAccount: [String: AccountUsage]
     let overview: UsageOverview?
     let serverVersion: String?
@@ -74,6 +75,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
     private let session: URLSession
     private let lock = NSLock()
     private var authenticated = false
+    private var authEpoch: UInt64 = 0
     private var cachedVersion: String?
     private var cachedConnection: (revision: Int, remote: Bool)?
 
@@ -83,10 +85,11 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         }
         self.config = config
         self.baseURL = url
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 30
-        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 75
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieAcceptPolicy = .always
         cfg.httpShouldSetCookies = true
         cfg.httpMaximumConnectionsPerHost = 6
@@ -97,10 +100,12 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
 
     func invalidate() { session.invalidateAndCancel() }
 
-    func resetAuth() {
+    func resetAuth(ifEpochMatches expectedEpoch: UInt64? = nil) {
         lock.withLock {
+            if let expectedEpoch, expectedEpoch != authEpoch { return }
             authenticated = false
             cachedConnection = nil
+            authEpoch &+= 1
         }
     }
 
@@ -128,7 +133,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         guard let auth = status as? [String: Any] else { throw SourceError.invalidResponse("Invalid auth status") }
         let version = auth["version"] as? String
         if auth["authRequired"] as? Bool == false || (!forceLogin && auth["authenticated"] as? Bool == true) {
-            lock.withLock { authenticated = true; cachedVersion = version }
+            lock.withLock { authenticated = true; authEpoch &+= 1; cachedVersion = version }
             return version
         }
         let pw = password ?? PoolBarKeychain.read(account: Self.passwordKey(for: config.id))
@@ -138,7 +143,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             let errMsg = ((resp as? [String: Any])?["error"] as? String) ?? "Invalid password"
             throw SourceError.authFailed(errMsg)
         }
-        lock.withLock { authenticated = true; cachedVersion = version }
+        lock.withLock { authenticated = true; authEpoch &+= 1; cachedVersion = version }
         return version
     }
 
@@ -195,18 +200,27 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         }
 
         var quotas: [String: AccountQuota] = [:]
+        var failedQuotaIDs: Set<String> = []
         if includeQuotas {
             for offset in stride(from: 0, to: accounts.count, by: 4) {
                 let batch = Array(accounts.dropFirst(offset).prefix(4))
-                await withTaskGroup(of: (String, AccountQuota?).self) { group in
+                await withTaskGroup(of: (String, AccountQuota?, Bool).self) { group in
                     for acct in batch {
                         group.addTask {
-                            let q = try? await self.fetchQuota(for: acct, revision: managementRevision)
-                            return (acct.id, q)
+                            do {
+                                let q = try await self.fetchQuota(for: acct, revision: managementRevision)
+                                return (acct.id, q, false)
+                            } catch {
+                                return (acct.id, nil, true)
+                            }
                         }
                     }
-                    for await (id, q) in group {
-                        if let q { quotas[id] = q }
+                    for await (id, q, failed) in group {
+                        if let q {
+                            quotas[id] = q
+                        } else if failed {
+                            failedQuotaIDs.insert(id)
+                        }
                     }
                 }
             }
@@ -228,6 +242,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             sourceID: config.id,
             accounts: accounts,
             quotas: quotas,
+            failedQuotaIDs: failedQuotaIDs,
             usageByAccount: usageByAccountID,
             overview: overview,
             serverVersion: version,
@@ -331,7 +346,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             ])
             let (code, json) = try await apiCallPOST(
                 index: index,
-                url: "https://api.anthropic.com/api/organizations/\(orgID)/reset_rate_limits",
+                url: "https://api.anthropic.com/api/organizations/\(percentEncodeQueryComponent(orgID))/reset_rate_limits",
                 header: claudeHeaders,
                 data: String(decoding: bodyData, as: UTF8.self),
                 revision: rev,
@@ -457,10 +472,11 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
                   comps.queryItems?.contains(where: { $0.name == "code" && !($0.value ?? "").isEmpty }) == true else {
                 throw SourceError.invalidResponse("Invalid OAuth callback URL.")
             }
-            if let expectedState = session.state,
-               let returnedState = comps.queryItems?.first(where: { $0.name == "state" })?.value,
-               returnedState != expectedState {
-                throw SourceError.invalidResponse("OAuth state mismatch.")
+            if let expectedState = session.state {
+                let returnedState = comps.queryItems?.first(where: { $0.name == "state" })?.value
+                guard returnedState == expectedState else {
+                    throw SourceError.invalidResponse("OAuth state mismatch.")
+                }
             }
             var args: [String: Any] = ["provider": session.provider, "redirectUrl": trimmed]
             if let rev = session.revision { args["targetRevision"] = rev }
@@ -501,7 +517,15 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             : (unavailable || status == "error" || status == "unavailable") ? .unavailable
             : (status.isEmpty || status == "active" || status == "ready" || status == "ok") ? .available
             : .unknown
-        let authIndex = ((file["auth_index"] ?? file["authIndex"]) as? CustomStringConvertible)?.description
+        let rawAuthIndex = file["auth_index"] ?? file["authIndex"]
+        let authIndex: String? = {
+            if let s = rawAuthIndex as? String {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : t
+            }
+            if let i = quotaInt(rawAuthIndex) { return String(i) }
+            return nil
+        }()
         let accountID = (file["account_id"] ?? file["accountId"] ?? file["chatgpt_account_id"]) as? String
         let note = ((file["note"] ?? file["remark"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let priority = quotaInt(file["priority"])
@@ -547,7 +571,9 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             quotaPlugin: plugin,
             runtimeRequests: reqs,
             authMethod: {
-                let raw = ((file["auth_type"] ?? file["authType"] ?? file["type"]) as? String)?.lowercased() ?? ""
+                let raw = ["auth_type", "authType", "auth_kind", "authKind", "account_type"]
+                    .compactMap { file[$0] as? String }
+                    .first?.lowercased() ?? ""
                 return (raw.contains("api") || raw.contains("key")) ? "API Key" : "OAuth"
             }(),
             capabilities: caps
@@ -615,27 +641,28 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         request["targetRevision"] = revision
         request["body"] = body
         if let timeoutMs { request["timeoutMs"] = timeoutMs }
-        return try await rpcObject("management_request", args: ["request": request])
+        let reqTimeout = timeoutMs.map { max(15.0, Double($0) / 1000.0 + 5.0) }
+        return try await rpcObject("management_request", args: ["request": request], timeout: reqTimeout)
     }
 
-    private func rpcObject(_ name: String, args: [String: Any] = [:]) async throws -> [String: Any] {
-        guard let value = try await rpc(name, args: args) as? [String: Any] else {
+    private func rpcObject(_ name: String, args: [String: Any] = [:], timeout: TimeInterval? = nil) async throws -> [String: Any] {
+        guard let value = try await rpc(name, args: args, timeout: timeout) as? [String: Any] else {
             throw SourceError.invalidResponse(name)
         }
         return value
     }
 
-    private func rpc(_ name: String, args: [String: Any] = [:]) async throws -> Any {
+    private func rpc(_ name: String, args: [String: Any] = [:], timeout: TimeInterval? = nil) async throws -> Any {
         do {
-            return try await rpcOnce(name, args: args)
+            return try await rpcOnce(name, args: args, timeout: timeout)
         } catch SourceError.loginRequired {
             _ = try await ensureAuthenticated()
-            return try await rpcOnce(name, args: args)
+            return try await rpcOnce(name, args: args, timeout: timeout)
         }
     }
 
-    private func rpcOnce(_ name: String, args: [String: Any]) async throws -> Any {
-        let result = try await send(path: "/api/rpc/\(name)", method: "POST", body: args)
+    private func rpcOnce(_ name: String, args: [String: Any], timeout: TimeInterval? = nil) async throws -> Any {
+        let result = try await send(path: "/api/rpc/\(name)", method: "POST", body: args, timeout: timeout)
         guard let wrapper = result as? [String: Any], wrapper["ok"] as? Bool == true else {
             let msg = ((result as? [String: Any])?["error"] as? String) ?? "RPC \(name) failed"
             throw SourceError.invalidResponse(msg)
@@ -643,10 +670,12 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         return wrapper["data"] ?? NSNull()
     }
 
-    private func send(path: String, method: String, body: [String: Any]? = nil) async throws -> Any {
+    private func send(path: String, method: String, body: [String: Any]? = nil, timeout: TimeInterval? = nil) async throws -> Any {
         guard let url = joinServerURL(baseURL, path) else { throw SourceError.invalidURL }
+        let requestEpoch = lock.withLock { authEpoch }
         var req = URLRequest(url: url)
         req.httpMethod = method
+        if let timeout { req.timeoutInterval = timeout }
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("webui", forHTTPHeaderField: "X-ECPA-Client")
         if let body {
@@ -660,7 +689,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             ?? ((parsed as? [String: Any])?["message"] as? String)
             ?? ((parsed as? [String: Any])?["detail"] as? String)
         if code == 401 {
-            resetAuth()
+            resetAuth(ifEpochMatches: requestEpoch)
             if path == "/api/auth/login" {
                 throw SourceError.authFailed(serverError ?? "Invalid password")
             }
@@ -682,9 +711,11 @@ final class CodexLBClient: @unchecked Sendable {
     private let session: URLSession
     private let lock = NSLock()
     private var authenticated = false
+    private var authEpoch: UInt64 = 0
     private var isAdmin = false
+    private var awaitingTotp = false
     private var serverVersion: String?
-    private var probedCredits: [String: (count: Int, fetchedAt: Date)] = [:]
+    private var probedCredits: [String: (count: Int, expiresAt: Date?, fetchedAt: Date, failed: Bool)] = [:]
 
     init(config: PoolServerSourceConfig) throws {
         guard let normalized = normalizeServerURL(config.baseURL), let url = URL(string: normalized) else {
@@ -692,10 +723,11 @@ final class CodexLBClient: @unchecked Sendable {
         }
         self.config = config
         self.baseURL = url
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 25
-        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 30
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieAcceptPolicy = .always
         cfg.httpShouldSetCookies = true
         cfg.httpMaximumConnectionsPerHost = 6
@@ -706,41 +738,60 @@ final class CodexLBClient: @unchecked Sendable {
 
     func invalidate() { session.invalidateAndCancel() }
 
-    func resetAuth() {
-        lock.withLock { authenticated = false; isAdmin = false }
+    func resetAuth(ifEpochMatches expectedEpoch: UInt64? = nil) {
+        lock.withLock {
+            if let expectedEpoch, expectedEpoch != authEpoch { return }
+            authenticated = false
+            isAdmin = false
+            awaitingTotp = false
+            authEpoch &+= 1
+        }
     }
 
     func ensureAuthenticated(password: String? = nil, forceLogin: Bool = false) async throws {
-        if !forceLogin, lock.withLock({ authenticated }) { return }
+        if !forceLogin {
+            let state = lock.withLock { (authenticated, awaitingTotp) }
+            if state.0 { return }
+            if state.1 { throw SourceError.totpRequired }
+        }
         let sessionJSON = try await requestJSON(path: "/api/dashboard-auth/session", method: "GET")
         let alreadyAuthed = sessionJSON["authenticated"] as? Bool == true
+        let passwordRequired = sessionJSON["passwordRequired"] as? Bool ?? true
         let role = (sessionJSON["role"] as? String ?? "").lowercased()
         let desiredRole = (config.loginRole ?? "admin").lowercased()
-        if !forceLogin && alreadyAuthed && (desiredRole != "admin" || role == "admin") {
-            lock.withLock { authenticated = true; isAdmin = (role == "admin") }
+        if !forceLogin && alreadyAuthed && (!passwordRequired || role.isEmpty || desiredRole != "admin" || role == "admin") {
+            let effectiveAdmin = !passwordRequired || role.isEmpty || role == "admin"
+            lock.withLock { authenticated = true; awaitingTotp = false; isAdmin = effectiveAdmin; authEpoch &+= 1 }
             return
+        }
+        if !forceLogin && (sessionJSON["totpRequiredOnLogin"] as? Bool == true) && !alreadyAuthed {
+            lock.withLock { awaitingTotp = true }
+            throw SourceError.totpRequired
         }
         let pw = password ?? PoolBarKeychain.read(account: Self.passwordKey(for: config.id))
         if desiredRole == "guest" && (sessionJSON["guestAccessEnabled"] as? Bool == true) {
             let body: [String: Any]? = (pw?.isEmpty == false) ? ["password": pw!] : nil
             let res = try await requestJSON(path: "/api/dashboard-auth/guest/login", method: "POST", body: body)
             guard res["authenticated"] as? Bool == true else { throw SourceError.loginRequired(config.name) }
-            lock.withLock { authenticated = true; isAdmin = false }
+            lock.withLock { authenticated = true; awaitingTotp = false; isAdmin = false; authEpoch &+= 1 }
             return
         }
         guard let pw, !pw.isEmpty else { throw SourceError.loginRequired(config.name) }
         let res = try await requestJSON(path: "/api/dashboard-auth/password/login", method: "POST", body: ["password": pw])
-        if res["totpRequiredOnLogin"] as? Bool == true { throw SourceError.totpRequired }
+        if res["totpRequiredOnLogin"] as? Bool == true {
+            lock.withLock { awaitingTotp = true }
+            throw SourceError.totpRequired
+        }
         guard res["authenticated"] as? Bool == true else { throw SourceError.loginRequired(config.name) }
         let loggedRole = (res["role"] as? String ?? "admin").lowercased()
-        lock.withLock { authenticated = true; isAdmin = (loggedRole == "admin") }
+        lock.withLock { authenticated = true; awaitingTotp = false; isAdmin = (loggedRole == "admin"); authEpoch &+= 1 }
     }
 
     func verifyTotp(_ code: String) async throws {
         let res = try await requestJSON(path: "/api/dashboard-auth/totp/verify", method: "POST", body: ["code": code])
         guard res["authenticated"] as? Bool == true else { throw SourceError.loginRequired(config.name) }
         let role = (res["role"] as? String ?? "admin").lowercased()
-        lock.withLock { authenticated = true; isAdmin = (role == "admin") }
+        lock.withLock { authenticated = true; awaitingTotp = false; isAdmin = (role == "admin"); authEpoch &+= 1 }
     }
 
     func testConnection(password: String? = nil) async throws -> ServerConnectionTestResult {
@@ -758,12 +809,13 @@ final class CodexLBClient: @unchecked Sendable {
         )
     }
 
-    func probeUsageResetCredits(accountID rawID: String) async throws -> Int {
-        let encoded = rawID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? rawID
+    func probeUsageResetCredits(accountID rawID: String) async throws -> (count: Int, expiresAt: Date?) {
+        let encoded = percentEncodeQueryComponent(rawID)
         let res = try await authorizedJSON(path: "/api/accounts/\(encoded)/usage-reset-credits", method: "GET")
         let inner = (res["rateLimitResetCredits"] ?? res["rate_limit_reset_credits"]) as? [String: Any]
         let count = quotaInt(inner?["availableCount"] ?? inner?["available_count"] ?? res["availableCount"] ?? res["available_count"]) ?? 0
-        return max(0, count)
+        let expiry = quotaDate(inner?["nearestExpiresAt"] ?? inner?["nearest_expires_at"] ?? res["nearestExpiresAt"] ?? res["nearest_expires_at"])
+        return (max(0, count), expiry)
     }
 
     func fetchSnapshot(period: UsagePeriod) async throws -> ServerSourceSnapshot {
@@ -798,17 +850,17 @@ final class CodexLBClient: @unchecked Sendable {
                 let mins = quotaNumber(raw["windowMinutesPrimary"])
                 let dur = mins.map { $0 * 60 } ?? 18_000
                 let label = dur == 18_000 ? "5h" : dur == 604_800 ? "Weekly" : "Primary"
-                windows.append(QuotaWindow(label: label, remaining: p, reset: quotaDate(raw["resetAtPrimary"]), duration: dur))
+                windows.append(QuotaWindow(label: label, remaining: min(100, max(0, p)), reset: quotaDate(raw["resetAtPrimary"]), duration: dur))
             }
             if let s = quotaNumber(usageDict?["secondaryRemainingPercent"]) {
                 let mins = quotaNumber(raw["windowMinutesSecondary"])
                 let dur = mins.map { $0 * 60 } ?? 604_800
                 let label = dur == 604_800 ? "Weekly" : dur == 18_000 ? "5h" : "Secondary"
-                windows.append(QuotaWindow(label: label, remaining: s, reset: quotaDate(raw["resetAtSecondary"]), duration: dur))
+                windows.append(QuotaWindow(label: label, remaining: min(100, max(0, s)), reset: quotaDate(raw["resetAtSecondary"]), duration: dur))
             }
             if let m = quotaNumber(usageDict?["monthlyRemainingPercent"]) {
                 let mins = quotaNumber(raw["windowMinutesMonthly"])
-                windows.append(QuotaWindow(label: "Monthly", remaining: m, reset: quotaDate(raw["resetAtMonthly"]), duration: mins.map { $0 * 60 }))
+                windows.append(QuotaWindow(label: "Monthly", remaining: min(100, max(0, m)), reset: quotaDate(raw["resetAtMonthly"]), duration: mins.map { $0 * 60 }))
             }
             let creditCount = quotaInt(raw["availableResetCredits"])
             let creditExpiry = quotaDate(raw["resetCreditNearestExpiresAt"])
@@ -880,55 +932,64 @@ final class CodexLBClient: @unchecked Sendable {
 
         // Live-probe reset credits when overview reports 0/nil (per-replica in-memory snapshot may be cold)
         let now = Date()
-        let probeCandidates = accounts.filter { acct in
-            guard !acct.disabled && !acct.requiresLogin else { return false }
+        var probeCandidates: [PoolAccount] = []
+        for acct in accounts {
+            guard !acct.disabled && !acct.requiresLogin else { continue }
             let overviewCount = quotas[acct.id]?.resetCredits ?? 0
-            guard overviewCount == 0 else { return false }
+            guard overviewCount == 0 else { continue }
             let cached = lock.withLock { probedCredits[acct.rawAccountID] }
-            if let cached, now.timeIntervalSince(cached.fetchedAt) < 300 {
-                if cached.count > 0, let existing = quotas[acct.id] {
-                    let opt = QuotaResetOption(
-                        id: "codexlb:\(acct.rawAccountID)",
-                        buttonTitle: cached.count == 1 ? "1 reset" : "\(cached.count) resets",
-                        shortTitle: "Reset Quota",
-                        detailText: "Consumes 1 codex-lb rate-limit reset credit",
-                        remainingCount: cached.count,
-                        expiresAt: existing.creditExpiry,
-                        kind: .codexLBCredit
-                    )
-                    quotas[acct.id] = AccountQuota(
-                        windows: existing.windows, plan: existing.plan, balance: existing.balance,
-                        resetCredits: cached.count, creditExpiry: existing.creditExpiry, resetOptions: [opt]
-                    )
-                }
-                return false
-            }
-            return true
-        }
-        if !probeCandidates.isEmpty {
-            await withTaskGroup(of: (PoolAccount, Int?).self) { group in
-                for acct in probeCandidates.prefix(6) {
-                    group.addTask {
-                        let c = try? await self.probeUsageResetCredits(accountID: acct.rawAccountID)
-                        return (acct, c)
-                    }
-                }
-                for await (acct, probed) in group {
-                    guard let probed else { continue }
-                    lock.withLock { probedCredits[acct.rawAccountID] = (probed, Date()) }
-                    if probed > 0, let existing = quotas[acct.id] {
+            if let cached {
+                let ttl: TimeInterval = cached.failed ? 60 : 300
+                if now.timeIntervalSince(cached.fetchedAt) < ttl {
+                    if !cached.failed && cached.count > 0, let existing = quotas[acct.id] {
+                        let exp = cached.expiresAt ?? existing.creditExpiry
                         let opt = QuotaResetOption(
                             id: "codexlb:\(acct.rawAccountID)",
-                            buttonTitle: probed == 1 ? "1 reset" : "\(probed) resets",
+                            buttonTitle: cached.count == 1 ? "1 reset" : "\(cached.count) resets",
                             shortTitle: "Reset Quota",
                             detailText: "Consumes 1 codex-lb rate-limit reset credit",
-                            remainingCount: probed,
-                            expiresAt: existing.creditExpiry,
+                            remainingCount: cached.count,
+                            expiresAt: exp,
                             kind: .codexLBCredit
                         )
                         quotas[acct.id] = AccountQuota(
                             windows: existing.windows, plan: existing.plan, balance: existing.balance,
-                            resetCredits: probed, creditExpiry: existing.creditExpiry, resetOptions: [opt]
+                            resetCredits: cached.count, creditExpiry: exp, resetOptions: [opt]
+                        )
+                    }
+                    continue
+                }
+            }
+            probeCandidates.append(acct)
+        }
+        if !probeCandidates.isEmpty {
+            await withTaskGroup(of: (PoolAccount, (count: Int, expiresAt: Date?)?).self) { group in
+                for acct in probeCandidates.prefix(6) {
+                    group.addTask {
+                        let res = try? await self.probeUsageResetCredits(accountID: acct.rawAccountID)
+                        return (acct, res)
+                    }
+                }
+                for await (acct, probed) in group {
+                    guard let probed else {
+                        lock.withLock { probedCredits[acct.rawAccountID] = (0, nil, Date(), true) }
+                        continue
+                    }
+                    lock.withLock { probedCredits[acct.rawAccountID] = (probed.count, probed.expiresAt, Date(), false) }
+                    if probed.count > 0, let existing = quotas[acct.id] {
+                        let exp = probed.expiresAt ?? existing.creditExpiry
+                        let opt = QuotaResetOption(
+                            id: "codexlb:\(acct.rawAccountID)",
+                            buttonTitle: probed.count == 1 ? "1 reset" : "\(probed.count) resets",
+                            shortTitle: "Reset Quota",
+                            detailText: "Consumes 1 codex-lb rate-limit reset credit",
+                            remainingCount: probed.count,
+                            expiresAt: exp,
+                            kind: .codexLBCredit
+                        )
+                        quotas[acct.id] = AccountQuota(
+                            windows: existing.windows, plan: existing.plan, balance: existing.balance,
+                            resetCredits: probed.count, creditExpiry: exp, resetOptions: [opt]
                         )
                     }
                 }
@@ -944,9 +1005,9 @@ final class CodexLBClient: @unchecked Sendable {
             return (d, v)
         }
         let parsedOverview: UsageOverview? = metricsObj.map { m in
-            let reqs = quotaInt(m["requests"]) ?? 0
-            let errRate = quotaNumber(m["errorRate"]) ?? 0
-            let fails = Int((Double(reqs) * errRate / 100.0).rounded())
+            let reqs = max(0, quotaInt(m["requests"]) ?? 0)
+            let errRate = min(100, max(0, quotaNumber(m["errorRate"]) ?? 0))
+            let fails = min(reqs, max(0, Int((Double(reqs) * errRate / 100.0).rounded())))
             return UsageOverview(
                 totalRequests: reqs,
                 successCount: max(0, reqs - fails),
@@ -965,6 +1026,7 @@ final class CodexLBClient: @unchecked Sendable {
             sourceID: config.id,
             accounts: accounts,
             quotas: quotas,
+            failedQuotaIDs: [],
             usageByAccount: [:],
             overview: parsedOverview,
             serverVersion: ver,
@@ -973,29 +1035,29 @@ final class CodexLBClient: @unchecked Sendable {
     }
 
     func pauseOrReactivate(_ account: PoolAccount, pause: Bool) async throws {
-        let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
+        let encoded = percentEncodeQueryComponent(account.rawAccountID)
         let action = pause ? "pause" : "reactivate"
         _ = try await authorizedJSON(path: "/api/accounts/\(encoded)/\(action)", method: "POST")
     }
 
     func updateRoutingPolicy(_ account: PoolAccount, policy: String) async throws {
-        let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
+        let encoded = percentEncodeQueryComponent(account.rawAccountID)
         _ = try await authorizedJSON(path: "/api/accounts/\(encoded)/routing-policy", method: "PUT", body: ["routingPolicy": policy])
     }
 
     func updateAlias(_ account: PoolAccount, alias: String) async throws {
-        let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
+        let encoded = percentEncodeQueryComponent(account.rawAccountID)
         let val: Any = alias.isEmpty ? NSNull() : alias
         _ = try await authorizedJSON(path: "/api/accounts/\(encoded)/alias", method: "PUT", body: ["alias": val])
     }
 
     func setLimitWarmup(_ account: PoolAccount, enabled: Bool) async throws {
-        let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
+        let encoded = percentEncodeQueryComponent(account.rawAccountID)
         _ = try await authorizedJSON(path: "/api/accounts/\(encoded)/limit-warmup", method: "PUT", body: ["enabled": enabled])
     }
 
     func consumeResetCredit(_ account: PoolAccount, redeemRequestID: String) async throws -> String {
-        let encoded = account.rawAccountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? account.rawAccountID
+        let encoded = percentEncodeQueryComponent(account.rawAccountID)
         let res = try await authorizedJSON(
             path: "/api/accounts/\(encoded)/rate-limit-reset-credits/consume",
             method: "POST",
@@ -1047,9 +1109,8 @@ final class CodexLBClient: @unchecked Sendable {
         }
         for _ in 0..<25 {
             var path = "/api/oauth/status"
-            if let flowID = session.flowID,
-               let encoded = flowID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-                path += "?flowId=\(encoded)"
+            if let flowID = session.flowID {
+                path += "?flowId=\(percentEncodeQueryComponent(flowID))"
             }
             let res = try await authorizedJSON(path: path, method: "GET")
             let status = (res["status"] as? String ?? "").lowercased()
@@ -1074,6 +1135,7 @@ final class CodexLBClient: @unchecked Sendable {
 
     private func requestJSON(path: String, method: String, body: [String: Any]? = nil) async throws -> [String: Any] {
         guard let url = joinServerURL(baseURL, path) else { throw SourceError.invalidURL }
+        let requestEpoch = lock.withLock { authEpoch }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -1094,7 +1156,7 @@ final class CodexLBClient: @unchecked Sendable {
             ?? (parsed?["error"] as? String)
             ?? (parsed?["message"] as? String)
         if code == 401 {
-            resetAuth()
+            resetAuth(ifEpochMatches: requestEpoch)
             if path.contains("/login") || path.contains("/totp/") {
                 throw SourceError.authFailed(detail ?? "Invalid credentials")
             }

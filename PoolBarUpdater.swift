@@ -30,6 +30,7 @@ struct AvailableAppUpdate {
     let releaseURL: URL
     let assetName: String
     let downloadURL: URL
+    let checksumURL: URL?
     let size: Int64?
     let sha256: String?
 }
@@ -41,6 +42,7 @@ enum AppUpdateError: LocalizedError {
     case mountFailed(String)
     case missingAppInImage
     case invalidSignature
+    case invalidBundleIdentifier
     case replacementFailed(String)
 
     var errorDescription: String? {
@@ -51,6 +53,7 @@ enum AppUpdateError: LocalizedError {
         case .mountFailed(let msg): return "Could not open downloaded disk image: \(msg)"
         case .missingAppInImage: return "PoolBar.app was not found inside the downloaded DMG."
         case .invalidSignature: return "Downloaded app failed code signature verification."
+        case .invalidBundleIdentifier: return "Downloaded app bundle identifier did not match PoolBar."
         case .replacementFailed(let msg): return "Could not install update: \(msg)"
         }
     }
@@ -59,9 +62,11 @@ enum AppUpdateError: LocalizedError {
 @MainActor
 final class AppUpdater {
     static let repoSlug = "sm1ee/PoolBar"
+    nonisolated static let expectedBundleIdentifier = "io.smlee.poolbar"
     private let session: URLSession
     private var isChecking = false
     private var isInstalling = false
+    private var installTask: Task<Void, Never>?
     private var progressWindow: UpdateProgressWindow?
 
     var currentVersion: String {
@@ -73,7 +78,13 @@ final class AppUpdater {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 120
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.session = URLSession(configuration: cfg)
+    }
+
+    deinit {
+        session.invalidateAndCancel()
     }
 
     func checkForUpdates(interactive: Bool) {
@@ -111,13 +122,29 @@ final class AppUpdater {
         guard isNewerVersion(candidate, than: currentVersion),
               let asset = release.assets.first(where: { isAppUpdateAsset($0.name) }),
               let dlURL = URL(string: asset.browserDownloadUrl),
-              let relURL = URL(string: release.htmlUrl) else { return nil }
+              dlURL.scheme?.lowercased() == "https",
+              let relURL = URL(string: release.htmlUrl),
+              relURL.scheme?.lowercased() == "https" else { return nil }
         let sha = sha256FromDigest(asset.digest)
-        return AvailableAppUpdate(version: candidate, releaseURL: relURL, assetName: asset.name, downloadURL: dlURL, size: asset.size, sha256: sha)
+        let checksumURL: URL? = release.assets
+            .first(where: { $0.name.uppercased() == "SHA256SUMS" })
+            .flatMap { URL(string: $0.browserDownloadUrl) }
+            .flatMap { $0.scheme?.lowercased() == "https" ? $0 : nil }
+        return AvailableAppUpdate(
+            version: candidate,
+            releaseURL: relURL,
+            assetName: asset.name,
+            downloadURL: dlURL,
+            checksumURL: checksumURL,
+            size: asset.size,
+            sha256: sha
+        )
     }
 
     private func presentUpdatePrompt(_ update: AvailableAppUpdate) {
+        let parentDir = (Bundle.main.bundlePath as NSString).deletingLastPathComponent
         let canAuto = canSelfUpdate(bundlePath: Bundle.main.bundlePath)
+            && FileManager.default.isWritableFile(atPath: parentDir)
         let alert = NSAlert()
         alert.messageText = "PoolBar \(update.version) is available"
         alert.informativeText = canAuto
@@ -135,27 +162,64 @@ final class AppUpdater {
         }
     }
 
+    private func fetchExpectedSHA256(for update: AvailableAppUpdate) async -> String? {
+        if let sha = update.sha256 { return sha }
+        guard let checksumURL = update.checksumURL else { return nil }
+        var req = URLRequest(url: checksumURL)
+        req.setValue("PoolBar/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        for line in text.split(whereSeparator: \.isNewline) {
+            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count >= 2 else { continue }
+            let name = String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: "*"))
+            if name == update.assetName || (name as NSString).lastPathComponent == update.assetName {
+                let candidate = String(parts[0]).lowercased()
+                if candidate.count == 64 && candidate.allSatisfy({ $0.isHexDigit }) {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
     private func startInstall(_ update: AvailableAppUpdate) {
         guard !isInstalling else { return }
         isInstalling = true
-        let pw = UpdateProgressWindow(title: "Updating PoolBar to \(update.version)")
+        let pw = UpdateProgressWindow(title: "Updating PoolBar to \(update.version)") { [weak self] in
+            self?.installTask?.cancel()
+        }
         pw.show()
         self.progressWindow = pw
 
-        Task { [weak self] in
+        installTask = Task { [weak self] in
             guard let self else { return }
+            var downloadedTempURL: URL?
+            defer {
+                if let tempURL = downloadedTempURL {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
+                self.installTask = nil
+            }
             do {
                 pw.setStatus("Downloading \(update.assetName)…", fraction: nil)
                 let (tempURL, resp) = try await self.session.download(from: update.downloadURL)
+                downloadedTempURL = tempURL
+                try Task.checkCancellation()
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 guard (200..<300).contains(code) else { throw AppUpdateError.http(code) }
-                if let expected = update.sha256 {
+                if let expected = await self.fetchExpectedSHA256(for: update) {
                     pw.setStatus("Verifying SHA-256 checksum…", fraction: 0.7)
                     let data = try Data(contentsOf: tempURL)
                     let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
                     guard digest == expected else { throw AppUpdateError.checksumMismatch }
                 }
+                try Task.checkCancellation()
                 pw.setStatus("Installing PoolBar…", fraction: 0.85)
+                pw.setCancelEnabled(false)
+                downloadedTempURL = nil // Ownership transfers to installFromDMG
                 try await Task.detached(priority: .userInitiated) {
                     try Self.installFromDMG(tempURL, targetAppURL: Bundle.main.bundleURL)
                 }.value
@@ -163,6 +227,10 @@ final class AppUpdater {
                 self.progressWindow = nil
                 self.isInstalling = false
                 NSApp.terminate(nil)
+            } catch is CancellationError {
+                pw.close()
+                self.progressWindow = nil
+                self.isInstalling = false
             } catch {
                 pw.close()
                 self.progressWindow = nil
@@ -180,24 +248,40 @@ final class AppUpdater {
             try? FileManager.default.removeItem(at: mountDir)
             try? FileManager.default.removeItem(at: dmgURL)
         }
-        let mountRes = run("/usr/bin/hdiutil", ["attach", dmgURL.path, "-nobrowse", "-readonly", "-mountpoint", mountDir.path])
+        let mountRes = run("/usr/bin/hdiutil", ["attach", dmgURL.path, "-nobrowse", "-noautoopen", "-readonly", "-mountpoint", mountDir.path])
         guard mountRes.status == 0 else { throw AppUpdateError.mountFailed(mountRes.output) }
         let appInDMG = mountDir.appendingPathComponent("PoolBar.app")
         guard FileManager.default.fileExists(atPath: appInDMG.path) else { throw AppUpdateError.missingAppInImage }
+        let plistURL = appInDMG.appendingPathComponent("Contents/Info.plist")
+        let bundleID = (NSDictionary(contentsOf: plistURL)?["CFBundleIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard bundleID == expectedBundleIdentifier else { throw AppUpdateError.invalidBundleIdentifier }
         let signRes = run("/usr/bin/codesign", ["--verify", "--deep", "--strict", appInDMG.path])
         guard signRes.status == 0 else { throw AppUpdateError.invalidSignature }
 
         let stageDir = FileManager.default.temporaryDirectory.appendingPathComponent("poolbar-stage-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        var handedOffStageDir = false
+        defer {
+            if !handedOffStageDir {
+                try? FileManager.default.removeItem(at: stageDir)
+            }
+        }
         let stagedApp = stageDir.appendingPathComponent("PoolBar.app")
         let cpRes = run("/usr/bin/ditto", [appInDMG.path, stagedApp.path])
         guard cpRes.status == 0 else { throw AppUpdateError.replacementFailed(cpRes.output) }
 
         let pid = ProcessInfo.processInfo.processIdentifier
         let script = """
-        while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done
+        i=0
+        while kill -0 \(pid) 2>/dev/null && [ "$i" -lt 150 ]; do sleep 0.2; i=$((i+1)); done
         rm -rf "$1.old"
-        mv "$1" "$1.old" && mv "$2" "$1" && rm -rf "$1.old"
+        if mv "$1" "$1.old"; then
+          if mv "$2" "$1"; then
+            rm -rf "$1.old"
+          else
+            mv "$1.old" "$1" 2>/dev/null || true
+          fi
+        fi
         open "$1"
         rm -rf "$3"
         """
@@ -205,6 +289,7 @@ final class AppUpdater {
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
         proc.arguments = ["-c", script, "poolbar-updater", targetAppURL.path, stagedApp.path, stageDir.path]
         try proc.run()
+        handedOffStageDir = true
     }
 
     nonisolated private static func run(_ path: String, _ args: [String]) -> (status: Int32, output: String) {
@@ -216,8 +301,8 @@ final class AppUpdater {
         proc.standardError = pipe
         do {
             try proc.run()
-            proc.waitUntilExit()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
             return (proc.terminationStatus, String(data: data, encoding: .utf8) ?? "")
         } catch {
             return (-1, error.localizedDescription)
@@ -238,9 +323,12 @@ private final class UpdateProgressWindow {
     private let window: NSWindow
     private let label: NSTextField
     private let bar: NSProgressIndicator
+    private let cancelButton: NSButton
+    private let onCancel: () -> Void
 
-    init(title: String) {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 340, height: 100),
+    init(title: String, onCancel: @escaping () -> Void) {
+        self.onCancel = onCancel
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 340, height: 118),
                           styleMask: [.titled], backing: .buffered, defer: false)
         window.title = title
         window.isReleasedWhenClosed = false
@@ -251,12 +339,31 @@ private final class UpdateProgressWindow {
         bar.style = .bar
         bar.isIndeterminate = true
         bar.startAnimation(nil)
-        let stack = NSStackView(views: [label, bar])
+        cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+        cancelButton.bezelStyle = .rounded
+        cancelButton.controlSize = .small
+        let footerRow = NSStackView(views: [NSView(), cancelButton])
+        footerRow.orientation = .horizontal
+        let stack = NSStackView(views: [label, bar, footerRow])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
-        stack.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 18, right: 20)
+        stack.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 14, right: 20)
+        bar.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
+        footerRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
         window.contentView = stack
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelTapped)
+    }
+
+    @objc private func cancelTapped() {
+        cancelButton.isEnabled = false
+        label.stringValue = "Canceling…"
+        onCancel()
+    }
+
+    func setCancelEnabled(_ enabled: Bool) {
+        cancelButton.isEnabled = enabled
     }
 
     func show() {

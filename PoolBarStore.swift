@@ -179,7 +179,9 @@ final class PoolBarStore: ObservableObject {
     private var codexLBClients: [String: CodexLBClient] = [:]
     private var lastDirectQuotaFetch: Date?
     private var lastCPAQuotaFetch: Date?
+    private var lastExpiredResetRefresh: Date?
     private var lastStatusFetch: Date?
+    private var lastStatusProviders: Set<ProviderKind> = []
     private var lastLocalUsageScan: (period: UsagePeriod, date: Date)?
     private var cachedLocalOverview: UsageOverview?
     private var refreshTask: Task<Void, Never>?
@@ -288,9 +290,22 @@ final class PoolBarStore: ObservableObject {
     /// Zero-typing 1-click onboarding: imports local CLI accounts, migrates legacy statusbar configs,
     /// and auto-discovers live local EasyCLIProxyAPI / codex-lb servers on loopback ports.
     func autoDetectEverything() async -> AutoDetectSummary {
-        let cliCount = importLocalCLIAccounts()
-        let legacy = importLegacyServerConfigs()
-        let liveLocal = await directService.scanLocalLoopbackServers()
+        let service = self.directService
+        async let cliTask = Task.detached(priority: .userInitiated) {
+            service.importLocalCLIAccounts()
+        }.value
+        async let legacyTask = Task.detached(priority: .userInitiated) {
+            service.discoverLegacyStatusBarServers()
+        }.value
+        async let liveLocalTask = service.scanLocalLoopbackServers()
+
+        let foundCLI = await cliTask
+        let legacyCandidates = await legacyTask
+        let liveLocal = await liveLocalTask
+
+        applyImportedCLIAccounts(foundCLI, triggerRefresh: false)
+        let legacy = applyLegacyServerCandidates(legacyCandidates, triggerRefresh: false)
+
         var addedLocal: [DetectedServerInfo] = []
         for info in liveLocal {
             let exists = serverSources.contains {
@@ -310,7 +325,7 @@ final class PoolBarStore: ObservableObject {
         }
         await refresh(forceQuotas: true)
         return AutoDetectSummary(
-            cliImported: cliCount,
+            cliImported: foundCLI.count,
             legacyServersAdded: legacy,
             liveLocalServersAdded: addedLocal
         )
@@ -346,7 +361,7 @@ final class PoolBarStore: ObservableObject {
 
     // MARK: - Source Management
 
-    func upsertDirectAccount(_ record: DirectAccountRecord, tokens: DirectOAuthTokens) {
+    func upsertDirectAccount(_ record: DirectAccountRecord, tokens: DirectOAuthTokens, triggerRefresh: Bool = true) {
         if let idx = directAccounts.firstIndex(where: { directAccountMatches(existing: $0, incoming: record) }) {
             let existing = directAccounts[idx]
             let keepOwnSession = record.importSource != nil
@@ -368,23 +383,36 @@ final class PoolBarStore: ObservableObject {
             directAccounts.append(record)
             directService.saveTokens(tokens, for: record.id)
         }
-        Task { await refresh(forceQuotas: true) }
+        if triggerRefresh {
+            Task { await refresh(forceQuotas: true) }
+        }
+    }
+
+    private func applyImportedCLIAccounts(_ found: [(DirectAccountRecord, DirectOAuthTokens)], triggerRefresh: Bool) {
+        guard !found.isEmpty else { return }
+        for (record, tokens) in found {
+            upsertDirectAccount(record, tokens: tokens, triggerRefresh: false)
+        }
+        rebuildDirectAccountsSnapshot()
+        if triggerRefresh {
+            Task { await refresh(forceQuotas: true) }
+        }
     }
 
     func removeDirectAccount(id: String) {
         directService.deleteTokens(for: id)
         directAccounts.removeAll { $0.id == id }
-        quotas.removeValue(forKey: "direct:\(id)")
-        quotaErrors.remove("direct:\(id)")
+        let fullID = "direct:\(id)"
+        quotas.removeValue(forKey: fullID)
+        quotaErrors.remove(fullID)
+        preferences.hiddenMenuBarAccountIDs.remove(fullID)
         rebuildDirectAccountsSnapshot()
         Task { await refresh(forceQuotas: false) }
     }
 
     func importLocalCLIAccounts() -> Int {
         let found = directService.importLocalCLIAccounts()
-        for (record, tokens) in found {
-            upsertDirectAccount(record, tokens: tokens)
-        }
+        applyImportedCLIAccounts(found, triggerRefresh: true)
         return found.count
     }
 
@@ -408,7 +436,9 @@ final class PoolBarStore: ObservableObject {
 
     func updateServerSource(_ updated: PoolServerSourceConfig, newPassword: String?) {
         guard let idx = serverSources.firstIndex(where: { $0.id == updated.id }) else { return }
-        serverSources[idx] = updated
+        var normalizedConfig = updated
+        if let norm = normalizeServerURL(updated.baseURL) { normalizedConfig.baseURL = norm }
+        serverSources[idx] = normalizedConfig
         cpaClients.removeValue(forKey: updated.id)?.invalidate()
         codexLBClients.removeValue(forKey: updated.id)?.invalidate()
         if let newPassword, !newPassword.isEmpty {
@@ -419,23 +449,33 @@ final class PoolBarStore: ObservableObject {
     }
 
     func saveAndVerifyServerSource(_ updated: PoolServerSourceConfig, newPassword: String?) async throws -> ServerConnectionTestResult {
-        guard let idx = serverSources.firstIndex(where: { $0.id == updated.id }) else {
+        guard serverSources.contains(where: { $0.id == updated.id }) else {
             throw SourceError.invalidResponse("Server not found.")
         }
-        serverSources[idx] = updated
-        cpaClients.removeValue(forKey: updated.id)?.invalidate()
-        codexLBClients.removeValue(forKey: updated.id)?.invalidate()
+        guard let normalized = normalizeServerURL(updated.baseURL) else {
+            throw SourceError.invalidURL
+        }
+        var normalizedConfig = updated
+        normalizedConfig.baseURL = normalized
+        let result = try await testServerConnection(
+            kind: normalizedConfig.kind,
+            rawURL: normalized,
+            password: newPassword,
+            loginRole: normalizedConfig.loginRole ?? "admin",
+            existingSourceID: normalizedConfig.id
+        )
+        guard let idx = serverSources.firstIndex(where: { $0.id == normalizedConfig.id }) else {
+            throw SourceError.invalidResponse("Server was removed.")
+        }
+        serverSources[idx] = normalizedConfig
+        cpaClients.removeValue(forKey: normalizedConfig.id)?.invalidate()
+        codexLBClients.removeValue(forKey: normalizedConfig.id)?.invalidate()
         if let newPassword, !newPassword.isEmpty {
-            let key = updated.kind == .easyCLIProxyAPI ? EasyCLIProxyAPIClient.passwordKey(for: updated.id) : CodexLBClient.passwordKey(for: updated.id)
+            let key = normalizedConfig.kind == .easyCLIProxyAPI
+                ? EasyCLIProxyAPIClient.passwordKey(for: normalizedConfig.id)
+                : CodexLBClient.passwordKey(for: normalizedConfig.id)
             PoolBarKeychain.save(newPassword, account: key)
         }
-        let result = try await testServerConnection(
-            kind: updated.kind,
-            rawURL: updated.baseURL,
-            password: newPassword,
-            loginRole: updated.loginRole ?? "admin",
-            existingSourceID: updated.id
-        )
         Task { await refresh(forceQuotas: true) }
         return result
     }
@@ -445,7 +485,15 @@ final class PoolBarStore: ObservableObject {
         codexLBClients.removeValue(forKey: id)?.invalidate()
         PoolBarKeychain.delete(account: EasyCLIProxyAPIClient.passwordKey(for: id))
         PoolBarKeychain.delete(account: CodexLBClient.passwordKey(for: id))
+        let removedAccountIDs = Set(accounts.filter { $0.sourceID == id }.map(\.id))
         serverSources.removeAll { $0.id == id }
+        accounts.removeAll { $0.sourceID == id }
+        for acctID in removedAccountIDs {
+            quotas.removeValue(forKey: acctID)
+            quotaErrors.remove(acctID)
+            accountUsage.removeValue(forKey: acctID)
+            preferences.hiddenMenuBarAccountIDs.remove(acctID)
+        }
         sourceHealth.removeValue(forKey: id)
         if pendingTotpSource?.id == id { pendingTotpSource = nil }
         Task { await refresh(forceQuotas: false) }
@@ -493,6 +541,10 @@ final class PoolBarStore: ObservableObject {
 
     func importLegacyServerConfigs() -> [LegacyServerCandidate] {
         let candidates = directService.discoverLegacyStatusBarServers()
+        return applyLegacyServerCandidates(candidates, triggerRefresh: true)
+    }
+
+    private func applyLegacyServerCandidates(_ candidates: [LegacyServerCandidate], triggerRefresh: Bool) -> [LegacyServerCandidate] {
         var added: [LegacyServerCandidate] = []
         for c in candidates {
             let exists = serverSources.contains {
@@ -509,7 +561,7 @@ final class PoolBarStore: ObservableObject {
             serverSources.append(config)
             added.append(c)
         }
-        if !added.isEmpty {
+        if triggerRefresh && !added.isEmpty {
             Task { await refresh(forceQuotas: true) }
         }
         return added
@@ -551,23 +603,52 @@ final class PoolBarStore: ObservableObject {
 
     // MARK: - Refresh Pipeline
 
-    func refresh(forceQuotas: Bool = false) async {
-        if refreshing {
-            pendingRefreshForceQuotas = (pendingRefreshForceQuotas ?? false) || forceQuotas
-            return
-        }
-        refreshing = true
-        defer {
-            refreshing = false
-            if let queuedForce = pendingRefreshForceQuotas {
-                pendingRefreshForceQuotas = nil
-                Task { await self.refresh(forceQuotas: queuedForce) }
+    private func hasExpiredQuotaWindow(for sourceKind: PoolSourceKind, now: Date) -> Bool {
+        if let last = lastExpiredResetRefresh, now.timeIntervalSince(last) < 30 { return false }
+        return accounts.contains { acct in
+            guard acct.sourceKind == sourceKind, !acct.disabled, !acct.requiresLogin,
+                  let q = quotas[acct.id] else { return false }
+            return q.windows.contains { w in
+                guard let reset = w.reset, let rem = w.remaining else { return false }
+                return reset <= now && rem < 99.9
             }
         }
+    }
+
+    func refresh(forceQuotas: Bool = false) async {
+        if let activeTask = refreshTask {
+            pendingRefreshForceQuotas = (pendingRefreshForceQuotas ?? false) || forceQuotas
+            await activeTask.value
+            if let queuedForce = pendingRefreshForceQuotas {
+                pendingRefreshForceQuotas = nil
+                await refresh(forceQuotas: queuedForce)
+            }
+            return
+        }
+        let task = Task { @MainActor in
+            await self.performRefresh(forceQuotas: forceQuotas)
+        }
+        refreshTask = task
+        await task.value
+        refreshTask = nil
+        if let queuedForce = pendingRefreshForceQuotas {
+            pendingRefreshForceQuotas = nil
+            await refresh(forceQuotas: queuedForce)
+        }
+    }
+
+    private func performRefresh(forceQuotas: Bool) async {
+        refreshing = true
+        defer { refreshing = false }
 
         let now = Date()
-        let needDirectQuotas = forceQuotas || lastDirectQuotaFetch == nil || now.timeIntervalSince(lastDirectQuotaFetch!) >= 300
-        let needCPAQuotas = forceQuotas || lastCPAQuotaFetch == nil || now.timeIntervalSince(lastCPAQuotaFetch!) >= 300
+        let directResetExpired = hasExpiredQuotaWindow(for: .direct, now: now)
+        let cpaResetExpired = hasExpiredQuotaWindow(for: .easyCLIProxyAPI, now: now)
+        if directResetExpired || cpaResetExpired {
+            lastExpiredResetRefresh = now
+        }
+        let needDirectQuotas = forceQuotas || directResetExpired || lastDirectQuotaFetch == nil || now.timeIntervalSince(lastDirectQuotaFetch!) >= 300
+        let needCPAQuotas = forceQuotas || cpaResetExpired || lastCPAQuotaFetch == nil || now.timeIntervalSince(lastCPAQuotaFetch!) >= 300
         let period = preferences.period
 
         var mergedAccounts: [PoolAccount] = []
@@ -661,12 +742,17 @@ final class PoolBarStore: ObservableObject {
 
         let fetchedDirect = await directTask.value
 
+        // Re-read live directAccounts & enabled serverSources so concurrent deletes/edits are never resurrected.
+        let liveDirectIDs = Set(directAccounts.map(\.id))
+        let liveEnabledServerIDs = Set(serverSources.filter(\.enabled).map(\.id))
+
         if !directAccounts.isEmpty {
             var directOKCount = 0
             var directLastErr: String? = nil
 
             if needDirectQuotas {
                 for (recID, result) in fetchedDirect {
+                    guard liveDirectIDs.contains(recID) else { continue }
                     let fullID = "direct:\(recID)"
                     switch result {
                     case .success(let (quota, orgID, updatedEmail)):
@@ -686,9 +772,14 @@ final class PoolBarStore: ObservableObject {
                         directLastErr = err.localizedDescription
                     }
                 }
-                lastDirectQuotaFetch = Date()
+                let activeDirectCount = directAccounts.filter { !$0.disabled }.count
+                if activeDirectCount == 0 || directOKCount > 0 {
+                    lastDirectQuotaFetch = Date()
+                }
             } else {
-                directOKCount = directSnapshot.filter { !$0.disabled }.count
+                let prevDirectHealth = sourceHealth["direct"]
+                directOKCount = directAccounts.filter { !$0.disabled && !mergedErrors.contains("direct:\($0.id)") }.count
+                directLastErr = prevDirectHealth?.error
             }
 
             for record in directAccounts {
@@ -705,21 +796,22 @@ final class PoolBarStore: ObservableObject {
             )
         }
 
-        if !enabledServers.isEmpty {
-            if needCPAQuotas && enabledServers.contains(where: { $0.kind == .easyCLIProxyAPI }) {
-                lastCPAQuotaFetch = Date()
-            }
-            // Preserve configured server order
-            let orderedResults = enabledServers.compactMap { srv in
+        let liveEnabledServers = serverSources.filter(\.enabled)
+        if !liveEnabledServers.isEmpty {
+            var cpaSucceeded = false
+            // Preserve configured server order and skip any servers deleted/disabled mid-refresh
+            let orderedResults = liveEnabledServers.compactMap { srv in
                 serverResults.first {
                     switch $0 {
-                    case .success(let s, _), .totp(let s), .failure(let s, _, _): return s.id == srv.id
+                    case .success(let s, _), .totp(let s), .failure(let s, _, _):
+                        return s.id == srv.id && liveEnabledServerIDs.contains(s.id)
                     }
                 }
             }
             for result in orderedResults {
                 switch result {
                 case .success(let server, let snap):
+                    if server.kind == .easyCLIProxyAPI { cpaSucceeded = true }
                     if server.kind == .codexLB && pendingTotpSource?.id == server.id {
                         pendingTotpSource = nil
                     }
@@ -727,6 +819,9 @@ final class PoolBarStore: ObservableObject {
                     for (id, q) in snap.quotas {
                         mergedQuotas[id] = q
                         mergedErrors.remove(id)
+                    }
+                    for failedID in snap.failedQuotaIDs {
+                        mergedErrors.insert(failedID)
                     }
                     for (id, u) in snap.usageByAccount { mergedUsage[id] = u }
                     if let ov = snap.overview { overviews.append(ov) }
@@ -738,6 +833,9 @@ final class PoolBarStore: ObservableObject {
                     pendingTotpSource = server
                     let existing = accounts.filter { $0.sourceID == server.id }
                     mergedAccounts.append(contentsOf: existing)
+                    for acct in existing {
+                        if let u = accountUsage[acct.id] { mergedUsage[acct.id] = u }
+                    }
                     healthMap[server.id] = SourceHealth(
                         sourceID: server.id, name: server.name, kind: server.kind,
                         ok: false, summary: server.name, error: "2FA TOTP code required"
@@ -745,13 +843,24 @@ final class PoolBarStore: ObservableObject {
                 case .failure(let server, let msg, let localNetworkBlocked):
                     let existing = accounts.filter { $0.sourceID == server.id }
                     mergedAccounts.append(contentsOf: existing)
+                    for acct in existing {
+                        if let u = accountUsage[acct.id] { mergedUsage[acct.id] = u }
+                    }
                     healthMap[server.id] = SourceHealth(
                         sourceID: server.id, name: server.name, kind: server.kind,
                         ok: false, summary: server.name, error: msg, localNetworkBlocked: localNetworkBlocked
                     )
                 }
             }
+            if needCPAQuotas && cpaSucceeded {
+                lastCPAQuotaFetch = Date()
+            }
         }
+
+        // Prune stale quotas & errors for removed accounts/sources
+        let activeAccountIDs = Set(mergedAccounts.map(\.id))
+        mergedQuotas = mergedQuotas.filter { activeAccountIDs.contains($0.key) }
+        mergedErrors = mergedErrors.intersection(activeAccountIDs)
 
         accounts = mergedAccounts
         quotas = mergedQuotas
@@ -787,17 +896,36 @@ final class PoolBarStore: ObservableObject {
 
     private func scheduleStatusCheck(for activeProviders: Set<ProviderKind>, force: Bool) {
         guard statusMonitorTask == nil else { return }
+        let providersChanged = !activeProviders.isSubset(of: lastStatusProviders)
         let needsStatusCheck = force
+            || providersChanged
             || lastStatusFetch == nil
             || Date().timeIntervalSince(lastStatusFetch!) >= 300
         guard needsStatusCheck else { return }
         let monitor = self.statusMonitor
         statusMonitorTask = Task { [weak self] in
-            let incidents = await monitor.fetchIncidents(for: activeProviders)
+            let results = await monitor.fetchStatusResults(for: activeProviders)
             guard let self else { return }
             self.statusMonitorTask = nil
-            if self.preferences.providerStatusAlerts {
-                self.providerIncidents = incidents
+            guard self.preferences.providerStatusAlerts else { return }
+            var nextIncidents = self.providerIncidents.filter { activeProviders.contains($0.key) }
+            var anySuccess = false
+            for (provider, result) in results {
+                switch result {
+                case .incident(let inc):
+                    nextIncidents[provider] = inc
+                    anySuccess = true
+                case .operational:
+                    nextIncidents.removeValue(forKey: provider)
+                    anySuccess = true
+                case .failed:
+                    // Preserve any existing active incident during transient network glitches
+                    break
+                }
+            }
+            self.providerIncidents = nextIncidents
+            self.lastStatusProviders = activeProviders
+            if anySuccess || results.isEmpty {
                 self.lastStatusFetch = Date()
             }
         }
@@ -848,6 +976,7 @@ final class PoolBarStore: ObservableObject {
             canToggleWarmup: false,
             dashboardURL: nil
         )
+        let authMethod = inferDirectAuthMethod(for: record)
         return PoolAccount(
             id: fullID,
             sourceID: "direct",
@@ -858,7 +987,7 @@ final class PoolBarStore: ObservableObject {
             accountID: record.accountID,
             providerKind: record.provider,
             displayName: record.email,
-            detailSubtitle: (record.note?.isEmpty == false ? record.note! : "Direct OAuth"),
+            detailSubtitle: (record.note?.isEmpty == false ? record.note! : "Direct \(authMethod)"),
             note: record.note,
             disabled: record.disabled,
             requiresLogin: !hasTokens,
@@ -872,7 +1001,7 @@ final class PoolBarStore: ObservableObject {
             limitWarmupEnabled: nil,
             quotaPlugin: nil,
             runtimeRequests: nil,
-            authMethod: inferDirectAuthMethod(for: record),
+            authMethod: authMethod,
             capabilities: caps
         )
     }
@@ -885,13 +1014,18 @@ final class PoolBarStore: ObservableObject {
         }
     }
 
+    private func restoreAccount(_ previous: PoolAccount?) {
+        guard let previous, let idx = accounts.firstIndex(where: { $0.id == previous.id }) else { return }
+        accounts[idx] = previous
+    }
+
     func togglePause(_ account: PoolAccount) async throws {
         guard mutatingAccounts[account.id] == nil else { return }
         mutatingAccounts[account.id] = .status
         defer { mutatingAccounts.removeValue(forKey: account.id) }
 
         let nextDisabled = !account.disabled
-        let previousAccounts = accounts
+        let previousAccount = accounts.first(where: { $0.id == account.id })
         applyOptimisticUpdate(accountID: account.id) { acct in
             acct.updating(disabled: nextDisabled, state: nextDisabled ? .paused : .available)
         }
@@ -914,7 +1048,7 @@ final class PoolBarStore: ObservableObject {
                 await refresh(forceQuotas: false)
             }
         } catch {
-            accounts = previousAccounts
+            restoreAccount(previousAccount)
             throw error
         }
     }
@@ -924,7 +1058,7 @@ final class PoolBarStore: ObservableObject {
         mutatingAccounts[account.id] = .routing
         defer { mutatingAccounts.removeValue(forKey: account.id) }
 
-        let previousAccounts = accounts
+        let previousAccount = accounts.first(where: { $0.id == account.id })
         do {
             switch account.sourceKind {
             case .easyCLIProxyAPI:
@@ -943,7 +1077,7 @@ final class PoolBarStore: ObservableObject {
                 break
             }
         } catch {
-            accounts = previousAccounts
+            restoreAccount(previousAccount)
             throw error
         }
     }
@@ -952,14 +1086,14 @@ final class PoolBarStore: ObservableObject {
         guard account.sourceKind == .easyCLIProxyAPI, mutatingAccounts[account.id] == nil else { return }
         mutatingAccounts[account.id] = .routing
         defer { mutatingAccounts.removeValue(forKey: account.id) }
-        let previousAccounts = accounts
+        let previousAccount = accounts.first(where: { $0.id == account.id })
         applyOptimisticUpdate(accountID: account.id) { $0.updating(priority: .some(priority)) }
         do {
             let client = try cpaClient(forID: account.sourceID)
             try await client.modifyCredential(for: account, path: "/credentials/fields", fields: ["priority": priority])
             await refresh(forceQuotas: false)
         } catch {
-            accounts = previousAccounts
+            restoreAccount(previousAccount)
             throw error
         }
     }
@@ -971,9 +1105,12 @@ final class PoolBarStore: ObservableObject {
 
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedNote: String? = trimmed.isEmpty ? nil : trimmed
-        let previousAccounts = accounts
+        let previousAccount = accounts.first(where: { $0.id == account.id })
         applyOptimisticUpdate(accountID: account.id) { acct in
-            acct.updating(note: .some(normalizedNote), detailSubtitle: normalizedNote ?? acct.rawAccountID)
+            let fallbackSub = acct.sourceKind == .direct
+                ? "Direct \(acct.authMethod ?? "OAuth")"
+                : acct.rawAccountID
+            return acct.updating(note: .some(normalizedNote), detailSubtitle: normalizedNote ?? fallbackSub)
         }
         do {
             switch account.sourceKind {
@@ -992,7 +1129,7 @@ final class PoolBarStore: ObservableObject {
                 await refresh(forceQuotas: false)
             }
         } catch {
-            accounts = previousAccounts
+            restoreAccount(previousAccount)
             throw error
         }
     }
@@ -1001,7 +1138,7 @@ final class PoolBarStore: ObservableObject {
         guard account.sourceKind == .easyCLIProxyAPI, mutatingAccounts[account.id] == nil else { return }
         mutatingAccounts[account.id] = .cooldown
         defer { mutatingAccounts.removeValue(forKey: account.id) }
-        let previousAccounts = accounts
+        let previousAccount = accounts.first(where: { $0.id == account.id })
         applyOptimisticUpdate(accountID: account.id) {
             $0.updating(inCooldown: false, cooldownCount: 0, state: $0.disabled ? .paused : .available)
         }
@@ -1010,7 +1147,7 @@ final class PoolBarStore: ObservableObject {
             try await client.resetCooldown(for: account)
             await refresh(forceQuotas: false)
         } catch {
-            accounts = previousAccounts
+            restoreAccount(previousAccount)
             throw error
         }
     }
@@ -1039,14 +1176,14 @@ final class PoolBarStore: ObservableObject {
         mutatingAccounts[account.id] = .status
         defer { mutatingAccounts.removeValue(forKey: account.id) }
         let nextWarmup = !(account.limitWarmupEnabled ?? false)
-        let previousAccounts = accounts
+        let previousAccount = accounts.first(where: { $0.id == account.id })
         applyOptimisticUpdate(accountID: account.id) { $0.updating(limitWarmupEnabled: .some(nextWarmup)) }
         do {
             let client = try codexLBClient(forID: account.sourceID)
             try await client.setLimitWarmup(account, enabled: nextWarmup)
             await refresh(forceQuotas: false)
         } catch {
-            accounts = previousAccounts
+            restoreAccount(previousAccount)
             throw error
         }
     }
