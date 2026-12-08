@@ -52,11 +52,56 @@ PoolBar unifies standalone Direct accounts with pooled server backends — repla
 
 | Backend | Auto-Detection & Auth | Supported Account Controls & Features |
 | --- | --- | --- |
-| **EasyCLIProxyAPI** (`CLIProxyAPI`) | Auto-discovers `:9317` or probes any pasted URL (including subpath proxies like `https://host/cpa`); automatic session re-login | Multi-provider pooled quotas (Claude, Codex, Copilot, Antigravity, Gemini, Grok, Kimi, Qwen, Z.ai, quota plugins), routing priority cycling (`Normal`, `Priority +1`, `Priority -1`), pause/resume, cooldown resets (`Reset All Cooldowns`), Claude `cedar_ember` reset credits, server OAuth re-auth, and unified usage charts |
+| **EasyCLIProxyAPI** (`CLIProxyAPI`) | Auto-discovers `:9317` or probes any pasted URL (including subpath proxies like `https://host/cpa`); automatic session re-login | Multi-provider pooled quotas (Claude, Codex, Copilot, Antigravity, Gemini, Grok, Kimi, Qwen, Z.ai, quota plugins), routing priority cycling (`Normal`, `Priority +1`, `Priority -1`), pause/resume, per-account cooldown resets, Claude `cedar_ember` reset credits, server OAuth re-auth, and unified usage charts |
 | **[codex-lb](https://github.com/Soju06/codex-lb)** | Auto-discovers `:2455` / `:8000` or probes any pasted URL; supports **Admin**, **Guest**, and **2FA TOTP** with automatic session re-login | Pooled OpenAI/Codex `5h` & `Weekly` quotas, routing policy cycling (`Normal`, `Burn first`, `Preserve`), security-work verification badge, pause/resume, limit warm-up toggle, live rate-limit reset credit probing & redemption (`↺ N resets`), server OAuth re-auth, and usage overview |
 
 - **1-Click Migration**: `Import Existing` automatically migrates saved server URLs and roles from `CLIProxyAPI-Statusbar` and `codex-lb-statusbar`.
 - **Multiple Servers Side by Side**: Connect multiple `EasyCLIProxyAPI` and `codex-lb` instances simultaneously alongside Direct & local CLI accounts with automatic deduplication.
+
+---
+
+## CLI & Agent JSON Output
+
+The same `PoolBar` binary includes a read-only CLI designed for terminals and AI agents. It shares the app's account model, quota cache, and cross-process OAuth refresh locking, so agents can make routing decisions without duplicating credentials or rotating refresh tokens behind another client's back.
+
+Install the `poolbar` command from **Settings → Agents → Install Command**, or link it yourself:
+
+```bash
+mkdir -p ~/.local/bin
+ln -sf "/Applications/PoolBar.app/Contents/Resources/poolbar" ~/.local/bin/poolbar
+```
+
+```bash
+poolbar status
+poolbar status --json
+poolbar status --provider codex
+poolbar accounts --json
+poolbar usage --days 7 --json
+poolbar health --json
+poolbar refresh
+poolbar watch --interval 30
+```
+
+| Command | Purpose |
+| --- | --- |
+| `poolbar status` | Account quota table; add `--json` for agent-friendly structured output |
+| `poolbar accounts` | Account inventory, state, source, routing policy, and quota windows |
+| `poolbar usage --days 1\|7\|30` | Request/token/cost overview and per-account usage for the selected period |
+| `poolbar health` | Direct/server connectivity plus provider incident state |
+| `poolbar refresh` | Force a quota refresh and update the shared runtime cache |
+| `poolbar watch` | Continuous terminal monitor; JSON mode emits newline-delimited JSON |
+
+JSON output includes `cache.fetched_at`, `cache.age_seconds`, and `cache.stale` so agents can decide whether the data is fresh enough. Use `--refresh` for live data or `--cached` to guarantee a no-network read. The CLI never prints OAuth tokens, API keys, passwords, cookies, or other credential material. It is read-only for account and routing state; a live refresh may update the shared cache and, when required by the provider, rotate PoolBar's own OAuth tokens under the same cross-process lock used by the GUI.
+
+### Agent Skill
+
+PoolBar ships an [Agent Skill](skills/poolbar/SKILL.md) that teaches coding agents to check quotas with `poolbar status --json` before long or expensive runs, pick the account with the most headroom, and warn about reset credits that are about to expire.
+
+- **In the app:** Settings → **Agents** → pick your agents → **Install Skill**. The skill goes to the universal `~/.agents/skills/poolbar` (read directly by Codex, Cursor, OpenCode, Gemini CLI, GitHub Copilot, Amp, Cline, Warp, and OMP) and is symlinked into the agents you tick: Claude Code, Hermes, Pi, Devin, Factory Droid, Goose, Qwen Code, Kiro, Kilo Code, ZCode. Agents found on your Mac are pre-selected.
+- **From the terminal:** `poolbar skill install` (links every agent found), `poolbar skill install --agent claude-code,hermes`, `--link-command` to add `~/.local/bin/poolbar` too, `poolbar skill list`, `poolbar skill uninstall`.
+- **Without the app:** `npx skills add sm1ee/PoolBar` installs the same skill with the [skills](https://github.com/vercel-labs/skills) CLI.
+
+The installer never overwrites a different skill that happens to be named `poolbar`, and **Update Skill** refreshes the copy after a PoolBar upgrade.
 
 ---
 
@@ -119,8 +164,10 @@ PoolBar unifies standalone Direct accounts with pooled server backends — repla
 
 ## Security & Privacy
 
-- **Zero Keychain Prompt Spam Across Updates** — PoolBar stores its own OAuth tokens and dashboard passwords locally in `~/Library/Application Support/PoolBar/credentials.json` with strict user-only permissions (`0600`, directory `0700`), migrating any legacy Keychain entries automatically once so ad-hoc signed updates never trigger repeated macOS Keychain prompts.
+- **Selectable Credential Storage** — OAuth tokens and dashboard passwords default to a user-only protected file (`0600`, directory `0700`, atomic writes) for compatibility with unsigned or ad-hoc builds. Settings also offers a macOS Keychain backend with explicit migration for users running a stable signed release.
 - **Never Rotates Other CLIs' Tokens** — credentials imported from Codex CLI, Claude Code, OpenCode, OMP, Hermes, Pi, or Kimi are treated as shared read-only tokens and re-synced from their source files instead of rotating single-use refresh tokens behind the original CLI's back.
+- **Cross-Process Token Refresh Locking** — GUI and CLI refreshes serialize PoolBar-owned OAuth refresh-token rotation through per-account `fcntl` locks and re-read the winner's credentials after waiting.
+- **Verified Update Chain** — updates require a matching DMG checksum, the expected bundle identifier, strict code-signature verification, and signer continuity. Apple-anchored Developer ID acceptance is based on an evaluated `SecTrust` chain to the pinned Apple root, not merely certificates embedded in the update.
 - **No Other-App Keychain Access** — local CLI import reads only standard user-owned config/session files and never queries other applications' Keychain items.
 - **Direct Network Only** — PoolBar communicates strictly with the providers, official status pages, and servers you configure, plus GitHub Releases for app update checks.
 
@@ -134,12 +181,8 @@ chmod +x build.sh build-dmg.sh
 ./build-dmg.sh        # universal (arm64 + x86_64) DMG + SHA256SUMS -> dist/
 ```
 
-Run the regression test suite:
+Run the regression test suite. The script keeps release optimization enabled while explicitly enabling assertions, so optimized builds cannot silently skip the checks:
 
 ```bash
-xcrun swiftc -O -parse-as-library \
-  PoolBarCore.swift LocalUsageScanner.swift ProviderStatusMonitor.swift \
-  DirectAuthService.swift SourceClients.swift PoolBarTests.swift \
-  -framework AppKit -framework Security -framework CryptoKit -lsqlite3 \
-  -o build/poolbar-tests && ./build/poolbar-tests
+./test.sh
 ```

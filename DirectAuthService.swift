@@ -4,13 +4,62 @@ import Foundation
 import Security
 import SQLite3
 
-// MARK: - Local Credential Storage (0600 file with one-time legacy Keychain migration)
+// MARK: - Credential Storage (0600 file by default, optional macOS Keychain backend)
+
+enum CredentialStorageBackend: String, Codable, CaseIterable, Identifiable {
+    case protectedFile = "protectedFile"
+    case macOSKeychain = "macOSKeychain"
+
+    var id: Self { self }
+
+    var displayName: String {
+        switch self {
+        case .protectedFile: return "Protected File"
+        case .macOSKeychain: return "macOS Keychain"
+        }
+    }
+
+    var detailText: String {
+        switch self {
+        case .protectedFile:
+            return "Stores credentials in a user-only 0600 file. Most compatible with unsigned or ad-hoc builds."
+        case .macOSKeychain:
+            return "Stores credentials in macOS Keychain. Best with a stable Developer ID signature; ad-hoc rebuilds can trigger repeated prompts."
+        }
+    }
+}
+
+struct CredentialMigrationResult: Equatable {
+    let success: Bool
+    let migratedCount: Int
+    let failureCount: Int
+    let cleanupFailureCount: Int
+    let backend: CredentialStorageBackend
+
+    var message: String {
+        if success {
+            let cleanup = cleanupFailureCount > 0 ? " (\(cleanupFailureCount) old entr\(cleanupFailureCount == 1 ? "y" : "ies") could not be removed)" : ""
+            return "Migrated \(migratedCount) credential\(migratedCount == 1 ? "" : "s") to \(backend.displayName)\(cleanup)."
+        }
+        return "Credential migration to \(backend.displayName) failed for \(failureCount) item\(failureCount == 1 ? "" : "s"). The previous storage backend is still active."
+    }
+}
 
 enum PoolBarKeychain {
     private static let service = "io.smlee.poolbar"
+    private static let backendDefaultsKey = "poolbar.credentials.backend.v1"
     private static let lock = NSLock()
     private static var cache: [String: String]?
+    /// Identity of the file `cache` was read from. The GUI and the CLI both write credentials.json,
+    /// so the cache is only reused while the on-disk file is unchanged (atomic renames change inode).
+    private static var cacheStamp: StoreFileStamp?
     private static var checkedLegacyKeys: Set<String> = []
+
+    private struct StoreFileStamp: Equatable {
+        let inode: UInt64
+        let size: Int64
+        let modified: TimeInterval
+    }
 
     static var storeURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -18,8 +67,45 @@ enum PoolBarKeychain {
         return base.appendingPathComponent("PoolBar", isDirectory: true).appendingPathComponent("credentials.json")
     }
 
+    private static func storeFileStampLocked() -> StoreFileStamp? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: storeURL.path) else { return nil }
+        return StoreFileStamp(
+            inode: (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0,
+            size: (attrs[.size] as? NSNumber)?.int64Value ?? -1,
+            modified: (attrs[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
+        )
+    }
+
+    /// Serializes read-modify-write cycles on credentials.json across processes (GUI, CLI).
+    /// Callers must already hold `lock`; fcntl locks are per-process, so the in-process NSLock is
+    /// what keeps two threads from sharing (and prematurely releasing) this lock.
+    private static func withStoreFileLockLocked<T>(_ body: () -> T) -> T {
+        let dir = storeURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let lockPath = dir.appendingPathComponent("credentials.lock").path
+        let fd = lockPath.withCString { Darwin.open($0, O_RDWR | O_CREAT, 0o600) }
+        guard fd >= 0 else { return body() }
+        var spec = flock()
+        spec.l_type = Int16(F_WRLCK)
+        spec.l_whence = Int16(SEEK_SET)
+        var locked = false
+        while true {
+            if Darwin.fcntl(fd, F_SETLKW, &spec) == 0 { locked = true; break }
+            if errno != EINTR { break }
+        }
+        defer {
+            if locked {
+                spec.l_type = Int16(F_UNLCK)
+                _ = Darwin.fcntl(fd, F_SETLK, &spec)
+            }
+            Darwin.close(fd)
+        }
+        return body()
+    }
+
     private static func loadStoreLocked() -> [String: String] {
-        if let cache { return cache }
+        let stamp = storeFileStampLocked()
+        if let cache, stamp == cacheStamp { return cache }
         var loaded: [String: String] = [:]
         let fm = FileManager.default
         if fm.fileExists(atPath: storeURL.path) {
@@ -36,6 +122,7 @@ enum PoolBarKeychain {
             }
         }
         cache = loaded
+        cacheStamp = stamp
         return loaded
     }
 
@@ -89,17 +176,46 @@ enum PoolBarKeychain {
         }
         _ = url.path.withCString { chmod($0, 0o600) }
         cache = store
+        cacheStamp = storeFileStampLocked()
         return true
     }
 
-    private static func readLegacyKeychain(account: String) -> String? {
-        let query: [String: Any] = [
+    private static func backendLocked() -> CredentialStorageBackend {
+        guard let raw = UserDefaults.standard.string(forKey: backendDefaultsKey),
+              let backend = CredentialStorageBackend(rawValue: raw) else { return .protectedFile }
+        return backend
+    }
+
+    static var backend: CredentialStorageBackend {
+        lock.withLock { backendLocked() }
+    }
+
+    private static func keychainQuery(account: String) -> [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
         ]
+    }
+
+    @discardableResult
+    private static func saveSystemKeychain(_ value: String, account: String) -> Bool {
+        let data = Data(value.utf8)
+        let query = keychainQuery(account: account)
+        var add = query
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        var status = SecItemAdd(add as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        }
+        return status == errSecSuccess
+    }
+
+    private static func readSystemKeychain(account: String) -> String? {
+        var query = keychainQuery(account: account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
               let data = result as? Data,
@@ -107,30 +223,145 @@ enum PoolBarKeychain {
         return value
     }
 
-    private static func deleteLegacyKeychain(account: String) {
+    @discardableResult
+    private static func deleteSystemKeychain(account: String) -> Bool {
+        let status = SecItemDelete(keychainQuery(account: account) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    private static func readAllSystemKeychain() -> (entries: [String: String], readFailed: Bool) {
+        // The file-based login keychain rejects kSecMatchLimitAll together with kSecReturnData
+        // (errSecParam), so list account names first and read each value individually.
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true,
         ]
-        SecItemDelete(query as CFDictionary)
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return ([:], false) }
+        guard status == errSecSuccess else { return ([:], true) }
+        let items: [[String: Any]]
+        if let list = result as? [[String: Any]] {
+            items = list
+        } else if let single = result as? [String: Any] {
+            items = [single]
+        } else {
+            return ([:], true)
+        }
+        var entries: [String: String] = [:]
+        for item in items {
+            guard let account = item[kSecAttrAccount as String] as? String,
+                  let value = readSystemKeychain(account: account) else { return ([:], true) }
+            entries[account] = value
+        }
+        return (entries, false)
     }
 
-    static func save(_ value: String, account: String) {
-        lock.withLock {
-            var store = loadStoreLocked()
-            store[account] = value
-            checkedLegacyKeys.insert(account)
-            persistStoreLocked(store)
+    private static func readLegacyKeychain(account: String) -> String? {
+        readSystemKeychain(account: account)
+    }
+
+    private static func deleteLegacyKeychain(account: String) {
+        deleteSystemKeychain(account: account)
+    }
+
+    @discardableResult
+    static func migrate(to target: CredentialStorageBackend) -> CredentialMigrationResult {
+        lock.withLock { withStoreFileLockLocked { migrateLocked(to: target) } }
+    }
+
+    private static func migrateLocked(to target: CredentialStorageBackend) -> CredentialMigrationResult {
+        do {
+            let source = backendLocked()
+            guard source != target else {
+                return CredentialMigrationResult(success: true, migratedCount: 0, failureCount: 0, cleanupFailureCount: 0, backend: target)
+            }
+
+            let entries: [String: String]
+            switch source {
+            case .protectedFile:
+                entries = loadStoreLocked()
+            case .macOSKeychain:
+                let keychainEntries = readAllSystemKeychain()
+                guard !keychainEntries.readFailed else {
+                    return CredentialMigrationResult(success: false, migratedCount: 0, failureCount: max(1, keychainEntries.entries.count), cleanupFailureCount: 0, backend: target)
+                }
+                entries = keychainEntries.entries
+            }
+
+            var failureCount = 0
+            switch target {
+            case .protectedFile:
+                if !persistStoreLocked(entries) {
+                    failureCount = max(1, entries.count)
+                }
+            case .macOSKeychain:
+                for (account, value) in entries where !saveSystemKeychain(value, account: account) {
+                    failureCount += 1
+                }
+            }
+            guard failureCount == 0 else {
+                return CredentialMigrationResult(success: false, migratedCount: 0, failureCount: failureCount, cleanupFailureCount: 0, backend: target)
+            }
+
+            UserDefaults.standard.set(target.rawValue, forKey: backendDefaultsKey)
+            checkedLegacyKeys.formUnion(entries.keys)
+
+            var cleanupFailureCount = 0
+            switch target {
+            case .protectedFile:
+                for account in entries.keys where !deleteSystemKeychain(account: account) {
+                    cleanupFailureCount += 1
+                }
+            case .macOSKeychain:
+                cache = [:]
+                cacheStamp = nil
+                if FileManager.default.fileExists(atPath: storeURL.path) {
+                    do { try FileManager.default.removeItem(at: storeURL) }
+                    catch { cleanupFailureCount += 1 }
+                }
+            }
+            return CredentialMigrationResult(
+                success: true,
+                migratedCount: entries.count,
+                failureCount: 0,
+                cleanupFailureCount: cleanupFailureCount,
+                backend: target
+            )
         }
     }
 
-    /// Reads from the local 0600 credential file only (never touches macOS Keychain).
-    static func readFileOnly(account: String) -> String? {
-        lock.withLock { loadStoreLocked()[account] }
+    @discardableResult
+    static func save(_ value: String, account: String) -> Bool {
+        lock.withLock {
+            checkedLegacyKeys.insert(account)
+            if backendLocked() == .macOSKeychain {
+                return saveSystemKeychain(value, account: account)
+            }
+            return withStoreFileLockLocked {
+                var store = loadStoreLocked()
+                store[account] = value
+                return persistStoreLocked(store)
+            }
+        }
+    }
+
+    /// Reads only the active credential backend without legacy Keychain migration.
+    static func readActiveOnly(account: String) -> String? {
+        lock.withLock {
+            if backendLocked() == .macOSKeychain {
+                if let value = readSystemKeychain(account: account) { return value }
+                // Tolerate partially completed migrations without silently locking the user out.
+                return loadStoreLocked()[account]
+            }
+            return loadStoreLocked()[account]
+        }
     }
 
     static func read(account: String) -> String? {
+        if backend == .macOSKeychain { return readActiveOnly(account: account) }
         let (cached, shouldCheckLegacy) = lock.withLock { () -> (String?, Bool) in
             let store = loadStoreLocked()
             if let existing = store[account] { return (existing, false) }
@@ -141,12 +372,14 @@ enum PoolBarKeychain {
         guard shouldCheckLegacy else { return nil }
         guard let legacy = readLegacyKeychain(account: account) else { return nil }
         let (finalValue, migratedToDisk) = lock.withLock { () -> (String, Bool) in
-            var store = loadStoreLocked()
-            // Do not clobber a value concurrently saved while reading legacy Keychain
-            if let concurrent = store[account] { return (concurrent, true) }
-            store[account] = legacy
-            let ok = persistStoreLocked(store)
-            return (legacy, ok)
+            withStoreFileLockLocked {
+                var store = loadStoreLocked()
+                // Do not clobber a value concurrently saved while reading legacy Keychain
+                if let concurrent = store[account] { return (concurrent, true) }
+                store[account] = legacy
+                let ok = persistStoreLocked(store)
+                return (legacy, ok)
+            }
         }
         if migratedToDisk {
             deleteLegacyKeychain(account: account)
@@ -156,12 +389,14 @@ enum PoolBarKeychain {
 
     static func delete(account: String) {
         lock.withLock {
-            var store = loadStoreLocked()
-            store.removeValue(forKey: account)
             checkedLegacyKeys.insert(account)
-            persistStoreLocked(store)
+            withStoreFileLockLocked {
+                var store = loadStoreLocked()
+                guard store.removeValue(forKey: account) != nil else { return }
+                persistStoreLocked(store)
+            }
         }
-        deleteLegacyKeychain(account: account)
+        deleteSystemKeychain(account: account)
     }
 
     static func saveJSON<T: Encodable>(_ object: T, account: String) {
@@ -176,8 +411,8 @@ enum PoolBarKeychain {
         return try? JSONDecoder().decode(type, from: data)
     }
 
-    static func readFileOnlyJSON<T: Decodable>(_ type: T.Type, account: String) -> T? {
-        guard let string = readFileOnly(account: account),
+    static func readActiveOnlyJSON<T: Decodable>(_ type: T.Type, account: String) -> T? {
+        guard let string = readActiveOnly(account: account),
               let data = string.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(type, from: data)
     }
@@ -1647,7 +1882,7 @@ final class DirectProviderService: @unchecked Sendable {
     func validTokens(for record: DirectAccountRecord, forceRefresh: Bool = false) async throws -> DirectOAuthTokens {
         let current: DirectOAuthTokens
         let isOMPDevin = record.provider == .devin && (record.importSource?.hasPrefix("omp") == true || record.note?.contains("OMP") == true)
-        if let fileTokens = PoolBarKeychain.readFileOnlyJSON(DirectOAuthTokens.self, account: Self.tokenKey(for: record.id)) {
+        if let fileTokens = PoolBarKeychain.readActiveOnlyJSON(DirectOAuthTokens.self, account: Self.tokenKey(for: record.id)) {
             current = fileTokens
         } else if isOMPDevin {
             let syncTokens = DirectOAuthTokens(accessToken: "omp-usage-sync")
@@ -1740,25 +1975,72 @@ final class DirectProviderService: @unchecked Sendable {
         return try await task.value
     }
 
+    private func tokenLockURL(for accountID: String) -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        let safeID = String(accountID.map { ch in
+            (ch.isLetter || ch.isNumber || ch == "-" || ch == "_") ? ch : "-"
+        })
+        return base.appendingPathComponent("PoolBar/token-locks", isDirectory: true)
+            .appendingPathComponent("direct-\(safeID).lock")
+    }
+
+    /// OAuth refresh tokens are often single-use. PoolBar's GUI, CLI, and imported agent harnesses can
+    /// otherwise refresh the same account concurrently and clobber each other's credential update.
+    /// A small fcntl(2) lock file gives us a cross-process critical section; the lock is re-read inside
+    /// performRefresh, so a process that waited behind another one reuses the newly rotated token.
+    private func withCrossProcessTokenLock<T>(accountID: String, _ operation: () async throws -> T) async throws -> T {
+        let url = tokenLockURL(for: accountID)
+        let dir = url.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            _ = dir.path.withCString { chmod($0, 0o700) }
+        } catch {
+            throw DirectAuthError.invalidResponse("Could not prepare the credential lock directory.")
+        }
+        let fd = url.path.withCString { Darwin.open($0, O_RDWR | O_CREAT, 0o600) }
+        guard fd >= 0 else { throw DirectAuthError.invalidResponse("Could not open the credential lock file.") }
+        var lockSpec = flock()
+        lockSpec.l_type = Int16(F_WRLCK)
+        lockSpec.l_whence = Int16(SEEK_SET)
+        lockSpec.l_start = 0
+        lockSpec.l_len = 0
+        while Darwin.fcntl(fd, F_SETLKW, &lockSpec) != 0 {
+            if errno == EINTR { continue }
+            Darwin.close(fd)
+            throw DirectAuthError.invalidResponse("Could not lock the credential store for token refresh.")
+        }
+        defer {
+            lockSpec.l_type = Int16(F_UNLCK)
+            _ = Darwin.fcntl(fd, F_SETLK, &lockSpec)
+            Darwin.close(fd)
+        }
+        return try await operation()
+    }
+
     private func performRefresh(record: DirectAccountRecord, usedRefreshToken: String) async throws -> DirectOAuthTokens {
-        guard let latest = loadTokens(for: record.id) else { throw DirectAuthError.missingTokens }
-        guard let refresh = latest.refreshToken, !refresh.isEmpty, refresh == usedRefreshToken else { return latest }
-        let refreshed = try await refreshTokens(
-            provider: record.provider,
-            refreshToken: refresh,
-            clientID: latest.clientID,
-            tokenEndpoint: latest.tokenEndpoint
-        )
-        let merged = DirectOAuthTokens(
-            accessToken: refreshed.accessToken,
-            refreshToken: refreshed.refreshToken ?? refresh,
-            idToken: refreshed.idToken ?? latest.idToken,
-            expiresAt: refreshed.expiresAt,
-            clientID: refreshed.clientID ?? latest.clientID,
-            tokenEndpoint: refreshed.tokenEndpoint ?? latest.tokenEndpoint
-        )
-        saveTokens(merged, for: record.id)
-        return merged
+        try await withCrossProcessTokenLock(accountID: record.id) {
+            // Re-read after entering the cross-process critical section. If the GUI or CLI completed
+            // the refresh while this caller waited, the latest refresh token differs and can be reused.
+            guard let latest = loadTokens(for: record.id) else { throw DirectAuthError.missingTokens }
+            guard let refresh = latest.refreshToken, !refresh.isEmpty, refresh == usedRefreshToken else { return latest }
+            let refreshed = try await refreshTokens(
+                provider: record.provider,
+                refreshToken: refresh,
+                clientID: latest.clientID,
+                tokenEndpoint: latest.tokenEndpoint
+            )
+            let merged = DirectOAuthTokens(
+                accessToken: refreshed.accessToken,
+                refreshToken: refreshed.refreshToken ?? refresh,
+                idToken: refreshed.idToken ?? latest.idToken,
+                expiresAt: refreshed.expiresAt,
+                clientID: refreshed.clientID ?? latest.clientID,
+                tokenEndpoint: refreshed.tokenEndpoint ?? latest.tokenEndpoint
+            )
+            saveTokens(merged, for: record.id)
+            return merged
+        }
     }
 
     private func refreshTokens(provider: ProviderKind, refreshToken: String, clientID: String?, tokenEndpoint: String?) async throws -> DirectOAuthTokens {

@@ -52,12 +52,57 @@ PoolBar는 단독 Direct 계정과 풀링된 서버 백엔드를 하나의 네�
 
 | 백엔드 | 자동 감지 및 인증 | 지원 계정 제어 및 기능 |
 | --- | --- | --- |
-| **EasyCLIProxyAPI** (`CLIProxyAPI`) | `:9317` 자동 탐색 또는 URL 붙여넣기 자동 판별(`https://host/cpa` 같은 하위 경로 포함), 세션 만료 시 자동 재로그인 | 멀티 프로바이더 풀 쿼터(Claude, Codex, Copilot, Antigravity, Gemini, Grok, Kimi, Qwen, Z.ai, 쿼터 플러그인), 라우팅 우선순위 순환(`Normal`, `Priority +1`, `Priority -1`), 일시정지/재개, 쿨다운 초기화(`Reset All Cooldowns`), Claude `cedar_ember` 리셋 크레딧 사용, 서버 OAuth 재인증, 통합 사용량 차트 |
+| **EasyCLIProxyAPI** (`CLIProxyAPI`) | `:9317` 자동 탐색 또는 URL 붙여넣기 자동 판별(`https://host/cpa` 같은 하위 경로 포함), 세션 만료 시 자동 재로그인 | 멀티 프로바이더 풀 쿼터(Claude, Codex, Copilot, Antigravity, Gemini, Grok, Kimi, Qwen, Z.ai, 쿼터 플러그인), 라우팅 우선순위 순환(`Normal`, `Priority +1`, `Priority -1`), 일시정지/재개, 계정별 쿨다운 초기화, Claude `cedar_ember` 리셋 크레딧 사용, 서버 OAuth 재인증, 통합 사용량 차트 |
 | **[codex-lb](https://github.com/Soju06/codex-lb)** | `:2455` / `:8000` 자동 탐색 또는 URL 자동 판별, **Admin** / **Guest** / **2FA TOTP** 및 세션 자동 재로그인 지원 | OpenAI/Codex `5h` · `Weekly` 풀 쿼터, 라우팅 정책 순환(`Normal`, `Burn first`, `Preserve`), 보안 작업 인증 배지, 일시정지/재개, Limit warm-up 토글, 실시간 리셋 크레딧 조회 및 사용(`↺ N resets`), 서버 OAuth 재인증, 사용량 차트 |
 
 - **원클릭 마이그레이션**: `Import Existing`으로 기존 `CLIProxyAPI-Statusbar` / `codex-lb-statusbar`에 저장된 서버 URL과 역할을 바로 불러옵니다.
 - **멀티 서버 동시 연결**: 여러 대의 `EasyCLIProxyAPI`와 `codex-lb` 서버를 Direct·로컬 CLI 계정과 함께 연결해도 동일 계정은 자동으로 중복 제거됩니다.
 
+---
+
+## CLI 및 에이전트 JSON 출력
+
+`PoolBar` 앱 바이너리에는 터미널과 AI 에이전트를 위한 읽기 전용 CLI가 함께 들어 있습니다. GUI와 같은 계정 모델, 쿼터 캐시, 프로세스 간 OAuth 갱신 잠금을 공유하므로 에이전트가 인증 정보를 복제하거나 refresh token 충돌을 일으키지 않고 라우팅 판단에 필요한 상태를 조회할 수 있습니다.
+
+`poolbar` 명령은 **설정 → Agents → Install Command**로 설치하거나 직접 링크하면 됩니다.
+
+```bash
+mkdir -p ~/.local/bin
+ln -sf "/Applications/PoolBar.app/Contents/Resources/poolbar" ~/.local/bin/poolbar
+```
+
+```bash
+poolbar status
+poolbar status --json
+poolbar status --provider codex
+poolbar accounts --json
+poolbar usage --days 7 --json
+poolbar health --json
+poolbar refresh
+poolbar watch --interval 30
+```
+
+| 명령어 | 용도 |
+| --- | --- |
+| `poolbar status` | 계정 쿼터 표 출력, `--json` 추가 시 에이전트용 구조화 출력 |
+| `poolbar accounts` | 계정 인벤토리, 상태, 소스, 라우팅 정책, 쿼터 윈도우 조회 |
+| `poolbar usage --days 1\|7\|30` | 선택 기간의 요청/토큰/비용 개요와 계정별 사용량 조회 |
+| `poolbar health` | Direct·서버 연결 상태와 프로바이더 장애 상태 조회 |
+| `poolbar refresh` | 쿼터를 강제 갱신하고 공유 런타임 캐시 업데이트 |
+| `poolbar watch` | 연속 터미널 모니터, JSON 모드에서는 newline-delimited JSON 출력 |
+
+JSON 출력에는 `cache.fetched_at`, `cache.age_seconds`, `cache.stale`이 포함되므로 에이전트가 데이터 신선도를 스스로 판단할 수 있습니다. 최신 데이터가 필요하면 `--refresh`, 네트워크 요청을 완전히 막으려면 `--cached`를 사용하세요. CLI는 OAuth 토큰, API 키, 비밀번호, 쿠키 등 인증 정보를 절대 출력하지 않습니다. 계정 상태와 라우팅 제어는 읽기 전용이며, 라이브 새로고침은 공유 캐시를 갱신하고 필요한 경우 GUI와 같은 프로세스 간 잠금 아래에서 PoolBar 소유 OAuth 토큰만 회전할 수 있습니다.
+
+
+### 에이전트 스킬
+
+PoolBar에는 [에이전트 스킬](../../skills/poolbar/SKILL.md)이 함께 들어 있습니다. 코딩 에이전트가 길거나 비싼 작업 전에 `poolbar status --json`으로 쿼터를 확인하고, 여유가 가장 많은 계정을 고르고, 곧 만료되는 리셋 크레딧을 알려주도록 가르칩니다.
+
+- **앱에서:** 설정 → **Agents** → 사용하는 에이전트 선택 → **Install Skill**. 스킬 원본은 유니버설 경로 `~/.agents/skills/poolbar`에 설치되고(Codex, Cursor, OpenCode, Gemini CLI, GitHub Copilot, Amp, Cline, Warp, OMP가 바로 읽음), 체크한 에이전트(Claude Code, Hermes, Pi, Devin, Factory Droid, Goose, Qwen Code, Kiro, Kilo Code, ZCode)에는 심볼릭 링크로 연결됩니다. 이 Mac에서 찾은 에이전트는 미리 선택돼 있습니다.
+- **터미널에서:** `poolbar skill install`(찾은 에이전트 전부 연결), `poolbar skill install --agent claude-code,hermes`, `--link-command`를 붙이면 `~/.local/bin/poolbar`도 함께 설치, `poolbar skill list`, `poolbar skill uninstall`.
+- **앱 없이:** `npx skills add sm1ee/PoolBar`로 [skills](https://github.com/vercel-labs/skills) CLI를 통해 같은 스킬을 설치할 수 있습니다.
+
+이름이 `poolbar`인 다른 스킬이 이미 있으면 덮어쓰지 않습니다. PoolBar를 업데이트한 뒤에는 **Update Skill**로 스킬도 새 버전으로 바꿀 수 있습니다.
 ---
 
 ## 지원 프로바이더 (13종 기본 내장)
@@ -119,8 +164,10 @@ PoolBar는 단독 Direct 계정과 풀링된 서버 백엔드를 하나의 네�
 
 ## 보안 및 프라이버시
 
-- **업데이트 시 키체인 반복 팝업 제거** — OAuth 토큰과 서버 비밀번호는 사용자 전용 권한(`0600`, 디렉터리 `0700`)의 `~/Library/Application Support/PoolBar/credentials.json`에 저장되어, ad-hoc 서명 업데이트마다 macOS 키체인 "항상 허용" 팝업이 반복되지 않습니다.
+- **선택형 자격증명 저장소** — OAuth 토큰과 서버 비밀번호는 기본적으로 사용자 전용 보호 파일(`0600`, 디렉터리 `0700`, atomic write)에 저장해 unsigned/ad-hoc 빌드와의 호환성을 유지합니다. 안정적인 서명 릴리스를 사용하는 사용자는 설정에서 macOS 키체인 백엔드로 명시적 마이그레이션할 수 있습니다.
 - **타 CLI 토큰 안전 동기화** — Codex CLI, Claude Code, OpenCode, OMP, Hermes, Pi, Kimi에서 가져온 자격증명은 읽기 전용 공유 토큰으로 취급해 원본 파일에서만 재동기화하며, 일회용 refresh token을 임의로 회전해 기존 CLI를 로그아웃시키지 않습니다.
+- **프로세스 간 토큰 갱신 잠금** — GUI와 CLI는 계정별 `fcntl` 잠금으로 PoolBar 소유 OAuth refresh token 회전을 직렬화하고, 대기 후에는 먼저 갱신한 프로세스의 최신 자격증명을 다시 읽습니다.
+- **검증된 업데이트 체인** — 업데이트는 일치하는 DMG 체크섬, 올바른 번들 식별자, strict 코드 서명 검증, 서명자 연속성을 요구합니다. Apple Developer ID 판정은 업데이트에 임베드된 인증서 존재 여부가 아니라 고정된 Apple 루트까지 실제 `SecTrust` 평가가 성공한 경우에만 허용합니다.
 - **타 앱 키체인 미접근** — 로컬 CLI 임포트는 표준 사용자 소유 설정/세션 파일만 읽으며 다른 앱의 키체인 항목에는 절대 접근하지 않습니다.
 
 ---
@@ -133,12 +180,8 @@ chmod +x build.sh build-dmg.sh
 ./build-dmg.sh        # 유니버설 (arm64 + x86_64) DMG + SHA256SUMS -> dist/
 ```
 
-회귀 테스트 실행:
+회귀 테스트 실행. 스크립트는 릴리스 최적화를 유지하면서 assertion을 명시적으로 켜므로 최적화 빌드에서 검사가 조용히 제거되지 않습니다:
 
 ```bash
-xcrun swiftc -O -parse-as-library \
-  PoolBarCore.swift LocalUsageScanner.swift ProviderStatusMonitor.swift \
-  DirectAuthService.swift SourceClients.swift PoolBarTests.swift \
-  -framework AppKit -framework Security -framework CryptoKit -lsqlite3 \
-  -o build/poolbar-tests && ./build/poolbar-tests
+./test.sh
 ```

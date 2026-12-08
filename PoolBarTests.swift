@@ -3,6 +3,10 @@ import Foundation
 @main
 struct PoolBarTests {
     static func main() async {
+        if CommandLine.arguments.contains("--credential-store") {
+            credentialStoreCrossProcessTests()
+            return
+        }
         // Provider & Plan mapping
         assert(ProviderKind(rawProvider: "anthropic") == .claude)
         assert(ProviderKind(rawProvider: "chatgpt") == .codex)
@@ -307,6 +311,49 @@ struct PoolBarTests {
         assert(isAppUpdateAsset("PoolBar-0.3.2.dmg"))
         assert(!isAppUpdateAsset("SHA256SUMS"))
         assert(canSelfUpdate(bundlePath: "/Applications/PoolBar.app"))
+        assert(normalizeServerURL("https://user:secret@example.com/cpa/") == "https://example.com/cpa")
+        let sums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  dist/PoolBar-0.3.2.dmg\n"
+        assert(sha256Checksum(forAsset: "PoolBar-0.3.2.dmg", inChecksums: sums) == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        assert(sha256Checksum(forAsset: "PoolBar-0.3.3.dmg", inChecksums: sums) == nil)
+        let appleSig = CodeSignatureSummary(
+            identifier: "io.smlee.poolbar", teamIdentifier: "TEAMID123",
+            certificateFingerprints: ["leaf", CodeSignatureSummary.appleRootCASHA256],
+            leafCommonName: "Developer ID Application: PoolBar (TEAMID123)",
+            certificateChainValidated: true
+        )
+        let otherAppleSig = CodeSignatureSummary(
+            identifier: "io.smlee.poolbar", teamIdentifier: "OTHERTEAM1",
+            certificateFingerprints: ["otherleaf", CodeSignatureSummary.appleRootCASHA256],
+            leafCommonName: "Developer ID Application: Other (OTHERTEAM1)",
+            certificateChainValidated: true
+        )
+        let selfSig = CodeSignatureSummary(
+            identifier: "io.smlee.poolbar", teamIdentifier: nil,
+            certificateFingerprints: ["selfleaf"], leafCommonName: "PoolBar Local Signing",
+            certificateChainValidated: false
+        )
+        assert(validateUpdateSignature(downloaded: appleSig, current: nil) == .trusted)
+        assert(validateUpdateSignature(downloaded: selfSig, current: nil) != .trusted)
+        assert(validateUpdateSignature(downloaded: selfSig, current: selfSig) == .trusted)
+        assert(validateUpdateSignature(downloaded: otherAppleSig, current: appleSig) != .trusted)
+        let adHocSig = CodeSignatureSummary(
+            identifier: "io.smlee.poolbar", teamIdentifier: nil,
+            certificateFingerprints: [], leafCommonName: nil,
+            certificateChainValidated: false
+        )
+        assert(validateUpdateSignature(downloaded: adHocSig, current: adHocSig) == .trusted)
+        assert(validateUpdateSignature(downloaded: adHocSig, current: nil) == .unsigned)
+        assert(validateUpdateSignature(downloaded: adHocSig, current: selfSig) == .unsigned)
+        assert(validateUpdateSignature(downloaded: adHocSig, current: appleSig) == .unsigned)
+        assert(validateUpdateSignature(downloaded: appleSig, current: adHocSig) == .trusted)
+        assert(validateUpdateSignature(downloaded: selfSig, current: adHocSig) != .trusted)
+        let embeddedRootSpoofSig = CodeSignatureSummary(
+            identifier: "io.smlee.poolbar", teamIdentifier: "EVILTEAM1",
+            certificateFingerprints: ["evil-leaf", CodeSignatureSummary.appleRootCASHA256],
+            leafCommonName: "Developer ID Application: Evil (EVILTEAM1)",
+            certificateChainValidated: false
+        )
+        assert(validateUpdateSignature(downloaded: embeddedRootSpoofSig, current: nil) != .trusted)
 
         // OpenCode Go, OpenRouter, DeepSeek provider normalization & quota parsing
         assert(ProviderKind(rawProvider: "opencode-go") == .opencode)
@@ -685,6 +732,100 @@ struct PoolBarTests {
             assert(opt?.remainingCount == 2)
             assert(abs((opt?.expiresAt ?? .distantPast).timeIntervalSince(soon)) < 2)
         }
+        // Agent skill installer: universal copy, relative links, foreign folders left alone, clean uninstall
+        do {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent("poolbar-skill-test-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: root) }
+            let home = root.appendingPathComponent("home", isDirectory: true)
+            let bundled = root.appendingPathComponent("bundle/poolbar", isDirectory: true)
+            try fm.createDirectory(at: bundled, withIntermediateDirectories: true)
+            try fm.createDirectory(at: home.appendingPathComponent(".claude"), withIntermediateDirectories: true)
+            let skillText = "---\nname: poolbar\ndescription: test\n---\n\n# PoolBar\n"
+            try skillText.write(to: bundled.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+
+            let claude = AgentSkillInstaller.target(id: "claude")!
+            assert(claude.id == "claude-code")
+            assert(AgentSkillInstaller.isDetected(claude, home: home))
+            assert(!AgentSkillInstaller.isDetected(AgentSkillInstaller.target(id: "hermes")!, home: home))
+            assert(AgentSkillInstaller.report(home: home, bundled: bundled).universal == .notInstalled)
+
+            let pi = AgentSkillInstaller.target(id: "pi")!
+            try AgentSkillInstaller.install(targets: [claude, pi], home: home, bundled: bundled)
+            let canonical = AgentSkillInstaller.canonicalDirectory(home: home)
+            assert(fm.fileExists(atPath: canonical.appendingPathComponent("SKILL.md").path))
+            let claudeLink = AgentSkillInstaller.linkLocation(for: claude, home: home)
+            let claudeTarget = try fm.destinationOfSymbolicLink(atPath: claudeLink.path)
+            assert(claudeTarget == "../../.agents/skills/poolbar")
+            let piTarget = try fm.destinationOfSymbolicLink(atPath: AgentSkillInstaller.linkLocation(for: pi, home: home).path)
+            assert(piTarget == "../../../.agents/skills/poolbar")
+            let linkedText = try String(contentsOf: claudeLink.appendingPathComponent("SKILL.md"), encoding: .utf8)
+            assert(linkedText == skillText)
+            let report = AgentSkillInstaller.report(home: home, bundled: bundled)
+            assert(report.universal == .installed)
+            assert(report.targets.first { $0.id == "claude-code" }?.state == .installed)
+            assert(report.targets.first { $0.id == "hermes" }?.state == .notInstalled)
+
+            // A newer bundled skill marks every install outdated; reinstalling refreshes it in place.
+            try (skillText + "More.\n").write(to: bundled.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+            assert(AgentSkillInstaller.report(home: home, bundled: bundled).universal == .outdated)
+            assert(AgentSkillInstaller.report(home: home, bundled: bundled).targets.first { $0.id == "claude-code" }?.state == .outdated)
+            try AgentSkillInstaller.install(targets: [claude], home: home, bundled: bundled)
+            assert(AgentSkillInstaller.report(home: home, bundled: bundled).universal == .installed)
+
+            // Someone else's "poolbar" skill folder is never replaced.
+            let hermes = AgentSkillInstaller.target(id: "hermes")!
+            let hermesLocation = AgentSkillInstaller.linkLocation(for: hermes, home: home)
+            try fm.createDirectory(at: hermesLocation, withIntermediateDirectories: true)
+            try "---\nname: other\n---\n".write(to: hermesLocation.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+            var blocked = false
+            do { try AgentSkillInstaller.install(targets: [hermes], home: home, bundled: bundled) } catch { blocked = true }
+            assert(blocked)
+            assert(AgentSkillInstaller.report(home: home, bundled: bundled).targets.first { $0.id == "hermes" }?.state == .foreign)
+
+            AgentSkillInstaller.uninstall(home: home)
+            assert(!fm.fileExists(atPath: canonical.path))
+            assert((try? fm.destinationOfSymbolicLink(atPath: claudeLink.path)) == nil)
+            assert(fm.fileExists(atPath: hermesLocation.appendingPathComponent("SKILL.md").path))
+
+            assert(AgentSkillInstaller.isPoolBarSkill("---\nname: poolbar\ndescription: x\n---\nbody"))
+            assert(!AgentSkillInstaller.isPoolBarSkill("# name: poolbar"))
+            assert(AgentSkillInstaller.relativePath(from: URL(fileURLWithPath: "/h/.config/devin/skills"), to: URL(fileURLWithPath: "/h/.agents/skills/poolbar")) == "../../../.agents/skills/poolbar")
+        } catch { assertionFailure("agent skill installer: \(error)") }
+
         print("PoolBarTests passed")
+    }
+
+    /// Runs only in an isolated home (CFFIXED_USER_HOME) so it never touches real credentials.
+    static func credentialStoreCrossProcessTests() {
+        guard let home = ProcessInfo.processInfo.environment["POOLBAR_TEST_CREDENTIAL_HOME"], !home.isEmpty,
+              PoolBarKeychain.storeURL.path.hasPrefix(URL(fileURLWithPath: home).resolvingSymlinksInPath().path)
+                || PoolBarKeychain.storeURL.path.hasPrefix(home) else {
+            print("Credential store tests skipped: store is not inside an isolated test home (\(PoolBarKeychain.storeURL.path))")
+            exit(1)
+        }
+        let url = PoolBarKeychain.storeURL
+        func writeExternally(_ store: [String: String]) {
+            // Simulates another PoolBar process (GUI or CLI) replacing the file atomically.
+            let data = try! JSONEncoder().encode(store)
+            let temp = url.deletingLastPathComponent().appendingPathComponent(".external-\(UUID().uuidString)")
+            try! data.write(to: temp)
+            _ = rename(temp.path, url.path)
+        }
+        func readDisk() -> [String: String] {
+            (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: url))) ?? [:]
+        }
+        assert(PoolBarKeychain.save("a1", account: "test.a"))
+        assert(PoolBarKeychain.save("b1", account: "test.b"))
+        assert(PoolBarKeychain.read(account: "test.b") == "b1")
+        writeExternally(["test.a": "a1", "test.b": "b2-rotated-elsewhere"])
+        assert(PoolBarKeychain.read(account: "test.b") == "b2-rotated-elsewhere")
+        assert(PoolBarKeychain.save("a2", account: "test.a"))
+        assert(readDisk() == ["test.a": "a2", "test.b": "b2-rotated-elsewhere"])
+        writeExternally(["test.a": "a2", "test.b": "b3", "test.c": "c1"])
+        PoolBarKeychain.delete(account: "test.a")
+        assert(readDisk() == ["test.b": "b3", "test.c": "c1"])
+        assert(PoolBarKeychain.read(account: "test.c") == "c1")
+        print("Credential store tests passed")
     }
 }

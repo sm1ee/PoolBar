@@ -133,21 +133,14 @@ struct PoolPreferences: Codable, Equatable {
     }
 }
 
-struct SourceHealth: Equatable {
-    let sourceID: String
-    let name: String
-    let kind: PoolSourceKind
-    let ok: Bool
-    let summary: String
-    let error: String?
-    var localNetworkBlocked = false
-}
-
 @MainActor
 final class PoolBarStore: ObservableObject {
     private static let prefsKey = "poolbar.preferences.v1"
     private static let directKey = "poolbar.directAccounts.v1"
     private static let serversKey = "poolbar.serverSources.v1"
+    /// The CLI reads the GUI's settings but must never write them back: a long-running
+    /// `poolbar watch` would otherwise overwrite account edits made in the app meanwhile.
+    static var persistsSettings = true
 
     @Published var preferences: PoolPreferences {
         didSet { save(preferences, key: Self.prefsKey) }
@@ -167,8 +160,9 @@ final class PoolBarStore: ObservableObject {
     @Published private(set) var overviewIsLocalCLI = false
     @Published private(set) var providerIncidents: [ProviderKind: ProviderIncident] = [:]
     @Published private(set) var sourceHealth: [String: SourceHealth] = [:]
-    @Published private(set) var fetchedAt = Date()
+    @Published private(set) var fetchedAt = Date.distantPast
     @Published private(set) var refreshing = false
+    private(set) var runtimeUsagePeriod: UsagePeriod
     @Published private(set) var mutatingAccounts: [String: AccountMutationKind] = [:]
     @Published var statusBanner: String?
     @Published var pendingTotpSource: PoolServerSourceConfig?
@@ -185,23 +179,53 @@ final class PoolBarStore: ObservableObject {
     private var lastStatusProviders: Set<ProviderKind> = []
     private var lastLocalUsageScan: (period: UsagePeriod, date: Date)?
     private var cachedLocalOverview: UsageOverview?
+    private var cachedLocalOverviewPeriod: UsagePeriod?
     private var refreshTask: Task<Void, Never>?
     private var pendingRefreshForceQuotas: Bool?
+    private var pendingRefreshUsagePeriod: UsagePeriod?
+    private var activeRefreshUsagePeriod: UsagePeriod?
     private var retriedLaunchLocalNetwork = false
     private var localUsageScanTask: Task<Void, Never>?
     private var statusMonitorTask: Task<Void, Never>?
 
     init() {
-        self.preferences = Self.load(PoolPreferences.self, key: Self.prefsKey) ?? PoolPreferences()
+        let loadedPreferences = Self.load(PoolPreferences.self, key: Self.prefsKey) ?? PoolPreferences()
+        self.preferences = loadedPreferences
         let storedDirect = Self.load([DirectAccountRecord].self, key: Self.directKey) ?? []
         self.directAccounts = storedDirect.map { record in
             var migrated = record
             if migrated.importSource == nil { migrated.importSource = legacyImportSource(note: record.note) }
             return migrated
         }
-        self.serverSources = Self.load([PoolServerSourceConfig].self, key: Self.serversKey) ?? []
-        self.quotas = Self.loadQuotaCache()
+        let storedServers = Self.load([PoolServerSourceConfig].self, key: Self.serversKey) ?? []
+        let normalizedServers = storedServers.map { config -> PoolServerSourceConfig in
+            var normalizedConfig = config
+            if let normalized = normalizeServerURL(config.baseURL) { normalizedConfig.baseURL = normalized }
+            return normalizedConfig
+        }
+        self.serverSources = normalizedServers
+        let serverURLsWereNormalized = normalizedServers != storedServers
+        let runtimeCache = Self.loadRuntimeCache()
+        self.accounts = runtimeCache?.accounts ?? []
+        self.quotas = runtimeCache?.quotas ?? Self.loadQuotaCache()
+        self.quotaErrors = Set(runtimeCache?.quotaErrors ?? [])
+        let cachedUsagePeriod = runtimeCache?.usagePeriod
+        let usageMatchesPreferences = cachedUsagePeriod == loadedPreferences.period
+        self.accountUsage = usageMatchesPreferences ? runtimeCache?.accountUsage ?? [:] : [:]
+        self.overview = usageMatchesPreferences ? runtimeCache?.overview : nil
+        self.overviewIsLocalCLI = usageMatchesPreferences && (runtimeCache?.overviewIsLocalCLI ?? false)
+        self.sourceHealth = runtimeCache?.sourceHealth ?? [:]
+        var cachedIncidents: [ProviderKind: ProviderIncident] = [:]
+        for (rawProvider, incident) in runtimeCache?.providerIncidents ?? [:] {
+            cachedIncidents[ProviderKind(rawProvider: rawProvider)] = incident
+        }
+        self.providerIncidents = cachedIncidents
+        self.fetchedAt = runtimeCache?.fetchedAt ?? .distantPast
+        self.runtimeUsagePeriod = cachedUsagePeriod ?? loadedPreferences.period
+        self.cachedLocalOverview = usageMatchesPreferences && runtimeCache?.overviewIsLocalCLI == true ? runtimeCache?.overview : nil
+        self.cachedLocalOverviewPeriod = cachedLocalOverview == nil ? nil : cachedUsagePeriod
         if directAccounts != storedDirect { save(directAccounts, key: Self.directKey) }
+        if serverURLsWereNormalized { save(serverSources, key: Self.serversKey) }
         rebuildDirectAccountsSnapshot()
     }
 
@@ -209,6 +233,24 @@ final class PoolBarStore: ObservableObject {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
         return base.appendingPathComponent("PoolBar", isDirectory: true).appendingPathComponent("quota-cache.json")
+    }
+
+    private static var runtimeCacheURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("PoolBar", isDirectory: true).appendingPathComponent("runtime-cache.json")
+    }
+
+    private static func loadRuntimeCache() -> PoolBarRuntimeCache? {
+        guard let data = try? Data(contentsOf: runtimeCacheURL),
+              let decoded = try? JSONDecoder().decode(PoolBarRuntimeCache.self, from: data),
+              decoded.version == PoolBarRuntimeCache.currentVersion else { return nil }
+        return decoded
+    }
+
+    private static func saveRuntimeCache(_ cache: PoolBarRuntimeCache) {
+        guard let data = try? JSONEncoder().encode(cache) else { return }
+        writeUserOnlyAtomically(data, to: runtimeCacheURL)
     }
 
     private static func loadQuotaCache() -> [String: AccountQuota] {
@@ -220,13 +262,8 @@ final class PoolBarStore: ObservableObject {
     }
 
     private static func saveQuotaCache(_ map: [String: AccountQuota]) {
-        let url = quotaCacheURL
-        Task.detached(priority: .utility) {
-            let dir = url.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            guard let data = try? JSONEncoder().encode(map) else { return }
-            try? data.write(to: url, options: .atomic)
-        }
+        guard let data = try? JSONEncoder().encode(map) else { return }
+        writeUserOnlyAtomically(data, to: quotaCacheURL)
     }
 
     var hasAnyConfiguredSource: Bool {
@@ -361,6 +398,7 @@ final class PoolBarStore: ObservableObject {
     // MARK: - Persistence
 
     private func save<T: Encodable>(_ value: T, key: String) {
+        guard Self.persistsSettings else { return }
         if let data = try? JSONEncoder().encode(value) {
             UserDefaults.standard.set(data, forKey: key)
         }
@@ -636,14 +674,21 @@ final class PoolBarStore: ObservableObject {
     /// their request and wait for the same task, which keeps looping until nothing is pending.
     /// The previous design re-awaited an already finished task and recursed into itself on the main
     /// actor without ever yielding, which pinned the CPU and grew memory without bound (100+ GB).
-    func refresh(forceQuotas: Bool = false) async {
+    func refresh(forceQuotas: Bool = false, usagePeriod: UsagePeriod? = nil) async {
         pendingRefreshForceQuotas = (pendingRefreshForceQuotas ?? false) || forceQuotas
+        if let usagePeriod { pendingRefreshUsagePeriod = usagePeriod }
         if refreshTask == nil {
             refreshTask = Task { @MainActor in
                 while let force = self.pendingRefreshForceQuotas {
                     self.pendingRefreshForceQuotas = nil
-                    await self.performRefresh(forceQuotas: force)
+                    if let explicitPeriod = self.pendingRefreshUsagePeriod {
+                        self.activeRefreshUsagePeriod = explicitPeriod
+                        self.pendingRefreshUsagePeriod = nil
+                    }
+                    let period = self.activeRefreshUsagePeriod ?? self.preferences.period
+                    await self.performRefresh(forceQuotas: force, usagePeriod: period)
                 }
+                self.activeRefreshUsagePeriod = nil
                 // Cleared on the main actor right after the last pending check, so a new caller
                 // never sees a finished task here.
                 self.refreshTask = nil
@@ -652,9 +697,10 @@ final class PoolBarStore: ObservableObject {
         if let task = refreshTask { await task.value }
     }
 
-    private func performRefresh(forceQuotas: Bool) async {
+    private func performRefresh(forceQuotas: Bool, usagePeriod requestedUsagePeriod: UsagePeriod) async {
         refreshing = true
         defer { refreshing = false }
+        runtimeUsagePeriod = requestedUsagePeriod
 
         let now = Date()
         let directResetExpired = hasExpiredQuotaWindow(for: .direct, now: now)
@@ -664,7 +710,7 @@ final class PoolBarStore: ObservableObject {
         }
         let needDirectQuotas = forceQuotas || directResetExpired || lastDirectQuotaFetch == nil || now.timeIntervalSince(lastDirectQuotaFetch!) >= 300
         let needCPAQuotas = forceQuotas || cpaResetExpired || lastCPAQuotaFetch == nil || now.timeIntervalSince(lastCPAQuotaFetch!) >= 300
-        let period = preferences.period
+        let period = requestedUsagePeriod
 
         var mergedAccounts: [PoolAccount] = []
         var mergedQuotas = quotas
@@ -907,7 +953,7 @@ final class PoolBarStore: ObservableObject {
             overview = serverOverview
             overviewIsLocalCLI = false
         } else if preferences.localUsageScan {
-            let localOverview = lastLocalUsageScan?.period == period ? cachedLocalOverview : nil
+            let localOverview = cachedLocalOverviewPeriod == period ? cachedLocalOverview : nil
             overview = localOverview
             overviewIsLocalCLI = localOverview != nil
             scheduleLocalUsageScan(period: period, force: forceQuotas)
@@ -929,6 +975,23 @@ final class PoolBarStore: ObservableObject {
 
         sourceHealth = healthMap
         fetchedAt = Date()
+        persistRuntimeCache(usagePeriod: period)
+    }
+
+    private func persistRuntimeCache(usagePeriod: UsagePeriod) {
+        let cache = PoolBarRuntimeCache(
+            fetchedAt: fetchedAt,
+            usagePeriodRaw: usagePeriod.rawValue,
+            accounts: accounts,
+            quotas: quotas,
+            quotaErrors: quotaErrors,
+            accountUsage: accountUsage,
+            overview: overview,
+            overviewIsLocalCLI: overviewIsLocalCLI,
+            sourceHealth: sourceHealth,
+            providerIncidents: Dictionary(uniqueKeysWithValues: providerIncidents.map { ($0.key.rawIdentifier, $0.value) })
+        )
+        Self.saveRuntimeCache(cache)
     }
 
     private func scheduleStatusCheck(for activeProviders: Set<ProviderKind>, force: Bool) {
@@ -961,10 +1024,19 @@ final class PoolBarStore: ObservableObject {
                 }
             }
             self.providerIncidents = nextIncidents
+            self.persistRuntimeCache(usagePeriod: self.runtimeUsagePeriod)
             self.lastStatusProviders = activeProviders
             if anySuccess || results.isEmpty {
                 self.lastStatusFetch = Date()
             }
+        }
+    }
+
+    /// Waits for an in-flight local usage scan so a short-lived CLI process records its result
+    /// instead of exiting with an empty overview.
+    func waitForLocalUsageScan() async {
+        while let task = localUsageScanTask {
+            await task.value
         }
     }
 
@@ -976,15 +1048,17 @@ final class PoolBarStore: ObservableObject {
             guard let self else { return }
             self.localUsageScanTask = nil
             self.cachedLocalOverview = scanned
+            self.cachedLocalOverviewPeriod = period
             self.lastLocalUsageScan = (period, Date())
             guard self.preferences.localUsageScan else { return }
-            guard self.preferences.period == period else {
-                self.scheduleLocalUsageScan(period: self.preferences.period, force: true)
+            guard self.runtimeUsagePeriod == period else {
+                self.scheduleLocalUsageScan(period: self.runtimeUsagePeriod, force: true)
                 return
             }
             if self.overview == nil || self.overviewIsLocalCLI {
                 self.overview = scanned
                 self.overviewIsLocalCLI = scanned != nil
+                self.persistRuntimeCache(usagePeriod: period)
             }
         }
     }

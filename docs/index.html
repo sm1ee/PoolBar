@@ -24,7 +24,7 @@
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="site-header"><div class="wrap">
 <a class="wordmark" href="./" aria-label="PoolBar"><img src="assets/icon.png" alt="" width="28" height="28">PoolBar</a>
-<nav aria-label="Main"><a href="#features">Features</a><a href="#providers">Providers</a><a href="#servers">Servers</a><a href="#install">Install</a><a href="#privacy">Privacy</a><a class="lang-link" href="ko/" hreflang="ko" lang="ko">한국어</a></nav>
+<nav aria-label="Main"><a href="#features">Features</a><a href="#providers">Providers</a><a href="#servers">Servers</a><a href="#agents">CLI &amp; agents</a><a href="#install">Install</a><a href="#privacy">Privacy</a><a class="lang-link" href="ko/" hreflang="ko" lang="ko">한국어</a></nav>
 </div></header>
 <main id="main">
 <div class="hero"><div class="wrap">
@@ -35,7 +35,7 @@
 <div class="cta"><a class="btn" data-dmg href="https://github.com/sm1ee/PoolBar/releases/latest">Download for macOS</a><span class="note"><span data-version>Latest release</span> · Universal (Apple silicon + Intel) · macOS 13+</span></div>
 <div class="brew"><small>or install with Homebrew</small><div class="code"><code id="brew">brew install --cask sm1ee/tap/poolbar</code><button class="copy" type="button" data-copy="#brew" data-done="Copied">Copy</button></div></div>
 </div>
-<div class="hero-shot"><img src="assets/poolbar.png" alt="PoolBar popover listing accounts with 5h and Weekly quota bars" width="435" height="1028"></div>
+<div class="hero-shot"><img src="assets/poolbar.png" alt="PoolBar popover listing accounts with 5h and Weekly quota bars" width="435" height="1032"></div>
 </div></div>
 
 <section id="features"><div class="wrap">
@@ -57,7 +57,13 @@
 <section id="servers"><div class="wrap">
 <h2>Direct accounts plus pooled servers</h2><p class="sub">Paste a URL and PoolBar detects the server type, version and auth mode</p>
 <div class="table-wrap"><table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader">Source</th><th role="columnheader">What you get</th><th role="columnheader">Status</th></tr></thead><tbody role="rowgroup"><tr role="row"><td role="cell">Direct</td><td role="cell">Browser OAuth, device flow or API key per provider, plus auto-import from local CLIs.</td><td role="cell"><span class="tag ok">Stable</span></td></tr><tr role="row"><td role="cell">CLIProxyAPI</td><td role="cell">Pooled quotas across providers, priority and routing control, per-account cooldown reset, reset credits.</td><td role="cell"><span class="tag ok">Stable</span></td></tr><tr role="row"><td role="cell">codex-lb</td><td role="cell">Admin, Guest and 2FA TOTP sign-in, Burn first / Preserve routing, warm-up toggle, reset credits.</td><td role="cell"><span class="tag ok">Stable</span></td></tr><tr role="row"><td role="cell">Sub2API</td><td role="cell">Account status, cooldown reset, pause and resume, Claude 5h and Weekly windows via the admin API. Not yet tested against a live server.</td><td role="cell"><span class="tag exp">Experimental</span></td></tr></tbody></table></div>
-<div class="figure"><img src="assets/settings-sources.png" alt="PoolBar Settings, Sources tab" width="580" height="550" loading="lazy"></div>
+<div class="figure"><img src="assets/settings-sources.png" alt="PoolBar Settings, Sources tab" width="580" height="580" loading="lazy"></div>
+</div></section>
+
+<section id="agents"><div class="wrap">
+<h2>For terminals and coding agents</h2><p class="sub">The app answers <code>poolbar status --json</code> from the same cache as the menu bar, and a bundled Agent Skill teaches your agents to check quota before long runs</p>
+<div class="code"><code id="cli">poolbar status --json --provider codex</code><button class="copy" type="button" data-copy="#cli" data-done="Copied">Copy</button></div>
+<div class="grid3"><div class="card"><h3>Read-only CLI</h3><p>status, accounts, usage, health and watch, as a table or as JSON with the cache age. Tokens, API keys and passwords are never printed.</p></div><div class="card"><h3>One-click skill</h3><p>Settings › Agents installs the skill to the universal ~/.agents/skills, read by Codex, Cursor, OpenCode, Gemini CLI, Copilot and OMP, and links it into Claude Code, Hermes, Pi, Devin and any other agent you tick.</p></div><div class="card"><h3>Or from the terminal</h3><p><code>poolbar skill install</code> links every agent it finds on your Mac, and <code>npx skills add sm1ee/PoolBar</code> installs the same skill without the app.</p></div></div>
 </div></section>
 
 <section id="install"><div class="wrap">
@@ -69,7 +75,7 @@
 
 <section id="privacy"><div class="wrap">
 <h2>Private by design</h2>
-<div class="grid3"><div class="card"><h3>Local credentials</h3><p>Tokens and dashboard passwords stay in a user-only file (0600) under Application Support. No Keychain prompts after updates.</p></div><div class="card"><h3>Read-only imports</h3><p>Logins imported from other CLIs are re-read from their source files. PoolBar never rotates their refresh tokens behind their back.</p></div><div class="card"><h3>Direct network only</h3><p>Requests go only to the providers, status pages and servers you configure, plus GitHub Releases for update checks.</p></div></div>
+<div class="grid3"><div class="card"><h3>Local credentials</h3><p>Tokens and dashboard passwords stay in a user-only file (0600) under Application Support by default, or in the macOS Keychain if you switch it on in Settings.</p></div><div class="card"><h3>Read-only imports</h3><p>Logins imported from other CLIs are re-read from their source files. PoolBar never rotates their refresh tokens behind their back.</p></div><div class="card"><h3>Direct network only</h3><p>Requests go only to the providers, status pages and servers you configure, plus GitHub Releases for update checks.</p></div></div>
 </div></section>
 </main>
 <footer><div class="wrap"><span>Made by sm1ee. Not affiliated with Anthropic, OpenAI or any listed provider.</span>

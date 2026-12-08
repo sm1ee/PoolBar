@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import Security
 
 private struct GitHubRelease: Decodable {
     struct Asset: Decodable {
@@ -38,7 +39,9 @@ struct AvailableAppUpdate {
 enum AppUpdateError: LocalizedError {
     case http(Int)
     case downloadFailed
+    case checksumUnavailable
     case checksumMismatch
+    case untrustedSignature(String)
     case mountFailed(String)
     case missingAppInImage
     case invalidSignature
@@ -49,7 +52,9 @@ enum AppUpdateError: LocalizedError {
         switch self {
         case .http(let code): return "GitHub returned HTTP \(code)."
         case .downloadFailed: return "The update download did not complete."
+        case .checksumUnavailable: return "No trusted SHA-256 checksum was published for this update, so installation was blocked."
         case .checksumMismatch: return "Downloaded update failed SHA-256 verification."
+        case .untrustedSignature(let msg): return "Downloaded app has an untrusted code signature: \(msg)"
         case .mountFailed(let msg): return "Could not open downloaded disk image: \(msg)"
         case .missingAppInImage: return "PoolBar.app was not found inside the downloaded DMG."
         case .invalidSignature: return "Downloaded app failed code signature verification."
@@ -171,18 +176,7 @@ final class AppUpdater {
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               let text = String(data: data, encoding: .utf8) else { return nil }
-        for line in text.split(whereSeparator: \.isNewline) {
-            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            guard parts.count >= 2 else { continue }
-            let name = String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: "*"))
-            if name == update.assetName || (name as NSString).lastPathComponent == update.assetName {
-                let candidate = String(parts[0]).lowercased()
-                if candidate.count == 64 && candidate.allSatisfy({ $0.isHexDigit }) {
-                    return candidate
-                }
-            }
-        }
-        return nil
+        return sha256Checksum(forAsset: update.assetName, inChecksums: text)
     }
 
     private func startInstall(_ update: AvailableAppUpdate) {
@@ -210,12 +204,13 @@ final class AppUpdater {
                 try Task.checkCancellation()
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 guard (200..<300).contains(code) else { throw AppUpdateError.http(code) }
-                if let expected = await self.fetchExpectedSHA256(for: update) {
-                    pw.setStatus("Verifying SHA-256 checksum…", fraction: 0.7)
-                    let data = try Data(contentsOf: tempURL)
-                    let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                    guard digest == expected else { throw AppUpdateError.checksumMismatch }
+                guard let expected = await self.fetchExpectedSHA256(for: update) else {
+                    throw AppUpdateError.checksumUnavailable
                 }
+                pw.setStatus("Verifying SHA-256 checksum…", fraction: 0.7)
+                let data = try Data(contentsOf: tempURL)
+                let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                guard digest == expected else { throw AppUpdateError.checksumMismatch }
                 try Task.checkCancellation()
                 pw.setStatus("Installing PoolBar…", fraction: 0.85)
                 pw.setCancelEnabled(false)
@@ -257,6 +252,16 @@ final class AppUpdater {
         guard bundleID == expectedBundleIdentifier else { throw AppUpdateError.invalidBundleIdentifier }
         let signRes = run("/usr/bin/codesign", ["--verify", "--deep", "--strict", appInDMG.path])
         guard signRes.status == 0 else { throw AppUpdateError.invalidSignature }
+        guard let downloadedSignature = signatureSummary(for: appInDMG) else { throw AppUpdateError.invalidSignature }
+        let currentSignature = signatureSummary(for: Bundle.main.bundleURL)
+        switch validateUpdateSignature(downloaded: downloadedSignature, current: currentSignature) {
+        case .trusted:
+            break
+        case .unsigned:
+            throw AppUpdateError.untrustedSignature("update is ad-hoc signed or unsigned")
+        case .untrusted(let reason):
+            throw AppUpdateError.untrustedSignature(reason)
+        }
 
         let stageDir = FileManager.default.temporaryDirectory.appendingPathComponent("poolbar-stage-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
@@ -290,6 +295,47 @@ final class AppUpdater {
         proc.arguments = ["-c", script, "poolbar-updater", targetAppURL.path, stagedApp.path, stageDir.path]
         try proc.run()
         handedOffStageDir = true
+    }
+
+    nonisolated private static func signatureSummary(for appURL: URL) -> CodeSignatureSummary? {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(appURL as CFURL, [], &staticCode) == errSecSuccess,
+              let staticCode else { return nil }
+        var cfInfo: CFDictionary?
+        let flags = SecCSFlags(rawValue: UInt32(kSecCSSigningInformation | kSecCSInternalInformation))
+        guard SecCodeCopySigningInformation(staticCode, flags, &cfInfo) == errSecSuccess,
+              let info = cfInfo as? [String: Any] else { return nil }
+        let certificates = info[kSecCodeInfoCertificates as String] as? [SecCertificate] ?? []
+        let fingerprints = certificates.map(certificateSHA256)
+        var leafName: CFString?
+        if let leaf = certificates.first {
+            SecCertificateCopyCommonName(leaf, &leafName)
+        }
+        return CodeSignatureSummary(
+            identifier: info[kSecCodeInfoIdentifier as String] as? String,
+            teamIdentifier: info[kSecCodeInfoTeamIdentifier as String] as? String,
+            certificateFingerprints: fingerprints,
+            leafCommonName: leafName as String?,
+            certificateChainValidated: evaluatesToAppleRoot(certificates)
+        )
+    }
+
+    nonisolated private static func certificateSHA256(_ certificate: SecCertificate) -> String {
+        SHA256.hash(data: SecCertificateCopyData(certificate) as Data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Validates the leaf chain with X.509 trust evaluation, then requires the evaluated chain
+    /// (not merely the signature's embedded certificate bag) to terminate at Apple's pinned root.
+    nonisolated private static func evaluatesToAppleRoot(_ certificates: [SecCertificate]) -> Bool {
+        guard !certificates.isEmpty else { return false }
+        let policy = SecPolicyCreateBasicX509()
+        var trust: SecTrust?
+        guard SecTrustCreateWithCertificates(certificates as CFArray, policy, &trust) == errSecSuccess,
+              let trust else { return false }
+        var error: CFError?
+        guard SecTrustEvaluateWithError(trust, &error),
+              let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate] else { return false }
+        return chain.contains { certificateSHA256($0) == CodeSignatureSummary.appleRootCASHA256 }
     }
 
     nonisolated private static func run(_ path: String, _ args: [String]) -> (status: Int32, output: String) {

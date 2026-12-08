@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Network
 
@@ -242,7 +243,17 @@ func directAccountMatches(existing: DirectAccountRecord, incoming: DirectAccount
 
 // MARK: - Unified Account & Quota Models
 
-enum PoolAccountState: Equatable {
+struct SourceHealth: Equatable, Codable {
+    let sourceID: String
+    let name: String
+    let kind: PoolSourceKind
+    let ok: Bool
+    let summary: String
+    let error: String?
+    var localNetworkBlocked = false
+}
+
+enum PoolAccountState: Equatable, Codable {
     case available
     case cooling
     case quotaExceeded
@@ -264,7 +275,7 @@ struct RoutingPriorityPresentation: Equatable {
     let symbolName: String?
 }
 
-struct PoolAccountCapabilities: Equatable {
+struct PoolAccountCapabilities: Equatable, Codable {
     var canPauseResume: Bool = false
     var canCycleRouting: Bool = false
     var canEditPriority: Bool = false
@@ -277,7 +288,7 @@ struct PoolAccountCapabilities: Equatable {
     var dashboardURL: URL? = nil
 }
 
-struct PoolAccount: Equatable, Identifiable {
+struct PoolAccount: Equatable, Identifiable, Codable {
     let id: String
     let sourceID: String
     let sourceKind: PoolSourceKind
@@ -430,7 +441,7 @@ func inferDirectAuthMethod(for record: DirectAccountRecord) -> String {
     }
 }
 
-struct AccountUsage: Equatable {
+struct AccountUsage: Equatable, Codable {
     let requests: Int
     let failures: Int
     let tokens: Int
@@ -514,6 +525,107 @@ struct UsageOverview: Equatable {
             timeline: allTimeline
         )
     }
+}
+
+
+private struct UsageTimelinePointCoding: Codable, Equatable {
+    let date: Date
+    let tokens: Double
+}
+
+extension UsageOverview: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case totalRequests, successCount, failureCount, canceledCount, totalTokens, estimatedCost, pricedRequests, timeline
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            totalRequests: try c.decode(Int.self, forKey: .totalRequests),
+            successCount: try c.decode(Int.self, forKey: .successCount),
+            failureCount: try c.decode(Int.self, forKey: .failureCount),
+            canceledCount: try c.decode(Int.self, forKey: .canceledCount),
+            totalTokens: try c.decode(Int.self, forKey: .totalTokens),
+            estimatedCost: try c.decodeIfPresent(Double.self, forKey: .estimatedCost),
+            pricedRequests: try c.decodeIfPresent(Int.self, forKey: .pricedRequests),
+            timeline: (try c.decodeIfPresent([UsageTimelinePointCoding].self, forKey: .timeline) ?? []).map { ($0.date, $0.tokens) }
+        )
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(totalRequests, forKey: .totalRequests)
+        try c.encode(successCount, forKey: .successCount)
+        try c.encode(failureCount, forKey: .failureCount)
+        try c.encode(canceledCount, forKey: .canceledCount)
+        try c.encode(totalTokens, forKey: .totalTokens)
+        try c.encodeIfPresent(estimatedCost, forKey: .estimatedCost)
+        try c.encodeIfPresent(pricedRequests, forKey: .pricedRequests)
+        try c.encode(timeline.map { UsageTimelinePointCoding(date: $0.date, tokens: $0.tokens) }, forKey: .timeline)
+    }
+}
+
+struct PoolBarRuntimeCache: Codable, Equatable {
+    static let currentVersion = 1
+
+    let version: Int
+    let fetchedAt: Date
+    let usagePeriodRaw: String
+    let accounts: [PoolAccount]
+    let quotas: [String: AccountQuota]
+    let quotaErrors: [String]
+    let accountUsage: [String: AccountUsage]
+    let overview: UsageOverview?
+    let overviewIsLocalCLI: Bool
+    let sourceHealth: [String: SourceHealth]
+    let providerIncidents: [String: ProviderIncident]
+
+    init(
+        fetchedAt: Date,
+        usagePeriodRaw: String,
+        accounts: [PoolAccount],
+        quotas: [String: AccountQuota],
+        quotaErrors: Set<String>,
+        accountUsage: [String: AccountUsage],
+        overview: UsageOverview?,
+        overviewIsLocalCLI: Bool,
+        sourceHealth: [String: SourceHealth],
+        providerIncidents: [String: ProviderIncident]
+    ) {
+        self.version = Self.currentVersion
+        self.fetchedAt = fetchedAt
+        self.usagePeriodRaw = usagePeriodRaw
+        self.accounts = accounts
+        self.quotas = quotas
+        self.quotaErrors = quotaErrors.sorted()
+        self.accountUsage = accountUsage
+        self.overview = overview
+        self.overviewIsLocalCLI = overviewIsLocalCLI
+        self.sourceHealth = sourceHealth
+        self.providerIncidents = providerIncidents
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case version, fetchedAt, usagePeriodRaw, accounts, quotas, quotaErrors, accountUsage
+        case overview, overviewIsLocalCLI, sourceHealth, providerIncidents
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try c.decode(Int.self, forKey: .version)
+        self.fetchedAt = try c.decode(Date.self, forKey: .fetchedAt)
+        self.usagePeriodRaw = try c.decode(String.self, forKey: .usagePeriodRaw)
+        self.accounts = try c.decodeIfPresent([PoolAccount].self, forKey: .accounts) ?? []
+        self.quotas = try c.decodeIfPresent([String: AccountQuota].self, forKey: .quotas) ?? [:]
+        self.quotaErrors = try c.decodeIfPresent([String].self, forKey: .quotaErrors) ?? []
+        self.accountUsage = try c.decodeIfPresent([String: AccountUsage].self, forKey: .accountUsage) ?? [:]
+        self.overview = try c.decodeIfPresent(UsageOverview.self, forKey: .overview)
+        self.overviewIsLocalCLI = try c.decodeIfPresent(Bool.self, forKey: .overviewIsLocalCLI) ?? false
+        self.sourceHealth = try c.decodeIfPresent([String: SourceHealth].self, forKey: .sourceHealth) ?? [:]
+        self.providerIncidents = try c.decodeIfPresent([String: ProviderIncident].self, forKey: .providerIncidents) ?? [:]
+    }
+
+    var usagePeriod: UsagePeriod? { UsagePeriod(rawValue: usagePeriodRaw) }
 }
 
 enum UsagePeriod: String, CaseIterable, Identifiable, Codable {
@@ -1679,8 +1791,12 @@ func normalizeServerURL(_ raw: String) -> String? {
     if !trimmed.contains("://") { trimmed = "http://" + trimmed }
     guard let url = URL(string: trimmed),
           let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
-          url.host != nil else { return nil }
-    var text = url.absoluteString
+          url.host != nil,
+          var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+    // Server passwords and API keys belong in the credential backend, not in a persisted URL.
+    components.user = nil
+    components.password = nil
+    guard var text = components.string else { return nil }
     while text.hasSuffix("/") { text.removeLast() }
     return text
 }
@@ -1839,6 +1955,55 @@ func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
     }
 }
 
+/// Atomically writes user-only data without briefly exposing it with default umask permissions.
+@discardableResult
+func writeUserOnlyAtomically(_ data: Data, to url: URL) -> Bool {
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    do {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    } catch {
+        return false
+    }
+    _ = dir.path.withCString { chmod($0, 0o700) }
+    let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+    let fd = tempURL.path.withCString { Darwin.open($0, O_WRONLY | O_CREAT | O_EXCL, 0o600) }
+    guard fd >= 0 else { return false }
+    var wroteAll = false
+    data.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { wroteAll = true; return }
+        var remaining = rawBuf.count
+        var offset = 0
+        while remaining > 0 {
+            let n = Darwin.write(fd, base.advanced(by: offset), remaining)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            offset += n
+            remaining -= n
+        }
+        wroteAll = true
+    }
+    let synced = wroteAll && (Darwin.fsync(fd) == 0)
+    _ = Darwin.close(fd)
+    guard synced else {
+        try? fm.removeItem(at: tempURL)
+        return false
+    }
+    let renamed = tempURL.path.withCString { src in
+        url.path.withCString { dst in
+            Darwin.rename(src, dst) == 0
+        }
+    }
+    guard renamed else {
+        try? fm.removeItem(at: tempURL)
+        return false
+    }
+    _ = url.path.withCString { chmod($0, 0o600) }
+    return true
+}
+
 func isNewerVersion(_ candidate: String, than current: String) -> Bool {
     compareVersions(candidate, current) == .orderedDescending
 }
@@ -1855,6 +2020,105 @@ func sha256FromDigest(_ digest: String?) -> String? {
 
 func canSelfUpdate(bundlePath: String) -> Bool {
     bundlePath.hasSuffix(".app") && !bundlePath.hasPrefix("/Volumes/") && !bundlePath.contains("/AppTranslocation/")
+}
+
+func sha256Checksum(forAsset assetName: String, inChecksums text: String) -> String? {
+    for line in text.split(whereSeparator: \.isNewline) {
+        let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard parts.count >= 2 else { continue }
+        let name = String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: "*"))
+        guard name == assetName || (name as NSString).lastPathComponent == assetName else { continue }
+        let candidate = String(parts[0]).lowercased()
+        if candidate.count == 64 && candidate.allSatisfy(\.isHexDigit) {
+            return candidate
+        }
+    }
+    return nil
+}
+
+// MARK: - Update Signature Trust
+
+struct CodeSignatureSummary: Equatable {
+    let identifier: String?
+    let teamIdentifier: String?
+    let certificateFingerprints: [String]
+    let leafCommonName: String?
+    /// Whether SecTrust successfully evaluated the leaf certificate chain to the pinned Apple Root CA.
+    /// Embedded-but-unused certificates must never count as chain trust.
+    let certificateChainValidated: Bool
+
+    static let appleRootCASHA256 = "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024"
+
+    var leafFingerprint: String? { certificateFingerprints.first }
+    var isSigned: Bool { !certificateFingerprints.isEmpty }
+    var isAppleAnchored: Bool {
+        certificateChainValidated && certificateFingerprints.contains(Self.appleRootCASHA256)
+    }
+    var isDeveloperIDSigned: Bool {
+        isAppleAnchored && leafCommonName?.hasPrefix("Developer ID Application:") == true
+    }
+}
+
+enum UpdateSignatureValidation: Equatable {
+    case trusted
+    case unsigned
+    case untrusted(String)
+}
+
+enum UpdateSigningPolicy {
+    /// Pin the exact Developer ID team once the release signing certificate is provisioned.
+    /// Continuity pinning still protects users after their first signed release even while this is nil.
+    static let expectedDeveloperTeamID: String? = nil
+    /// Optional exact leaf certificate pin for a project-controlled update signing certificate.
+    static let pinnedLeafCertificateSHA256: String? = nil
+}
+
+func validateUpdateSignature(downloaded: CodeSignatureSummary, current: CodeSignatureSummary?) -> UpdateSignatureValidation {
+    let signerPinned = !(UpdateSigningPolicy.pinnedLeafCertificateSHA256 ?? "").isEmpty
+        || !(UpdateSigningPolicy.expectedDeveloperTeamID ?? "").isEmpty
+    guard downloaded.isSigned, let downloadedLeaf = downloaded.leafFingerprint else {
+        // Releases are ad-hoc signed until a Developer ID certificate is provisioned. An ad-hoc
+        // install may take an ad-hoc update (SHA-256 digest, bundle id, and strict codesign checks
+        // still apply), but a certificate-signed install never downgrades to an unsigned update.
+        if !signerPinned, let current, !current.isSigned { return .trusted }
+        return .unsigned
+    }
+
+    if let pinned = UpdateSigningPolicy.pinnedLeafCertificateSHA256?.lowercased(), !pinned.isEmpty {
+        return downloadedLeaf == pinned
+            ? .trusted
+            : .untrusted("The update signer certificate does not match the pinned PoolBar update certificate.")
+    }
+
+    if let expectedTeam = UpdateSigningPolicy.expectedDeveloperTeamID, !expectedTeam.isEmpty {
+        guard downloaded.teamIdentifier == expectedTeam else {
+            return .untrusted("The update is signed by team \(downloaded.teamIdentifier ?? "unknown"), not \(expectedTeam).")
+        }
+        guard downloaded.isDeveloperIDSigned else {
+            return .untrusted("The update is not an Apple-anchored Developer ID signature.")
+        }
+        return .trusted
+    }
+
+    if let currentLeaf = current?.leafFingerprint, currentLeaf == downloadedLeaf {
+        return .trusted
+    }
+    if let currentTeam = current?.teamIdentifier, !currentTeam.isEmpty,
+       let downloadedTeam = downloaded.teamIdentifier, downloadedTeam == currentTeam,
+       downloaded.isAppleAnchored {
+        // Certificate renewal or rollover within the same Apple Developer team.
+        return .trusted
+    }
+
+    if current?.isSigned == true {
+        return .untrusted("The update signer changed and does not match the installed app's signer or Apple Developer team.")
+    }
+
+    // Bootstrap path for users upgrading from the early ad-hoc releases. Rejecting ad-hoc and
+    // self-signed updates here is deliberate: the first signed release must chain to Apple.
+    // Once installed, the continuity checks above pin subsequent updates to the same signer/team.
+    if downloaded.isDeveloperIDSigned { return .trusted }
+    return .untrusted("The update must be signed with an Apple-anchored Developer ID certificate or the same signer as the installed app.")
 }
 
 extension ISO8601DateFormatter {

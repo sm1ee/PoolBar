@@ -24,7 +24,7 @@
 <a class="skip-link" href="#main">본문으로 건너뛰기</a>
 <header class="site-header"><div class="wrap">
 <a class="wordmark" href="./" aria-label="PoolBar"><img src="../assets/icon.png" alt="" width="28" height="28">PoolBar</a>
-<nav aria-label="Main"><a href="#features">기능</a><a href="#providers">프로바이더</a><a href="#servers">서버</a><a href="#install">설치</a><a href="#privacy">개인정보</a><a class="lang-link" href="../" hreflang="en" lang="en">English</a></nav>
+<nav aria-label="Main"><a href="#features">기능</a><a href="#providers">프로바이더</a><a href="#servers">서버</a><a href="#agents">CLI·에이전트</a><a href="#install">설치</a><a href="#privacy">개인정보</a><a class="lang-link" href="../" hreflang="en" lang="en">English</a></nav>
 </div></header>
 <main id="main">
 <div class="hero"><div class="wrap">
@@ -35,7 +35,7 @@
 <div class="cta"><a class="btn" data-dmg href="https://github.com/sm1ee/PoolBar/releases/latest">macOS용 다운로드</a><span class="note"><span data-version>최신 릴리스</span> · 유니버설(Apple 실리콘 + Intel) · macOS 13 이상</span></div>
 <div class="brew"><small>또는 Homebrew로 설치</small><div class="code"><code id="brew">brew install --cask sm1ee/tap/poolbar</code><button class="copy" type="button" data-copy="#brew" data-done="복사됨">복사</button></div></div>
 </div>
-<div class="hero-shot"><img src="../assets/poolbar.png" alt="5h와 Weekly 사용량 막대가 있는 계정 목록 팝오버" width="435" height="1028"></div>
+<div class="hero-shot"><img src="../assets/poolbar.png" alt="5h와 Weekly 사용량 막대가 있는 계정 목록 팝오버" width="435" height="1032"></div>
 </div></div>
 
 <section id="features"><div class="wrap">
@@ -57,7 +57,13 @@
 <section id="servers"><div class="wrap">
 <h2>직접 계정 + 풀링 서버</h2><p class="sub">URL만 붙여 넣으면 서버 종류, 버전, 인증 방식을 자동으로 감지합니다.</p>
 <div class="table-wrap"><table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader">소스</th><th role="columnheader">제공 기능</th><th role="columnheader">상태</th></tr></thead><tbody role="rowgroup"><tr role="row"><td role="cell">Direct</td><td role="cell">프로바이더별 브라우저 OAuth, 디바이스 플로우, API 키 로그인과 로컬 CLI 자동 가져오기.</td><td role="cell"><span class="tag ok">안정</span></td></tr><tr role="row"><td role="cell">CLIProxyAPI</td><td role="cell">프로바이더 통합 사용량, 우선순위·라우팅 제어, 계정별 쿨다운 해제, 리셋권.</td><td role="cell"><span class="tag ok">안정</span></td></tr><tr role="row"><td role="cell">codex-lb</td><td role="cell">Admin·Guest·2FA TOTP 로그인, Burn first / Preserve 라우팅, 워밍업 전환, 리셋권.</td><td role="cell"><span class="tag ok">안정</span></td></tr><tr role="row"><td role="cell">Sub2API</td><td role="cell">관리자 API로 계정 상태, 쿨다운 해제, 일시정지/재개, Claude 5h·Weekly 한도. 실서버에서는 아직 검증하지 않았습니다.</td><td role="cell"><span class="tag exp">실험적</span></td></tr></tbody></table></div>
-<div class="figure"><img src="../assets/settings-sources.png" alt="PoolBar 설정의 소스 탭" width="580" height="550" loading="lazy"></div>
+<div class="figure"><img src="../assets/settings-sources.png" alt="PoolBar 설정의 소스 탭" width="580" height="580" loading="lazy"></div>
+</div></section>
+
+<section id="agents"><div class="wrap">
+<h2>터미널과 코딩 에이전트에서도</h2><p class="sub">메뉴 막대와 같은 캐시로 <code>poolbar status --json</code>에 답하고, 함께 들어 있는 에이전트 스킬이 긴 작업 전에 쿼터를 먼저 확인하도록 에이전트를 가르칩니다</p>
+<div class="code"><code id="cli">poolbar status --json --provider codex</code><button class="copy" type="button" data-copy="#cli" data-done="복사됨">복사</button></div>
+<div class="grid3"><div class="card"><h3>읽기 전용 CLI</h3><p>status, accounts, usage, health, watch를 표나 캐시 시각이 포함된 JSON으로 보여줍니다. 토큰, API 키, 비밀번호는 출력하지 않습니다.</p></div><div class="card"><h3>클릭 한 번으로 스킬 설치</h3><p>설정 › Agents에서 유니버설 경로 ~/.agents/skills(Codex, Cursor, OpenCode, Gemini CLI, Copilot, OMP가 읽음)에 설치하고, Claude Code, Hermes, Pi, Devin 등 체크한 에이전트에 링크합니다.</p></div><div class="card"><h3>터미널에서도</h3><p><code>poolbar skill install</code>은 이 Mac에서 찾은 에이전트에 모두 연결하고, <code>npx skills add sm1ee/PoolBar</code>로는 앱 없이 같은 스킬을 설치합니다.</p></div></div>
 </div></section>
 
 <section id="install"><div class="wrap">
@@ -69,7 +75,7 @@
 
 <section id="privacy"><div class="wrap">
 <h2>개인정보를 지키는 설계</h2>
-<div class="grid3"><div class="card"><h3>로컬 자격 증명</h3><p>토큰과 대시보드 비밀번호는 Application Support 아래 사용자 전용 파일(0600)에만 저장됩니다. 업데이트 후 키체인 팝업도 없습니다.</p></div><div class="card"><h3>읽기 전용 가져오기</h3><p>다른 CLI에서 가져온 로그인은 원본 파일에서 다시 읽습니다. 그 CLI 몰래 리프레시 토큰을 갱신하지 않습니다.</p></div><div class="card"><h3>직접 연결만</h3><p>요청은 설정한 프로바이더, 상태 페이지, 서버와 업데이트 확인용 GitHub Releases로만 나갑니다.</p></div></div>
+<div class="grid3"><div class="card"><h3>로컬 자격 증명</h3><p>토큰과 대시보드 비밀번호는 기본적으로 Application Support 아래 사용자 전용 파일(0600)에 저장되고, 설정에서 macOS 키체인 저장으로 바꿀 수도 있습니다.</p></div><div class="card"><h3>읽기 전용 가져오기</h3><p>다른 CLI에서 가져온 로그인은 원본 파일에서 다시 읽습니다. 그 CLI 몰래 리프레시 토큰을 갱신하지 않습니다.</p></div><div class="card"><h3>직접 연결만</h3><p>요청은 설정한 프로바이더, 상태 페이지, 서버와 업데이트 확인용 GitHub Releases로만 나갑니다.</p></div></div>
 </div></section>
 </main>
 <footer><div class="wrap"><span>sm1ee 제작. Anthropic, OpenAI 및 나열된 어떤 프로바이더와도 제휴 관계가 없습니다.</span>

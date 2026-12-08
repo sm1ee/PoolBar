@@ -1875,6 +1875,11 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        // Incidents restored from the runtime cache were already announced by the previous run;
+        // only incidents that appear or change after launch should notify again.
+        for (provider, incident) in store.providerIncidents {
+            deliveredAlertKeys.insert(incidentAlertKey(provider: provider, incident: incident))
+        }
         triggerLocalNetworkPermissionPrompt(servers: store.serverSources.map(\.baseURL))
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         menu.delegate = self
@@ -2031,7 +2036,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
         // Upstream provider incident notifications
         for (provider, incident) in store.providerIncidents {
-            let key = "incident|\(provider.rawIdentifier)|\(incident.severity.rawValue)|\(incident.description)"
+            let key = incidentAlertKey(provider: provider, incident: incident)
             if !deliveredAlertKeys.contains(key) {
                 deliveredAlertKeys.insert(key)
                 postNotification(
@@ -2041,6 +2046,10 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 )
             }
         }
+    }
+
+    private func incidentAlertKey(provider: ProviderKind, incident: ProviderIncident) -> String {
+        "incident|\(provider.rawIdentifier)|\(incident.severity.rawValue)|\(incident.description)"
     }
 
     private func postNotification(id: String, title: String, body: String) {
@@ -2484,7 +2493,6 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private func rebuildMenu() {
         CardHoverTooltip.shared.hide()
         menu.removeAllItems()
-        let all = store.visibleAccounts
 
         let mainItem = NSMenuItem()
         mainItem.view = MenuContentContainerView(content: buildStackedPanels())
@@ -2831,7 +2839,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         guard let acct = sender.representedObject as? PoolAccount else { return }
         afterMenuCloses { [weak self] in
             guard let self else { return }
-            if self.confirmAction(title: "Remove \(acct.displayName)?", detail: "Removes the saved OAuth tokens from Keychain.", confirmTitle: "Remove") {
+            if self.confirmAction(title: "Remove \(acct.displayName)?", detail: "Removes the OAuth tokens saved in PoolBar.", confirmTitle: "Remove") {
                 self.store.removeDirectAccount(id: acct.rawAccountID)
             }
         }
@@ -3120,7 +3128,11 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
 @main
 struct PoolBarMain {
-    static func main() {
+    static func main() async {
+        if PoolBarCLI.shouldHandle(arguments: CommandLine.arguments) {
+            let code = await PoolBarCLI.run(arguments: CommandLine.arguments)
+            exit(code)
+        }
         let app = NSApplication.shared
         let delegate = PoolBarAppDelegate()
         app.delegate = delegate

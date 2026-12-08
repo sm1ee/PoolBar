@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Live Upstream Provider Status Monitor (Public Statuspage v2 JSON)
 
-enum IncidentSeverity: String, Equatable {
+enum IncidentSeverity: String, Equatable, Codable {
     case none
     case maintenance
     case minor
@@ -12,7 +12,7 @@ enum IncidentSeverity: String, Equatable {
     var isActive: Bool { self != .none }
 }
 
-struct ProviderIncident: Equatable {
+struct ProviderIncident: Equatable, Codable {
     let provider: ProviderKind
     let severity: IncidentSeverity
     let description: String

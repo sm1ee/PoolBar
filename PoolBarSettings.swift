@@ -14,6 +14,9 @@ struct PoolBarSettingsView: View {
     @State private var selectedTab: SettingsTab = .sources
     @State private var loginEnabled = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
+    @State private var credentialBackend = PoolBarKeychain.backend
+    @State private var credentialMigrationMessage: String?
+    @State private var migratingCredentials = false
 
     // Smart Add Server form state
     @State private var showingAddServer = false
@@ -43,11 +46,23 @@ struct PoolBarSettingsView: View {
     @State private var testingServerIDs: Set<String> = []
     @State private var localNetworkBlockedServerIDs: Set<String> = []
     @State private var pendingRemoveDirect: DirectAccountRecord?
+
+    // Agents tab (CLI command link + agent skill)
+    @State private var skillReport = AgentSkillInstaller.report()
+    @State private var selectedSkillAgents: Set<String> = Set(
+        AgentSkillInstaller.report().targets
+            .filter { $0.state == .installed || $0.state == .outdated || ($0.detected && $0.state == .notInstalled) }
+            .map(\.id)
+    )
+    @State private var skillMessage: String?
+    @State private var skillMessageIsError = false
+    @State private var commandLinkInstalled = AgentSkillInstaller.commandLinkInstalled()
     @State private var pendingRemoveServer: PoolServerSourceConfig?
 
     enum SettingsTab: String, CaseIterable, Identifiable {
         case sources = "Sources"
         case statusBar = "Status Bar"
+        case agents = "Agents"
         case general = "General"
         var id: Self { self }
     }
@@ -73,6 +88,8 @@ struct PoolBarSettingsView: View {
                         sourcesTab
                     case .statusBar:
                         statusBarTab
+                    case .agents:
+                        agentsTab
                     case .general:
                         generalTab
                     }
@@ -812,8 +829,215 @@ struct PoolBarSettingsView: View {
             row("Status check:") {
                 Toggle("Monitor Claude / OpenAI / GitHub service status pages", isOn: $store.preferences.providerStatusAlerts)
             }
+            row("Credentials:") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("", selection: $credentialBackend) {
+                        ForEach(CredentialStorageBackend.allCases) { backend in
+                            Text(backend.displayName).tag(backend)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    .disabled(migratingCredentials)
+                    .onValueChange(of: credentialBackend) { backend in
+                        migrateCredentialStorage(to: backend)
+                    }
+                    Text(credentialBackend.detailText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if migratingCredentials {
+                        Text("Migrating credentials…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if let credentialMigrationMessage {
+                        Text(credentialMigrationMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
             row("Updates:") {
                 Button("Check for Updates…") { onCheckUpdates() }
+            }
+        }
+    }
+
+    private var agentsTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Command Line").font(.system(size: 13, weight: .bold))
+            Text("`poolbar status --json` reads the same quotas as the menu bar, for terminals and coding agents. It never prints tokens, API keys, or passwords.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Image(systemName: commandLinkInstalled ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(commandLinkInstalled ? Color.green : Color.secondary)
+                Text(commandLinkInstalled ? "Installed at ~/.local/bin/poolbar" : "The poolbar command is not on your PATH yet")
+                Spacer(minLength: 0)
+                Button(commandLinkInstalled ? "Reinstall" : "Install Command") { installCommandLink() }
+            }
+
+            Divider().padding(.vertical, 4)
+
+            HStack {
+                Text("Agent Skill").font(.system(size: 13, weight: .bold))
+                Spacer()
+                Text(skillStateText)
+                    .font(.caption)
+                    .foregroundStyle(skillReport.universal == .outdated ? Color.orange : Color.secondary)
+            }
+            Text("Teaches coding agents to check quotas with the poolbar command before long or expensive runs.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Toggle("Universal — ~/.agents/skills/poolbar", isOn: .constant(true))
+                    .toggleStyle(.checkbox)
+                    .disabled(true)
+                Text("Read directly by \(AgentSkillInstaller.universalAgentNames.joined(separator: ", ")).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 20)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text("Also link into:").font(.caption).foregroundStyle(.secondary)
+            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], alignment: .leading, spacing: 6) {
+                ForEach(skillReport.targets) { status in
+                    Toggle(isOn: Binding(
+                        get: { selectedSkillAgents.contains(status.id) },
+                        set: { on in
+                            if on { selectedSkillAgents.insert(status.id) } else { selectedSkillAgents.remove(status.id) }
+                        }
+                    )) {
+                        HStack(spacing: 5) {
+                            Text(status.target.name)
+                            skillTargetBadge(status)
+                        }
+                    }
+                    .toggleStyle(.checkbox)
+                    .disabled(status.state == .foreign)
+                    .help(AgentSkillInstaller.displayPath(
+                        AgentSkillInstaller.linkLocation(for: status.target, home: AgentSkillInstaller.defaultHome),
+                        home: AgentSkillInstaller.defaultHome
+                    ))
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button(skillReport.universal == .notInstalled ? "Install Skill" : "Update Skill") { installSkill() }
+                Button("Remove") { removeSkill() }
+                    .disabled(skillReport.universal == .notInstalled && !skillReport.targets.contains { $0.state == .installed || $0.state == .outdated })
+                Spacer()
+            }
+            if let skillMessage {
+                Text(skillMessage)
+                    .font(.caption)
+                    .foregroundStyle(skillMessageIsError ? Color.red : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+
+            Divider().padding(.vertical, 4)
+
+            Text("Prefer a package manager? The same skill installs from GitHub with:")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Text("npx skills add \(AgentSkillInstaller.skillsRepoSource)")
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                Button("Copy") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString("npx skills add \(AgentSkillInstaller.skillsRepoSource)", forType: .string)
+                }
+                .controlSize(.small)
+            }
+        }
+        .onAppear { reloadAgentsTab() }
+    }
+
+    private var skillStateText: String {
+        switch skillReport.universal {
+        case .notInstalled: return "Not installed"
+        case .installed: return "Installed"
+        case .outdated: return "Update available"
+        case .foreign: return "Blocked by another \"poolbar\" skill"
+        }
+    }
+
+    @ViewBuilder
+    private func skillTargetBadge(_ status: AgentSkillTargetStatus) -> some View {
+        switch status.state {
+        case .installed:
+            Text("linked").font(.caption2).foregroundStyle(.green)
+        case .outdated:
+            Text("update").font(.caption2).foregroundStyle(.orange)
+        case .foreign:
+            Text("other skill").font(.caption2).foregroundStyle(.red)
+        case .notInstalled:
+            if !status.detected {
+                Text("not found").font(.caption2).foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private func reloadAgentsTab() {
+        skillReport = AgentSkillInstaller.report()
+        commandLinkInstalled = AgentSkillInstaller.commandLinkInstalled()
+    }
+
+    private func installSkill() {
+        let selected = AgentSkillInstaller.linkTargets.filter { selectedSkillAgents.contains($0.id) }
+        do {
+            var lines = try AgentSkillInstaller.install(targets: selected)
+            for status in skillReport.targets where !selectedSkillAgents.contains(status.id)
+                && (status.state == .installed || status.state == .outdated) {
+                if AgentSkillInstaller.removeLink(for: status.target) { lines.append("Unlinked \(status.target.name)") }
+            }
+            skillMessage = lines.joined(separator: "\n")
+            skillMessageIsError = false
+        } catch {
+            skillMessage = error.localizedDescription
+            skillMessageIsError = true
+        }
+        reloadAgentsTab()
+    }
+
+    private func removeSkill() {
+        skillMessage = AgentSkillInstaller.uninstall().joined(separator: "\n")
+        skillMessageIsError = false
+        reloadAgentsTab()
+    }
+
+    private func installCommandLink() {
+        do {
+            let link = try AgentSkillInstaller.installCommandLink()
+            let shellPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
+            let onPath = shellPath.split(separator: ":").contains { String($0) == link.deletingLastPathComponent().path }
+            skillMessage = "Linked \(AgentSkillInstaller.displayPath(link, home: AgentSkillInstaller.defaultHome))"
+                + (onPath ? "" : ". If your shell can't find it, add ~/.local/bin to PATH.")
+            skillMessageIsError = false
+        } catch {
+            skillMessage = error.localizedDescription
+            skillMessageIsError = true
+        }
+        reloadAgentsTab()
+    }
+
+    private func migrateCredentialStorage(to backend: CredentialStorageBackend) {
+        guard !migratingCredentials, backend != PoolBarKeychain.backend else { return }
+        migratingCredentials = true
+        credentialMigrationMessage = nil
+        Task { @MainActor in
+            let result = PoolBarKeychain.migrate(to: backend)
+            migratingCredentials = false
+            credentialMigrationMessage = result.message
+            if !result.success {
+                credentialBackend = PoolBarKeychain.backend
             }
         }
     }
