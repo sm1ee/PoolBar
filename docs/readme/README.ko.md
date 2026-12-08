@@ -64,7 +64,7 @@ PoolBar는 단독 Direct 계정과 풀링된 서버 백엔드를 하나의 네�
 
 `PoolBar` 앱 바이너리에는 터미널과 AI 에이전트를 위한 읽기 전용 CLI가 함께 들어 있습니다. GUI와 같은 계정 모델, 쿼터 캐시, 프로세스 간 OAuth 갱신 잠금을 공유하므로 에이전트가 인증 정보를 복제하거나 refresh token 충돌을 일으키지 않고 라우팅 판단에 필요한 상태를 조회할 수 있습니다.
 
-`poolbar` 명령은 **설정 → Agents → Install Command**로 설치하거나 직접 링크하면 됩니다.
+Homebrew로 설치하면 `poolbar` 명령이 PATH에 자동으로 잡힙니다. DMG로 설치했다면 **설정 → Agents → Install Command**를 누르거나 직접 링크하면 됩니다.
 
 ```bash
 mkdir -p ~/.local/bin

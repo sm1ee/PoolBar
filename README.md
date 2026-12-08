@@ -64,7 +64,7 @@ PoolBar unifies standalone Direct accounts with pooled server backends — repla
 
 The same `PoolBar` binary includes a read-only CLI designed for terminals and AI agents. It shares the app's account model, quota cache, and cross-process OAuth refresh locking, so agents can make routing decisions without duplicating credentials or rotating refresh tokens behind another client's back.
 
-Install the `poolbar` command from **Settings → Agents → Install Command**, or link it yourself:
+Homebrew installs put `poolbar` on your PATH automatically. For a DMG install, use **Settings → Agents → Install Command**, or link it yourself:
 
 ```bash
 mkdir -p ~/.local/bin
