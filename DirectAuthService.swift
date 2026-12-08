@@ -1664,7 +1664,7 @@ final class DirectProviderService: @unchecked Sendable {
         }
         let needsRefresh = forceRefresh || (current.expiresAt.map { $0.timeIntervalSinceNow < 300 } ?? false)
         guard needsRefresh else { return current }
-        let shared = sharedLocalCredential(for: record, current: current)
+        let shared = Self.sharedLocalCredential(for: record, current: current, local: importLocalCLIAccounts())
         switch Self.sharedTokenDecision(current: current, isShared: shared.isShared, latest: shared.latest, forceRefresh: forceRefresh) {
         case .useCurrent:
             return current
@@ -1672,7 +1672,7 @@ final class DirectProviderService: @unchecked Sendable {
             saveTokens(latest, for: record.id)
             return latest
         case .expired:
-            let tool = localToolName(for: record.importSource)
+            let tool = localToolName(for: shared.source ?? record.importSource)
             throw DirectAuthError.authExpired("\(record.provider.displayName) sign-in is shared with \(tool) and has expired. Use \(tool) once to refresh it, or sign in to PoolBar directly.")
         case .refreshSelf:
             guard let refresh = current.refreshToken, !refresh.isEmpty else {
@@ -1685,19 +1685,28 @@ final class DirectProviderService: @unchecked Sendable {
         }
     }
 
-    private func sharedLocalCredential(for record: DirectAccountRecord, current: DirectOAuthTokens) -> (isShared: Bool, latest: DirectOAuthTokens?) {
-        guard let owned = record.importSource else { return (false, nil) }
-        let candidates = importLocalCLIAccounts().filter { entry in
-            guard let source = entry.record.importSource, importSourcesMatch(owned, source) else { return false }
-            return directAccountIdentitiesCompatible(entry.record, record)
+    /// The local tool's copy of an imported account's credential. `isShared` means PoolBar must not refresh it itself.
+    static func sharedLocalCredential(
+        for record: DirectAccountRecord,
+        current: DirectOAuthTokens,
+        local: [(record: DirectAccountRecord, tokens: DirectOAuthTokens)]
+    ) -> (isShared: Bool, latest: DirectOAuthTokens?, source: String?) {
+        guard let owned = record.importSource else { return (false, nil, nil) }
+        let compatible = local.filter { directAccountIdentitiesCompatible($0.record, record) }
+        var candidates = compatible.filter { entry in
+            entry.record.importSource.map { importSourcesMatch(owned, $0) } ?? false
         }
-        if candidates.isEmpty { return (false, nil) }
-        if candidates.count == 1 { return (true, candidates[0].tokens) }
+        // The import keeps one copy per account across tools, so the owning tool's copy can hide behind another tool's.
+        if candidates.isEmpty, let id = stableAccountID(record) {
+            candidates = compatible.filter { stableAccountID($0.record) == id }
+        }
+        if candidates.isEmpty { return (false, nil, nil) }
+        if candidates.count == 1 { return (true, candidates[0].tokens, candidates[0].record.importSource) }
         let mine = candidates.first { entry in
             entry.tokens.accessToken == current.accessToken
                 || (entry.tokens.refreshToken != nil && entry.tokens.refreshToken == current.refreshToken)
         }
-        return (true, mine?.tokens)
+        return (true, mine?.tokens, mine?.record.importSource)
     }
 
     private func localToolName(for source: String?) -> String {

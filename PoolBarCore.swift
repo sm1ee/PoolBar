@@ -646,6 +646,7 @@ struct AccountQuota: Equatable, Codable {
             return min(100, max(0, 100 - used))
         }
         let lowerProvider = provider.lowercased()
+        let spendLimit = (json["spend_control"] as? [String: Any])?["individual_limit"] as? [String: Any]
         if lowerProvider == "claude" || lowerProvider == "anthropic" {
             for (key, label, duration) in [
                 ("five_hour", "5h", 18_000.0), ("seven_day", "Weekly", 604_800.0),
@@ -713,6 +714,13 @@ struct AccountQuota: Equatable, Codable {
             for entry in (json["additional_rate_limits"] ?? json["additionalRateLimits"]) as? [[String: Any]] ?? [] {
                 let label = (entry["limit_name"] ?? entry["limitName"]) as? String ?? "Additional"
                 addLimits(entry["rate_limit"] ?? entry["rateLimit"], prefix: label + " ")
+            }
+            if let spendLimit {
+                let reset = quotaDate(spendLimit["reset_at"])
+                // Workspace spend limits reset monthly: the pace window is the calendar month before the reset.
+                let duration = reset.flatMap { r in Calendar.current.date(byAdding: .month, value: -1, to: r).map { r.timeIntervalSince($0) } }
+                let left = quotaNumber(spendLimit["remaining_percent"]).map { min(100, max(0, $0)) }
+                rows.append(QuotaWindow(label: "Monthly", remaining: left, reset: reset, duration: duration))
             }
         } else if lowerProvider == "plugin" || lowerProvider == "antigravity" || lowerProvider == "gemini" {
             for group in json["groups"] as? [[String: Any]] ?? [] {
@@ -954,7 +962,10 @@ struct AccountQuota: Equatable, Codable {
             ?? inferredPlan
         plan = formatPlanName(rawPlan)
         let credits = json["credits"] as? [String: Any]
-        if credits?["unlimited"] as? Bool == true {
+        if let spendLimit, (spendLimit["unit"] as? String ?? "credit") == "credit",
+           let used = quotaNumber(spendLimit["used"]), let cap = quotaNumber(spendLimit["limit"]) {
+            balance = "\(used.rounded().formatted()) / \(cap.rounded().formatted()) credits"
+        } else if credits?["unlimited"] as? Bool == true {
             balance = "Unlimited"
         } else if let bal = quotaNumber(credits?["balance"]), bal > 0 {
             // Codex pays with credits once a window is exhausted; say so instead of

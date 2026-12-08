@@ -94,6 +94,33 @@ struct PoolBarTests {
             assert(cid == "c_soon")
         } else { assertionFailure("Expected codexCredit") }
 
+        // Codex workspace monthly credit limit (spend_control) with no 5h/weekly windows
+        let codexMonthly = AccountQuota(provider: "codex", json: [
+            "plan_type": "business",
+            "rate_limit": ["allowed": true, "limit_reached": false, "primary_window": NSNull(), "secondary_window": NSNull()],
+            "credits": ["has_credits": true, "unlimited": false, "balance": NSNull()],
+            "spend_control": [
+                "reached": false,
+                "individual_limit": [
+                    "limit": "10000", "used": "6666.441387057304", "remaining": "3333.558612942696",
+                    "used_percent": 67, "remaining_percent": 33,
+                    "reset_after_seconds": 2_246_401, "reset_at": 1_798_761_601,
+                ],
+            ],
+        ], now: now)
+        assert(codexMonthly.windows == [QuotaWindow(
+            label: "Monthly", remaining: 33,
+            reset: Date(timeIntervalSince1970: 1_798_761_601), duration: 31 * 86_400
+        )])
+        assert(codexMonthly.balance == "\(6_666.0.formatted()) / \(10_000.0.formatted()) credits")
+        // A non-credit unit keeps the bar but must not be labeled as credits
+        let codexUSD = AccountQuota(provider: "codex", json: [
+            "spend_control": ["reached": false, "individual_limit": [
+                "unit": "usd", "limit": "50", "used": "10", "remaining_percent": 80, "reset_at": 1_798_761_601,
+            ]],
+        ], now: now)
+        assert(codexUSD.windows.first?.remaining == 80 && codexUSD.balance == nil)
+
         // A live Claude profile reporting Max 20x shows as Ultra (the stored server tier can be stale Pro)
         let upgraded = AccountQuota(provider: "claude", json: [
             "five_hour": ["utilization": 0.0],
@@ -421,6 +448,18 @@ struct PoolBarTests {
         assert(DirectProviderService.sharedTokenDecision(current: staleTokens, isShared: true, latest: staleTokens, forceRefresh: true, now: now) == .expired)
         assert(DirectProviderService.sharedTokenDecision(current: staleTokens, isShared: true, latest: nil, forceRefresh: false, now: now.addingTimeInterval(120)) == .expired)
         assert(DirectProviderService.sharedTokenDecision(current: staleTokens, isShared: false, latest: nil, forceRefresh: true, now: now) == .refreshSelf)
+
+        // An imported account follows the same account's copy in another local tool when the import hides its own tool's copy
+        let hermesBound = DirectAccountRecord(provider: .codex, email: "dev@example.com", accountID: "acct-team", organizationID: "org-1", note: "Imported from Codex CLI", importSource: "hermes:default:openai-codex")
+        let cliCopy = (record: DirectAccountRecord(provider: .codex, email: "dev@example.com", accountID: "acct-team", importSource: "codex-cli"), tokens: freshTokens)
+        let followed = DirectProviderService.sharedLocalCredential(for: hermesBound, current: staleTokens, local: [cliCopy])
+        assert(followed.isShared && followed.latest == freshTokens && followed.source == "codex-cli")
+        let hermesCopy = (record: DirectAccountRecord(provider: .codex, email: "dev@example.com", accountID: "acct-team", importSource: "hermes:default:openai-codex"), tokens: staleTokens)
+        assert(DirectProviderService.sharedLocalCredential(for: hermesBound, current: staleTokens, local: [hermesCopy, cliCopy]).source == "hermes:default:openai-codex")
+        let otherAccount = (record: DirectAccountRecord(provider: .codex, email: "dev@example.com", accountID: "acct-personal", importSource: "codex-cli"), tokens: freshTokens)
+        assert(!DirectProviderService.sharedLocalCredential(for: hermesBound, current: staleTokens, local: [otherAccount]).isShared)
+        let ownSignIn = DirectAccountRecord(provider: .codex, email: "dev@example.com", accountID: "acct-team")
+        assert(!DirectProviderService.sharedLocalCredential(for: ownSignIn, current: staleTokens, local: [cliCopy]).isShared)
 
         let jwtBody = base64URLEncode(Data(#"{"exp":1796600000}"#.utf8))
         assert(jwtExpiry("header.\(jwtBody).sig") == Date(timeIntervalSince1970: 1_796_600_000))
