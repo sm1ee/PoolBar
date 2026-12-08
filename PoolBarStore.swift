@@ -631,26 +631,24 @@ final class PoolBarStore: ObservableObject {
         }
     }
 
+    /// Coalesces refresh requests into one drain task. Callers that arrive while a refresh runs queue
+    /// their request and wait for the same task, which keeps looping until nothing is pending.
+    /// The previous design re-awaited an already finished task and recursed into itself on the main
+    /// actor without ever yielding, which pinned the CPU and grew memory without bound (100+ GB).
     func refresh(forceQuotas: Bool = false) async {
-        if let activeTask = refreshTask {
-            pendingRefreshForceQuotas = (pendingRefreshForceQuotas ?? false) || forceQuotas
-            await activeTask.value
-            if let queuedForce = pendingRefreshForceQuotas {
-                pendingRefreshForceQuotas = nil
-                await refresh(forceQuotas: queuedForce)
+        pendingRefreshForceQuotas = (pendingRefreshForceQuotas ?? false) || forceQuotas
+        if refreshTask == nil {
+            refreshTask = Task { @MainActor in
+                while let force = self.pendingRefreshForceQuotas {
+                    self.pendingRefreshForceQuotas = nil
+                    await self.performRefresh(forceQuotas: force)
+                }
+                // Cleared on the main actor right after the last pending check, so a new caller
+                // never sees a finished task here.
+                self.refreshTask = nil
             }
-            return
         }
-        let task = Task { @MainActor in
-            await self.performRefresh(forceQuotas: forceQuotas)
-        }
-        refreshTask = task
-        await task.value
-        refreshTask = nil
-        if let queuedForce = pendingRefreshForceQuotas {
-            pendingRefreshForceQuotas = nil
-            await refresh(forceQuotas: queuedForce)
-        }
+        if let task = refreshTask { await task.value }
     }
 
     private func performRefresh(forceQuotas: Bool) async {

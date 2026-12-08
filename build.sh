@@ -47,6 +47,8 @@ if [[ "$UNIVERSAL" == "true" ]]; then
   rm -f "$ROOT/build/PoolBar-arm64" "$ROOT/build/PoolBar-x86_64"
 else
   ARCH="$(uname -m)"
+  # A shell running under Rosetta reports x86_64; build for the real CPU so the app is not translated.
+  if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" == "1" ]]; then ARCH="arm64"; fi
   xcrun swiftc -O -parse-as-library -target "${ARCH}-apple-macos13.0" "${SOURCES[@]}" "${FRAMEWORKS[@]}" -o "$APP/Contents/MacOS/PoolBar"
 fi
 
