@@ -2349,7 +2349,8 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             return "PoolBar — Click to auto-detect local tools or connect servers"
         }
         let minimums = accounts.compactMap { remaining($0) }
-        let avgText = minimums.isEmpty ? "" : " · Avg \(Int((minimums.reduce(0, +) / Double(minimums.count)).rounded()))%"
+        let average: Double = minimums.isEmpty ? 0 : minimums.reduce(0, +) / Double(minimums.count)
+        let avgText = minimums.isEmpty ? "" : " · Avg \(Int(average.rounded()))%"
         var lines = ["PoolBar\(avgText) · \(accounts.count) active account(s)"]
         for inc in store.providerIncidents.values.sorted(by: { $0.provider.displayName < $1.provider.displayName }) {
             lines.append("⚠ \(inc.provider.displayName): \(inc.description)")

@@ -1067,11 +1067,14 @@ struct AccountQuota: Equatable, Codable {
             }
             return nil
         }()
-        let rawPlan = parseClaudeProfilePlan(claudeProfile)
-            ?? (json["plan_type"] ?? json["planType"] ?? json["copilot_plan"]
-                ?? dataObj?["level"] ?? dataObj?["plan"] ?? dataObj?["tier"]
-                ?? subscription?["plan"] ?? subscription?["tierName"] ?? subscription?["tier_name"]) as? String
-            ?? inferredPlan
+        // Split up: a single long `??` chain over `Any?` times out the type checker on older Swift.
+        let planCandidates: [Any?] = [
+            json["plan_type"], json["planType"], json["copilot_plan"],
+            dataObj?["level"], dataObj?["plan"], dataObj?["tier"],
+            subscription?["plan"], subscription?["tierName"], subscription?["tier_name"],
+        ]
+        let firstPlanValue: Any? = planCandidates.lazy.compactMap { $0 }.first
+        let rawPlan: String? = parseClaudeProfilePlan(claudeProfile) ?? (firstPlanValue as? String) ?? inferredPlan
         plan = formatPlanName(rawPlan)
         let credits = json["credits"] as? [String: Any]
         if let spendLimit, (spendLimit["unit"] as? String ?? "credit") == "credit",
@@ -1125,9 +1128,9 @@ struct AccountQuota: Equatable, Codable {
         resetOptions = parsedClaudeResets + (parsedCodexReset.map { [$0] } ?? [])
 
         let reset = (json["rate_limit_reset_credits"] ?? json["rateLimitResetCredits"]) as? [String: Any]
-        let codexCount = parsedCodexReset?.remainingCount
-            ?? (reset?["applicable_available_count"] ?? reset?["applicableAvailableCount"]
-                ?? reset?["available_count"] ?? reset?["availableCount"]).flatMap(quotaInt)
+        let resetCountValue: Any? = ["applicable_available_count", "applicableAvailableCount", "available_count", "availableCount"]
+            .lazy.compactMap { reset?[$0] }.first
+        let codexCount = parsedCodexReset?.remainingCount ?? resetCountValue.flatMap(quotaInt)
         let claudeCount = parsedClaudeResets.isEmpty ? nil : parsedClaudeResets.reduce(0) { $0 + $1.remainingCount }
         resetCredits = claudeCount ?? codexCount
 
