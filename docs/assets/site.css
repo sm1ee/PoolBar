@@ -60,5 +60,7 @@ footer nav{display:flex;gap:20px}
 footer nav a{color:var(--muted);text-decoration:none}footer nav a:hover{color:var(--text)}
 @media (max-width:860px){.hero .wrap,.twocol{grid-template-columns:1fr}.hero-shot img{max-height:520px}.grid3{grid-template-columns:1fr 1fr}.site-header nav a:not(.lang-link){display:none}}
 @media (max-width:560px){.grid3{grid-template-columns:1fr}.hero{padding-top:44px}td:first-child{white-space:normal}}
+/* Phones stack each table row: name and status on one line, the description below. The ARIA roles in the HTML keep the table semantics that a display change can drop. */
+@media (max-width:560px){table,tbody{display:block}thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}tbody tr{display:grid;grid-template-columns:1fr auto;gap:8px 12px;padding:16px;border-bottom:1px solid var(--line)}tbody tr:last-child{border-bottom:0}td{padding:0;border:0}td:nth-child(2){grid-row:2;grid-column:1/-1}}
 html[lang=ko] body{word-break:keep-all;overflow-wrap:break-word}
 @media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
