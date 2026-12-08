@@ -10,9 +10,12 @@ enum SourceError: LocalizedError {
     case server(Int, String)
     case invalidResponse(String)
     case localNetworkBlocked(String)
+    case signingIn(String)
 
     var errorDescription: String? {
         switch self {
+        case .signingIn(let name):
+            return "\(name): signing in… the server is slow to accept the login."
         case .invalidURL: return "Invalid server URL."
         case .loginRequired(let name): return "\(name): password required (click Edit)."
         case .authFailed(let detail): return detail
@@ -84,6 +87,28 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
     private var claudeProfileCache: [String: [String: Any]] = [:]
     private var claudeLivePlan: [String: String] = [:]
     private static let claudeProfileTTL: TimeInterval = 600
+    // The usage-statistics RPCs (get_usage_analysis / get_usage_overview) can take 5-15 s on the
+    // server. They run in the background and are served from this cache so they never hold up the
+    // account list and quotas.
+    private var usageStats: (key: String, at: Date, upstream: [String: Any]?, overview: [String: Any]?)?
+    private var usageStatsInFlight = false
+    private var usageStatsHandler: (@Sendable () -> Void)?
+    private let cookieStorage: HTTPCookieStorage?
+    private var loginTask: Task<String?, Error>?
+    /// EasyCLIProxyAPI's /api/auth/login can take 40 s or more. Logins run in the background with a
+    /// generous timeout, a refresh waits only briefly for one, and the session cookie is kept across
+    /// app launches so a restart does not have to log in again.
+    private static let loginTimeout: TimeInterval = 120
+    private static let loginWaitBudget: TimeInterval = 4
+    private var usageStatsFailedAt: Date?
+    private static let usageStatsTTL: TimeInterval = 300
+    private static let usageStatsRetryAfterFailure: TimeInterval = 120
+    private static let usageStatsTimeout: TimeInterval = 90
+    private static let usageStatsWaitBudget: TimeInterval = 1.5
+    // get_core_models only feeds the "N models" status text but can take 5-15 s, so it is cached too.
+    private var modelCount: (at: Date, count: Int?)?
+    private var modelCountInFlight = false
+    private static let modelCountTTL: TimeInterval = 600
 
     init(config: PoolServerSourceConfig) throws {
         guard let normalized = normalizeServerURL(config.baseURL), let url = URL(string: normalized) else {
@@ -93,13 +118,49 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         self.baseURL = url
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 75
+        cfg.timeoutIntervalForResource = 130
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieAcceptPolicy = .always
         cfg.httpShouldSetCookies = true
         cfg.httpMaximumConnectionsPerHost = 6
+        self.cookieStorage = cfg.httpCookieStorage
+        for cookie in Self.loadSessionCookies(for: config.id) { cfg.httpCookieStorage?.setCookie(cookie) }
         self.session = URLSession(configuration: cfg)
+    }
+
+    static func sessionCookieKey(for sourceID: String) -> String { "server.cpa.session.\(sourceID)" }
+
+    private static func loadSessionCookies(for sourceID: String) -> [HTTPCookie] {
+        guard let raw = PoolBarKeychain.read(account: sessionCookieKey(for: sourceID)),
+              let items = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [[String: Any]] else { return [] }
+        let now = Date()
+        return items.compactMap { item in
+            guard let name = item["name"] as? String, let value = item["value"] as? String,
+                  let domain = item["domain"] as? String else { return nil }
+            var props: [HTTPCookiePropertyKey: Any] = [.name: name, .value: value, .domain: domain,
+                                                       .path: item["path"] as? String ?? "/"]
+            if let exp = item["expires"] as? Double {
+                let date = Date(timeIntervalSince1970: exp)
+                if date <= now { return nil }
+                props[.expires] = date
+            }
+            if item["secure"] as? Bool == true { props[.secure] = "TRUE" }
+            return HTTPCookie(properties: props)
+        }
+    }
+
+    private func persistSessionCookies() {
+        let cookies = cookieStorage?.cookies(for: baseURL) ?? []
+        guard !cookies.isEmpty else { return }
+        let items: [[String: Any]] = cookies.map { c in
+            var item: [String: Any] = ["name": c.name, "value": c.value, "domain": c.domain, "path": c.path, "secure": c.isSecure]
+            if let exp = c.expiresDate { item["expires"] = exp.timeIntervalSince1970 }
+            return item
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: items), let text = String(data: data, encoding: .utf8) {
+            PoolBarKeychain.save(text, account: Self.sessionCookieKey(for: config.id))
+        }
     }
 
     static func passwordKey(for sourceID: String) -> String { "server.cpa.password.\(sourceID)" }
@@ -113,6 +174,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             cachedConnection = nil
             authEpoch &+= 1
         }
+        PoolBarKeychain.delete(account: Self.sessionCookieKey(for: config.id))
     }
 
     func testConnection(password: String? = nil) async throws -> ServerConnectionTestResult {
@@ -135,6 +197,34 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             let cached = lock.withLock { (authenticated, cachedVersion) }
             if cached.0 { return cached.1 }
         }
+        // Explicit logins (Settings › Test, password changes) wait for the result.
+        if password != nil || forceLogin {
+            return try await performLogin(password: password, forceLogin: forceLogin)
+        }
+        // Refreshes start (or join) one background login and give it a short head start.
+        let task: Task<String?, Error> = lock.withLock {
+            if let running = loginTask { return running }
+            let created = Task { [weak self] () -> String? in
+                guard let self else { return nil }
+                defer { self.lock.withLock { self.loginTask = nil } }
+                let version = try await self.performLogin(password: nil, forceLogin: false)
+                self.lock.withLock { self.usageStatsHandler }?()
+                return version
+            }
+            loginTask = created
+            return created
+        }
+        let deadline = Date().addingTimeInterval(Self.loginWaitBudget)
+        while Date() < deadline, lock.withLock({ loginTask != nil && !authenticated }) {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        let state = lock.withLock { (authenticated, cachedVersion, loginTask != nil) }
+        if state.0 { return state.1 }
+        if state.2 { throw SourceError.signingIn(config.name) }
+        return try await task.value
+    }
+
+    private func performLogin(password: String?, forceLogin: Bool) async throws -> String? {
         let status = try await send(path: "/api/auth/status", method: "GET")
         guard let auth = status as? [String: Any] else { throw SourceError.invalidResponse("Invalid auth status") }
         let version = auth["version"] as? String
@@ -144,12 +234,13 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         }
         let pw = password ?? PoolBarKeychain.read(account: Self.passwordKey(for: config.id))
         guard let pw, !pw.isEmpty else { throw SourceError.loginRequired(config.name) }
-        let resp = try await send(path: "/api/auth/login", method: "POST", body: ["password": pw, "remember": true])
+        let resp = try await send(path: "/api/auth/login", method: "POST", body: ["password": pw, "remember": true], timeout: Self.loginTimeout)
         guard (resp as? [String: Any])?["ok"] as? Bool == true else {
             let errMsg = ((resp as? [String: Any])?["error"] as? String) ?? "Invalid password"
             throw SourceError.authFailed(errMsg)
         }
         lock.withLock { authenticated = true; authEpoch &+= 1; cachedVersion = version }
+        persistSessionCookies()
         return version
     }
 
@@ -169,10 +260,10 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         let end = Date()
         let args: [String: Any] = ["targetRevision": target.revision, "query": period.easyCPAQuery(ending: end)]
 
-        async let overviewTask = try? rpcObject("get_usage_overview", args: args)
-        async let upstreamTask = try? rpcObject("get_usage_analysis", args: args)
+        let statsKey = "\(target.revision)|\(period.rawValue)"
+        startUsageStatsRefreshIfNeeded(key: statsKey, args: args)
         async let credTask = management("/credentials", revision: managementRevision)
-        async let modelsTask = try? rpc("get_core_models", args: managementRevision.map { ["targetRevision": $0] } ?? [:])
+        startModelCountRefreshIfNeeded(revision: managementRevision)
         async let coreTask = try? rpcObject("get_core_status")
 
         let credResp = try await credTask
@@ -183,15 +274,6 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             return name.hasSuffix(".json") && (source.isEmpty || source == "file")
                 && file["runtime_only"] as? Bool != true && file["runtimeOnly"] as? Bool != true
                 && !kinds.contains { $0.lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "") == "apikey" }
-        }
-
-        var usageByAuth: [String: AccountUsage] = [:]
-        if let categories = await upstreamTask?["upstreams"] as? [[String: Any]] {
-            for cat in categories {
-                guard let key = cat["key"] as? String, key.hasPrefix("auth:"),
-                      let usage = AccountUsage(json: cat) else { continue }
-                usageByAuth[String(key.dropFirst(5))] = usage
-            }
         }
 
         let accounts: [PoolAccount] = files.enumerated().map { idx, file in
@@ -205,13 +287,6 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             let knownPlan = acct.authIndex.flatMap { idx in lock.withLock { claudeLivePlan[idx] } } ?? acct.plan
             if let embedded = parseEasyCPAEmbeddedQuota(from: file, plan: knownPlan) {
                 embeddedQuotas[acct.id] = embedded
-            }
-        }
-
-        var usageByAccountID: [String: AccountUsage] = [:]
-        for acct in accounts {
-            if let authIndex = acct.authIndex, let u = usageByAuth[authIndex] {
-                usageByAccountID[acct.id] = u
             }
         }
 
@@ -279,12 +354,30 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         }
         let liveQuotasFetched = !includeQuotas || liveAttempted == 0 || liveSucceeded > 0
 
-        let overview = (await overviewTask).flatMap(Self.parseOverview)
+        // With no numbers cached for this period yet, give the statistics fetch a short chance to land.
+        let statsDeadline = Date().addingTimeInterval(Self.usageStatsWaitBudget)
+        while Date() < statsDeadline, lock.withLock({ usageStatsInFlight && usageStats?.key != statsKey }) {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        let stats = lock.withLock { usageStats?.key == statsKey ? usageStats : nil }
+        var usageByAuth: [String: AccountUsage] = [:]
+        if let categories = stats?.upstream?["upstreams"] as? [[String: Any]] {
+            for cat in categories {
+                guard let key = cat["key"] as? String, key.hasPrefix("auth:"),
+                      let usage = AccountUsage(json: cat) else { continue }
+                usageByAuth[String(key.dropFirst(5))] = usage
+            }
+        }
+        var usageByAccountID: [String: AccountUsage] = [:]
+        for acct in accounts {
+            if let authIndex = acct.authIndex, let u = usageByAuth[authIndex] {
+                usageByAccountID[acct.id] = u
+            }
+        }
+        let overview = stats?.overview.flatMap(Self.parseOverview)
         let coreResp = await coreTask
         let running = target.remote || coreResp?["running"] as? Bool == true
-        let modelResp = await modelsTask
-        let modelCount: Int? = (modelResp as? [Any])?.count
-            ?? ((modelResp as? [String: Any]).flatMap { ($0["models"] ?? $0["data"]) as? [Any] })?.count
+        let modelCount: Int? = lock.withLock { self.modelCount?.count }
         let statusParts = [
             version.map { "EasyCLIProxyAPI v\($0)" },
             running ? "Running" : "Stopped",
@@ -302,6 +395,61 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             serverVersion: version,
             statusSummary: statusParts.joined(separator: " · ")
         )
+    }
+
+    /// Called when a background statistics fetch lands for a key that had no cached numbers yet
+    /// (first load or a new usage period), so the owner can redraw without waiting for its timer.
+    func setUsageStatsUpdatedHandler(_ handler: @escaping @Sendable () -> Void) {
+        lock.withLock { usageStatsHandler = handler }
+    }
+
+    private func startUsageStatsRefreshIfNeeded(key: String, args: [String: Any]) {
+        let shouldStart: Bool = lock.withLock {
+            if usageStatsInFlight { return false }
+            if let cached = usageStats, cached.key == key, Date().timeIntervalSince(cached.at) < Self.usageStatsTTL { return false }
+            if let failed = usageStatsFailedAt, Date().timeIntervalSince(failed) < Self.usageStatsRetryAfterFailure { return false }
+            usageStatsInFlight = true
+            return true
+        }
+        guard shouldStart else { return }
+        nonisolated(unsafe) let requestArgs = args
+        Task { [weak self] in
+            guard let self else { return }
+            async let upstream = try? self.rpcObject("get_usage_analysis", args: requestArgs, timeout: Self.usageStatsTimeout)
+            async let overview = try? self.rpcObject("get_usage_overview", args: requestArgs, timeout: Self.usageStatsTimeout)
+            let (u, o) = await (upstream, overview)
+            let handler: (@Sendable () -> Void)? = self.lock.withLock {
+                defer { self.usageStatsInFlight = false }
+                guard u != nil || o != nil else { self.usageStatsFailedAt = Date(); return nil }
+                self.usageStatsFailedAt = nil
+                let previous = self.usageStats?.key == key ? self.usageStats : nil
+                self.usageStats = (key, Date(), u ?? previous?.upstream, o ?? previous?.overview)
+                return previous == nil ? self.usageStatsHandler : nil
+            }
+            handler?()
+        }
+    }
+
+    private func startModelCountRefreshIfNeeded(revision: Int?) {
+        let shouldStart: Bool = lock.withLock {
+            if modelCountInFlight { return false }
+            if let cached = modelCount, Date().timeIntervalSince(cached.at) < Self.modelCountTTL { return false }
+            modelCountInFlight = true
+            return true
+        }
+        guard shouldStart else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            let resp = try? await self.rpc("get_core_models", args: revision.map { ["targetRevision": $0] } ?? [:], timeout: 60)
+            let count: Int? = (resp as? [Any])?.count
+                ?? ((resp as? [String: Any]).flatMap { ($0["models"] ?? $0["data"]) as? [Any] })?.count
+            self.lock.withLock {
+                self.modelCountInFlight = false
+                // On failure keep the old count and try again in about two minutes.
+                self.modelCount = resp != nil ? (Date(), count)
+                    : (Date().addingTimeInterval(-(Self.modelCountTTL - 120)), self.modelCount?.count)
+            }
+        }
     }
 
     func fetchQuota(for account: PoolAccount, revision: Int? = nil) async throws -> AccountQuota? {

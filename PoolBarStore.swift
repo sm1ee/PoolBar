@@ -187,6 +187,7 @@ final class PoolBarStore: ObservableObject {
     private var cachedLocalOverview: UsageOverview?
     private var refreshTask: Task<Void, Never>?
     private var pendingRefreshForceQuotas: Bool?
+    private var retriedLaunchLocalNetwork = false
     private var localUsageScanTask: Task<Void, Never>?
     private var statusMonitorTask: Task<Void, Never>?
 
@@ -867,6 +868,12 @@ final class PoolBarStore: ObservableObject {
                         ok: false, summary: server.name, error: "2FA TOTP code required"
                     )
                 case .failure(let server, let msg, let localNetworkBlocked):
+                    if localNetworkBlocked && !retriedLaunchLocalNetwork {
+                        // The first LAN request after launch can be refused while macOS evaluates the
+                        // Local Network grant; retry shortly instead of showing an error for 30 s.
+                        retriedLaunchLocalNetwork = true
+                        Task { try? await Task.sleep(for: .seconds(2)); await self.refresh(forceQuotas: true) }
+                    }
                     if localNetworkBlocked { let urls = serverSources.map(\.baseURL); DispatchQueue.main.async { triggerLocalNetworkPermissionPrompt(servers: urls) } }
                     let existing = accounts.filter { $0.sourceID == server.id }
                     mergedAccounts.append(contentsOf: existing)
@@ -1259,6 +1266,9 @@ final class PoolBarStore: ObservableObject {
     private func cpaClient(for config: PoolServerSourceConfig) throws -> EasyCLIProxyAPIClient {
         if let existing = cpaClients[config.id] { return existing }
         let created = try EasyCLIProxyAPIClient(config: config)
+        created.setUsageStatsUpdatedHandler { [weak self] in
+            Task { @MainActor in await self?.refresh(forceQuotas: false) }
+        }
         cpaClients[config.id] = created
         return created
     }
