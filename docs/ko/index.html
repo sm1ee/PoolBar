@@ -18,7 +18,7 @@
 <link rel="alternate" hreflang="ko" href="https://smlee.io/PoolBar/ko/">
 <link rel="alternate" hreflang="x-default" href="https://smlee.io/PoolBar/">
 <link rel="icon" href="../assets/icon.png" type="image/png">
-<link rel="stylesheet" href="../assets/site.css?v=1">
+<link rel="stylesheet" href="../assets/site.css?v=2">
 </head>
 <body>
 <a class="skip-link" href="#main">본문으로 건너뛰기</a>
@@ -30,7 +30,7 @@
 <div class="hero"><div class="wrap">
 <div>
 <span class="eyebrow">네이티브 macOS 메뉴 막대 앱</span>
-<h1>모든 AI 사용량을<br><span class="accent">한눈에.</span></h1>
+<h1>모든 AI 사용량을<br><span class="accent">한눈에</span></h1>
 <p class="lead">PoolBar는 Claude, Codex, OpenCode, Devin 등의 5시간·주간 한도, 리셋권, 페이스, 로컬 지출, 서비스 장애를 내 로그인과 내 풀링 서버에서 직접 읽어 보여줍니다.</p>
 <div class="cta"><a class="btn" data-dmg href="https://github.com/sm1ee/PoolBar/releases/latest">macOS용 다운로드</a><span class="note"><span data-version>최신 릴리스</span> · 유니버설(Apple 실리콘 + Intel) · macOS 13 이상</span></div>
 <div class="brew"><small>또는 Homebrew로 설치</small><div class="code"><code id="brew">brew install --cask sm1ee/tap/poolbar</code><button class="copy" type="button" data-copy="#brew" data-done="복사됨">복사</button></div></div>
@@ -46,30 +46,30 @@
 <section id="providers"><div class="wrap">
 <h2>13개 프로바이더 내장</h2><p class="sub">직접 로그인하거나, 로컬 CLI에서 가져오거나, 풀링 서버를 통해 사용량을 읽습니다.</p>
 <div class="figure"><img src="../assets/providers-grid.png" alt="PoolBar가 지원하는 13개 프로바이더" width="696" height="190" loading="lazy"></div>
-<ul class="chips"><li>Claude</li><li>Codex / ChatGPT</li><li>OpenCode Go</li><li>Devin</li><li>GitHub Copilot</li><li>Antigravity &amp; Gemini</li><li>Grok</li><li>Kimi</li><li>Qwen</li><li>Z.ai / GLM</li><li>OpenRouter</li><li>DeepSeek</li></ul>
-<p class="note">프로바이더별 로그인 방식, 가져오는 파일, 추적하는 한도는 <a href="https://github.com/sm1ee/PoolBar/blob/main/docs/readme/README.ko.md">README</a>.</p>
-<div class="twocol" style="margin-top:44px">
-<div><h2 style="font-size:26px">메뉴 막대를 내 방식대로</h2><p class="sub" style="margin:0">최소 스트립부터 계정별 분할 막대까지 5가지 표시 방식과 프리셋, 프로바이더 클릭 이동, 여유 있는 계정을 숨기는 주의 필터를 지원합니다.</p></div>
+<ul class="chips"><li>Claude</li><li>Codex / ChatGPT</li><li>OpenCode Go</li><li>Devin</li><li>GitHub Copilot</li><li>Antigravity</li><li>Gemini</li><li>Grok</li><li>Kimi</li><li>Qwen</li><li>Z.ai / GLM</li><li>OpenRouter</li><li>DeepSeek</li></ul>
+<p class="note">프로바이더별 로그인 방식, 가져오는 파일, 추적하는 한도는 <a href="https://github.com/sm1ee/PoolBar/blob/main/docs/readme/README.ko.md">README</a>에 정리되어 있습니다.</p>
+<div class="twocol">
+<div><h3>메뉴 막대를 내 방식대로</h3><p class="sub">최소 스트립부터 계정별 분할 막대까지 5가지 표시 방식과 프리셋, 프로바이더 클릭 이동, 여유 있는 계정을 숨기는 주의 필터를 지원합니다.</p></div>
 <div class="figure"><img src="../assets/menubar-styles.png" alt="PoolBar 메뉴 막대 표시 모드" width="560" height="210" loading="lazy"></div>
 </div>
 </div></section>
 
 <section id="servers"><div class="wrap">
 <h2>직접 계정 + 풀링 서버</h2><p class="sub">URL만 붙여 넣으면 서버 종류, 버전, 인증 방식을 자동으로 감지합니다.</p>
-<table><thead><tr><th>소스</th><th>제공 기능</th><th>상태</th></tr></thead><tbody><tr><td>Direct</td><td>프로바이더별 브라우저 OAuth, 디바이스 플로우, API 키 로그인과 로컬 CLI 자동 가져오기.</td><td><span class="tag ok">안정</span></td></tr><tr><td>CLIProxyAPI</td><td>프로바이더 통합 사용량, 우선순위·라우팅 제어, 계정별 쿨다운 해제, 리셋권.</td><td><span class="tag ok">안정</span></td></tr><tr><td>codex-lb</td><td>Admin·Guest·2FA TOTP 로그인, Burn first / Preserve 라우팅, 워밍업 전환, 리셋권.</td><td><span class="tag ok">안정</span></td></tr><tr><td>Sub2API</td><td>관리자 API로 계정 상태, 쿨다운 해제, 일시정지/재개, Claude 5h·Weekly 한도.</td><td><span class="tag exp">실험적 · 실서버 미검증</span></td></tr></tbody></table>
-<div class="figure"><img src="../assets/settings-sources.png" alt="PoolBar 설정의 소스 탭" width="580" height="550" loading="lazy" style="max-width:min(100%,580px)"></div>
+<div class="table-wrap"><table><thead><tr><th>소스</th><th>제공 기능</th><th>상태</th></tr></thead><tbody><tr><td>Direct</td><td>프로바이더별 브라우저 OAuth, 디바이스 플로우, API 키 로그인과 로컬 CLI 자동 가져오기.</td><td><span class="tag ok">안정</span></td></tr><tr><td>CLIProxyAPI</td><td>프로바이더 통합 사용량, 우선순위·라우팅 제어, 계정별 쿨다운 해제, 리셋권.</td><td><span class="tag ok">안정</span></td></tr><tr><td>codex-lb</td><td>Admin·Guest·2FA TOTP 로그인, Burn first / Preserve 라우팅, 워밍업 전환, 리셋권.</td><td><span class="tag ok">안정</span></td></tr><tr><td>Sub2API</td><td>관리자 API로 계정 상태, 쿨다운 해제, 일시정지/재개, Claude 5h·Weekly 한도. 실서버에서는 아직 검증하지 않았습니다.</td><td><span class="tag exp">실험적</span></td></tr></tbody></table></div>
+<div class="figure"><img src="../assets/settings-sources.png" alt="PoolBar 설정의 소스 탭" width="580" height="550" loading="lazy"></div>
 </div></section>
 
 <section id="install"><div class="wrap">
 <h2>설치</h2>
-<div class="code" style="max-width:520px;margin:18px 0"><code id="brew2">brew install --cask sm1ee/tap/poolbar</code><button class="copy" type="button" data-copy="#brew2" data-done="복사됨">복사</button></div>
-<p class="sub" style="margin-bottom:0">또는 GitHub Releases에서 DMG를 받아 열고 PoolBar를 응용 프로그램으로 끌어다 놓으세요. 앱 안에서 GitHub Releases로 업데이트를 확인합니다. <a data-dmg href="https://github.com/sm1ee/PoolBar/releases/latest">macOS용 다운로드</a></p>
+<div class="code"><code id="brew2">brew install --cask sm1ee/tap/poolbar</code><button class="copy" type="button" data-copy="#brew2" data-done="복사됨">복사</button></div>
+<p class="sub">또는 GitHub Releases에서 DMG를 받아 열고 PoolBar를 응용 프로그램으로 끌어다 놓으세요. 앱 안에서 GitHub Releases로 업데이트를 확인합니다. <a data-dmg href="https://github.com/sm1ee/PoolBar/releases/latest">macOS용 다운로드</a></p>
 <div class="warn">PoolBar는 ad-hoc 서명이며 공증되지 않았습니다. 첫 실행이 막히면 시스템 설정 › 개인정보 보호 및 보안에서 &quot;그래도 열기&quot;를 선택하세요. 로컬 네트워크의 서버를 읽으려면 개인정보 보호 및 보안 › 로컬 네트워크에서 PoolBar를 허용해야 합니다.</div>
 </div></section>
 
 <section id="privacy"><div class="wrap">
 <h2>개인정보를 지키는 설계</h2>
-<div class="grid3" style="margin-top:26px"><div class="card"><h3>로컬 자격 증명</h3><p>토큰과 대시보드 비밀번호는 Application Support 아래 사용자 전용 파일(0600)에만 저장됩니다. 업데이트 후 키체인 팝업도 없습니다.</p></div><div class="card"><h3>읽기 전용 가져오기</h3><p>다른 CLI에서 가져온 로그인은 원본 파일에서 다시 읽습니다. 그 CLI 몰래 리프레시 토큰을 갱신하지 않습니다.</p></div><div class="card"><h3>직접 연결만</h3><p>요청은 설정한 프로바이더, 상태 페이지, 서버와 업데이트 확인용 GitHub Releases로만 나갑니다.</p></div></div>
+<div class="grid3"><div class="card"><h3>로컬 자격 증명</h3><p>토큰과 대시보드 비밀번호는 Application Support 아래 사용자 전용 파일(0600)에만 저장됩니다. 업데이트 후 키체인 팝업도 없습니다.</p></div><div class="card"><h3>읽기 전용 가져오기</h3><p>다른 CLI에서 가져온 로그인은 원본 파일에서 다시 읽습니다. 그 CLI 몰래 리프레시 토큰을 갱신하지 않습니다.</p></div><div class="card"><h3>직접 연결만</h3><p>요청은 설정한 프로바이더, 상태 페이지, 서버와 업데이트 확인용 GitHub Releases로만 나갑니다.</p></div></div>
 </div></section>
 </main>
 <footer><div class="wrap"><span>sm1ee 제작. Anthropic, OpenAI 및 나열된 어떤 프로바이더와도 제휴 관계가 없습니다.</span>

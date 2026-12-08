@@ -18,7 +18,7 @@
 <link rel="alternate" hreflang="ko" href="https://smlee.io/PoolBar/ko/">
 <link rel="alternate" hreflang="x-default" href="https://smlee.io/PoolBar/">
 <link rel="icon" href="assets/icon.png" type="image/png">
-<link rel="stylesheet" href="assets/site.css?v=1">
+<link rel="stylesheet" href="assets/site.css?v=2">
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -30,8 +30,8 @@
 <div class="hero"><div class="wrap">
 <div>
 <span class="eyebrow">Native macOS menu bar app</span>
-<h1>Every AI quota,<br><span class="accent">one glance away.</span></h1>
-<p class="lead">PoolBar tracks 5-hour and weekly limits, reset credits, pace, local spend and provider outages for Claude, Codex, OpenCode, Devin and more, from your own logins and your own pooled servers.</p>
+<h1>Every AI quota,<br><span class="accent">one glance away</span></h1>
+<p class="lead">PoolBar tracks 5-hour and weekly limits, reset credits, pace, local spend and provider outages for Claude, Codex, OpenCode, Devin and more, from your own logins and your own pooled servers</p>
 <div class="cta"><a class="btn" data-dmg href="https://github.com/sm1ee/PoolBar/releases/latest">Download for macOS</a><span class="note"><span data-version>Latest release</span> · Universal (Apple silicon + Intel) · macOS 13+</span></div>
 <div class="brew"><small>or install with Homebrew</small><div class="code"><code id="brew">brew install --cask sm1ee/tap/poolbar</code><button class="copy" type="button" data-copy="#brew" data-done="Copied">Copy</button></div></div>
 </div>
@@ -39,37 +39,37 @@
 </div></div>
 
 <section id="features"><div class="wrap">
-<h2>What it does</h2><p class="sub">Built for people who juggle several AI subscriptions and want to know which one has room, right now.</p>
+<h2>What it does</h2><p class="sub">Built for people who juggle several AI subscriptions and want to know which one has room, right now</p>
 <div class="grid3"><div class="card"><h3>Quota at a glance</h3><p>5h, Weekly, Fable / Mythos, Monthly and credit balances per account, with pace markers and bottleneck tags in the menu bar itself.</p></div><div class="card"><h3>Zero-typing setup</h3><p>Auto-detect imports your existing logins from Codex CLI, Claude Code, OMP, Hermes, Pi, OpenCode, Devin CLI, Copilot, Gemini and more.</p></div><div class="card"><h3>Pooled servers</h3><p>Connect CLIProxyAPI or codex-lb (and an experimental Sub2API source) next to your direct accounts, with automatic de-duplication.</p></div><div class="card"><h3>Reset credits</h3><p>See how long a banked reset credit has left before it expires, redeem it from the card, and get a macOS notification before it is wasted.</p></div><div class="card"><h3>Spend and outages</h3><p>An incremental local scanner estimates token spend per CLI, and a live monitor surfaces status-page incidents for Claude, OpenAI and GitHub.</p></div><div class="card"><h3>Controls on the card</h3><p>Pause or resume accounts, cycle routing priority, reset cooldowns, and toggle warm-up without opening a dashboard.</p></div></div>
 </div></section>
 
 <section id="providers"><div class="wrap">
-<h2>13 providers built in</h2><p class="sub">Sign in directly, import from a local CLI, or read quotas through a pooled server.</p>
+<h2>13 providers built in</h2><p class="sub">Sign in directly, import from a local CLI, or read quotas through a pooled server</p>
 <div class="figure"><img src="assets/providers-grid.png" alt="Grid of the 13 providers PoolBar supports" width="696" height="190" loading="lazy"></div>
-<ul class="chips"><li>Claude</li><li>Codex / ChatGPT</li><li>OpenCode Go</li><li>Devin</li><li>GitHub Copilot</li><li>Antigravity &amp; Gemini</li><li>Grok</li><li>Kimi</li><li>Qwen</li><li>Z.ai / GLM</li><li>OpenRouter</li><li>DeepSeek</li></ul>
-<p class="note">Provider-by-provider sign-in methods, imported files and tracked quotas are listed in the <a href="https://github.com/sm1ee/PoolBar/blob/main/README.md">README</a>.</p>
-<div class="twocol" style="margin-top:44px">
-<div><h2 style="font-size:26px">Make the menu bar yours</h2><p class="sub" style="margin:0">Five display styles and presets, from a minimal strip to per-account split bars, plus click-to-jump provider grouping and an attention filter that hides healthy accounts.</p></div>
+<ul class="chips"><li>Claude</li><li>Codex / ChatGPT</li><li>OpenCode Go</li><li>Devin</li><li>GitHub Copilot</li><li>Antigravity</li><li>Gemini</li><li>Grok</li><li>Kimi</li><li>Qwen</li><li>Z.ai / GLM</li><li>OpenRouter</li><li>DeepSeek</li></ul>
+<p class="note">Provider-by-provider sign-in methods, imported files and tracked quotas are listed in the <a href="https://github.com/sm1ee/PoolBar/blob/main/README.md">README</a></p>
+<div class="twocol">
+<div><h3>Make the menu bar yours</h3><p class="sub">Five display styles and presets, from a minimal strip to per-account split bars, plus click-to-jump provider grouping and an attention filter that hides healthy accounts</p></div>
 <div class="figure"><img src="assets/menubar-styles.png" alt="PoolBar menu bar display modes" width="560" height="210" loading="lazy"></div>
 </div>
 </div></section>
 
 <section id="servers"><div class="wrap">
-<h2>Direct accounts plus pooled servers</h2><p class="sub">Paste a URL and PoolBar detects the server type, version and auth mode.</p>
-<table><thead><tr><th>Source</th><th>What you get</th><th>Status</th></tr></thead><tbody><tr><td>Direct</td><td>Browser OAuth, device flow or API key per provider, plus auto-import from local CLIs.</td><td><span class="tag ok">Stable</span></td></tr><tr><td>CLIProxyAPI</td><td>Pooled quotas across providers, priority and routing control, per-account cooldown reset, reset credits.</td><td><span class="tag ok">Stable</span></td></tr><tr><td>codex-lb</td><td>Admin, Guest and 2FA TOTP sign-in, Burn first / Preserve routing, warm-up toggle, reset credits.</td><td><span class="tag ok">Stable</span></td></tr><tr><td>Sub2API</td><td>Account status, cooldown reset, pause and resume, Claude 5h and Weekly windows via the admin API.</td><td><span class="tag exp">Experimental · not tested against a live server</span></td></tr></tbody></table>
-<div class="figure"><img src="assets/settings-sources.png" alt="PoolBar Settings, Sources tab" width="580" height="550" loading="lazy" style="max-width:min(100%,580px)"></div>
+<h2>Direct accounts plus pooled servers</h2><p class="sub">Paste a URL and PoolBar detects the server type, version and auth mode</p>
+<div class="table-wrap"><table><thead><tr><th>Source</th><th>What you get</th><th>Status</th></tr></thead><tbody><tr><td>Direct</td><td>Browser OAuth, device flow or API key per provider, plus auto-import from local CLIs.</td><td><span class="tag ok">Stable</span></td></tr><tr><td>CLIProxyAPI</td><td>Pooled quotas across providers, priority and routing control, per-account cooldown reset, reset credits.</td><td><span class="tag ok">Stable</span></td></tr><tr><td>codex-lb</td><td>Admin, Guest and 2FA TOTP sign-in, Burn first / Preserve routing, warm-up toggle, reset credits.</td><td><span class="tag ok">Stable</span></td></tr><tr><td>Sub2API</td><td>Account status, cooldown reset, pause and resume, Claude 5h and Weekly windows via the admin API. Not yet tested against a live server.</td><td><span class="tag exp">Experimental</span></td></tr></tbody></table></div>
+<div class="figure"><img src="assets/settings-sources.png" alt="PoolBar Settings, Sources tab" width="580" height="550" loading="lazy"></div>
 </div></section>
 
 <section id="install"><div class="wrap">
 <h2>Install</h2>
-<div class="code" style="max-width:520px;margin:18px 0"><code id="brew2">brew install --cask sm1ee/tap/poolbar</code><button class="copy" type="button" data-copy="#brew2" data-done="Copied">Copy</button></div>
-<p class="sub" style="margin-bottom:0">Or download the DMG from GitHub Releases, open it and drag PoolBar into Applications. PoolBar checks GitHub Releases for updates from inside the app. <a data-dmg href="https://github.com/sm1ee/PoolBar/releases/latest">Download for macOS</a></p>
+<div class="code"><code id="brew2">brew install --cask sm1ee/tap/poolbar</code><button class="copy" type="button" data-copy="#brew2" data-done="Copied">Copy</button></div>
+<p class="sub">Or download the DMG from GitHub Releases, open it and drag PoolBar into Applications. PoolBar checks GitHub Releases for updates from inside the app. <a data-dmg href="https://github.com/sm1ee/PoolBar/releases/latest">Download for macOS</a></p>
 <div class="warn">PoolBar is ad-hoc signed, not notarized. If macOS blocks the first launch, open System Settings › Privacy &amp; Security and choose Open Anyway. To read servers on your LAN, allow PoolBar under Privacy &amp; Security › Local Network.</div>
 </div></section>
 
 <section id="privacy"><div class="wrap">
 <h2>Private by design</h2>
-<div class="grid3" style="margin-top:26px"><div class="card"><h3>Local credentials</h3><p>Tokens and dashboard passwords stay in a user-only file (0600) under Application Support. No Keychain prompts after updates.</p></div><div class="card"><h3>Read-only imports</h3><p>Logins imported from other CLIs are re-read from their source files. PoolBar never rotates their refresh tokens behind their back.</p></div><div class="card"><h3>Direct network only</h3><p>Requests go only to the providers, status pages and servers you configure, plus GitHub Releases for update checks.</p></div></div>
+<div class="grid3"><div class="card"><h3>Local credentials</h3><p>Tokens and dashboard passwords stay in a user-only file (0600) under Application Support. No Keychain prompts after updates.</p></div><div class="card"><h3>Read-only imports</h3><p>Logins imported from other CLIs are re-read from their source files. PoolBar never rotates their refresh tokens behind their back.</p></div><div class="card"><h3>Direct network only</h3><p>Requests go only to the providers, status pages and servers you configure, plus GitHub Releases for update checks.</p></div></div>
 </div></section>
 </main>
 <footer><div class="wrap"><span>Made by sm1ee. Not affiliated with Anthropic, OpenAI or any listed provider.</span>
