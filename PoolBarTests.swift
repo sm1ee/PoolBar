@@ -142,7 +142,10 @@ struct PoolBarTests {
         assert(resetExpiryInfo(now.addingTimeInterval(55 * hour), now: now)?.text == "2d 7h left")
         assert(resetExpiryInfo(now.addingTimeInterval(20 * hour), now: now)?.urgency == .soon)
         assert(resetExpiryInfo(now.addingTimeInterval(2 * hour), now: now)?.urgency == .urgent)
-        assert(resetExpiryInfo(now.addingTimeInterval(9 * 24 * hour), now: now) == nil)
+        let farExpiry = now.addingTimeInterval(9 * 24 * hour)
+        let farFormatter = DateFormatter(); farFormatter.locale = Locale(identifier: "en_US_POSIX"); farFormatter.dateFormat = "MMM d"
+        assert(resetExpiryInfo(farExpiry, now: now)?.text == "until \(farFormatter.string(from: farExpiry))")
+        assert(resetExpiryInfo(farExpiry, now: now)?.urgency == .relaxed)
         assert(resetExpiryInfo(now.addingTimeInterval(-hour), now: now) == nil)
         assert(resetExpiryInfo(nil, now: now) == nil)
         assert(resetExpiryAlertToDeliver(left: 60 * hour, delivered: [], keyPrefix: "k") == nil)

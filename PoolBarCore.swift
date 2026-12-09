@@ -692,16 +692,28 @@ enum QuotaResetKind: Equatable, Codable {
     case codexLBCredit
 }
 
-/// Reset credits are lost when they expire unused, so the remaining time is shown next to them.
+/// Reset credits are lost when they expire unused, so their expiry is shown next to them:
+/// the time left within a week, the date beyond that.
 enum ResetExpiryUrgency: Equatable { case relaxed, soon, urgent }
+
+private let resetExpiryDateFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.dateFormat = "MMM d"
+    return formatter
+}()
 
 func resetExpiryInfo(_ expiresAt: Date?, now: Date = Date()) -> (text: String, urgency: ResetExpiryUrgency)? {
     guard let expiresAt else { return nil }
     let left = expiresAt.timeIntervalSince(now)
-    guard left > 0, left <= 7 * 86_400 else { return nil }
+    guard left > 0 else { return nil }
+    if left > 7 * 86_400 { return ("until \(resetExpiryDateFormatter.string(from: expiresAt))", .relaxed) }
     let urgency: ResetExpiryUrgency = left <= 6 * 3600 ? .urgent : left <= 48 * 3600 ? .soon : .relaxed
     return ("\(shortDuration(left)) left", urgency)
 }
+
+/// codex-lb reports reset-credit expiry only while its "Reset-credit polling" background job is on.
+let codexLBUnknownExpiryHint = "codex-lb did not report when these credits expire. Turn on Reset-credit polling in codex-lb Settings › Background jobs to show it."
 
 /// Notification tiers (seconds before expiry), widest first.
 let resetExpiryAlertTiers: [(seconds: TimeInterval, tag: String)] = [(172_800, "48h"), (43_200, "12h"), (10_800, "3h")]

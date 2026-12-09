@@ -539,6 +539,8 @@ private final class ResetCreditButton: NSButton {
                 : expiry.urgency == .urgent ? VisualStyle.red
                 : expiry.urgency == .soon ? NSColor.systemOrange : VisualStyle.textMuted
             title.append(NSAttributedString(string: " · \(expiry.text)", attributes: [.font: font, .foregroundColor: tone]))
+        } else if !busy, option.expiresAt == nil, case .codexLBCredit = option.kind {
+            title.append(NSAttributedString(string: " · expiry unknown", attributes: [.font: font, .foregroundColor: VisualStyle.textMuted]))
         }
         attributedTitle = title
         heightAnchor.constraint(equalToConstant: 18).isActive = true
@@ -1270,8 +1272,9 @@ private final class PoolAccountCardView: NSView {
                 )
                 var tips = [option.shortTitle, option.detailText]
                 if let exp = option.expiresAt {
-                    let df = DateFormatter(); df.dateFormat = "MMM d"
-                    tips.append("Expires \(df.string(from: exp))")
+                    tips.append("Expires \(DateFormatter.localizedString(from: exp, dateStyle: .medium, timeStyle: .short))")
+                } else if case .codexLBCredit = option.kind {
+                    tips.append(codexLBUnknownExpiryHint)
                 }
                 if let requestInfo { tips.append(requestInfo) }
                 btn.toolTip = tips.joined(separator: " · ")
