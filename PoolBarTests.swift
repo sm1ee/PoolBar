@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 @main
 struct PoolBarTests {
@@ -741,7 +742,10 @@ struct PoolBarTests {
             let bundled = root.appendingPathComponent("bundle/poolbar", isDirectory: true)
             try fm.createDirectory(at: bundled, withIntermediateDirectories: true)
             try fm.createDirectory(at: home.appendingPathComponent(".claude"), withIntermediateDirectories: true)
-            let skillText = "---\nname: poolbar\ndescription: test\n---\n\n# PoolBar\n"
+            func skill(_ version: Int, _ body: String = "# PoolBar\n") -> String {
+                "---\nname: poolbar\ndescription: test\nmetadata:\n  author: PoolBar\n  version: \"\(version)\"\n---\n\n\(body)"
+            }
+            let skillText = skill(1)
             try skillText.write(to: bundled.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
 
             let claude = AgentSkillInstaller.target(id: "claude")!
@@ -766,12 +770,59 @@ struct PoolBarTests {
             assert(report.targets.first { $0.id == "claude-code" }?.state == .installed)
             assert(report.targets.first { $0.id == "hermes" }?.state == .notInstalled)
 
-            // A newer bundled skill marks every install outdated; reinstalling refreshes it in place.
-            try (skillText + "More.\n").write(to: bundled.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
-            assert(AgentSkillInstaller.report(home: home, bundled: bundled).universal == .outdated)
-            assert(AgentSkillInstaller.report(home: home, bundled: bundled).targets.first { $0.id == "claude-code" }?.state == .outdated)
+            // Same version with different text (local edits) is not an update.
+            let bundledSkill = bundled.appendingPathComponent("SKILL.md")
+            try skill(1, "Edited locally.\n").write(to: canonical.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+            assert(AgentSkillInstaller.report(home: home, bundled: bundled).universal == .installed)
+            let skillCheck1 = try AgentSkillInstaller.updateInstalled(home: home, bundled: bundled).isEmpty
+            assert(skillCheck1)
+
+            // A higher bundled version marks the install outdated; update refreshes it and links follow.
+            try skill(2, "# PoolBar v2\n").write(to: bundledSkill, atomically: true, encoding: .utf8)
+            let outdated = AgentSkillInstaller.report(home: home, bundled: bundled)
+            assert(outdated.universal == .outdated)
+            assert(outdated.installedVersion == 1 && outdated.bundledVersion == 2)
+            assert(outdated.targets.first { $0.id == "claude-code" }?.state == .outdated)
+            let updateLines = try AgentSkillInstaller.updateInstalled(home: home, bundled: bundled)
+            assert(updateLines.count == 1)
+            let skillCheck2 = try String(contentsOf: claudeLink.appendingPathComponent("SKILL.md"), encoding: .utf8) == skill(2, "# PoolBar v2\n")
+            assert(skillCheck2)
+            assert((try? fm.destinationOfSymbolicLink(atPath: claudeLink.path)) == "../../.agents/skills/poolbar")
+            assert(AgentSkillInstaller.report(home: home, bundled: bundled).universal == .installed)
+            let skillCheck3 = try AgentSkillInstaller.updateInstalled(home: home, bundled: bundled).isEmpty
+            assert(skillCheck3)
+
+            // A newer installed skill (for example from `npx skills`) is never downgraded.
+            try skill(3, "# From GitHub\n").write(to: canonical.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+            assert(AgentSkillInstaller.report(home: home, bundled: bundled).universal == .installed)
+            let skillCheck4 = try AgentSkillInstaller.updateInstalled(home: home, bundled: bundled).isEmpty
+            assert(skillCheck4)
+            // Changing only links keeps the universal copy as it is.
+            try AgentSkillInstaller.install(targets: [claude], home: home, bundled: bundled, refreshUniversal: false)
+            let skillCheck5 = try String(contentsOf: canonical.appendingPathComponent("SKILL.md"), encoding: .utf8) == skill(3, "# From GitHub\n")
+            assert(skillCheck5)
             try AgentSkillInstaller.install(targets: [claude], home: home, bundled: bundled)
             assert(AgentSkillInstaller.report(home: home, bundled: bundled).universal == .installed)
+
+            // An agent folder holding a real (copied) older PoolBar skill is refreshed in place.
+            let goose = AgentSkillInstaller.target(id: "goose")!
+            let gooseLocation = AgentSkillInstaller.linkLocation(for: goose, home: home)
+            try fm.createDirectory(at: gooseLocation, withIntermediateDirectories: true)
+            try skill(1).write(to: gooseLocation.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+            assert(AgentSkillInstaller.report(home: home, bundled: bundled).targets.first { $0.id == "goose" }?.state == .outdated)
+            let skillCheck6 = try AgentSkillInstaller.updateInstalled(home: home, bundled: bundled).count == 1
+            assert(skillCheck6)
+            assert((try? fm.destinationOfSymbolicLink(atPath: gooseLocation.path)) == nil)
+            assert(AgentSkillInstaller.report(home: home, bundled: bundled).targets.first { $0.id == "goose" }?.state == .installed)
+            try fm.removeItem(at: gooseLocation)
+
+            // Updating never installs: an empty home stays empty.
+            let emptyHome = root.appendingPathComponent("empty-home", isDirectory: true)
+            try fm.createDirectory(at: emptyHome.appendingPathComponent(".claude"), withIntermediateDirectories: true)
+            let skillCheck7 = try AgentSkillInstaller.updateInstalled(home: emptyHome, bundled: bundled).isEmpty
+            assert(skillCheck7)
+            assert(!fm.fileExists(atPath: AgentSkillInstaller.canonicalDirectory(home: emptyHome).path))
+            assert(!fm.fileExists(atPath: AgentSkillInstaller.linkLocation(for: claude, home: emptyHome).path))
 
             // Someone else's "poolbar" skill folder is never replaced.
             let hermes = AgentSkillInstaller.target(id: "hermes")!
@@ -788,10 +839,31 @@ struct PoolBarTests {
             assert((try? fm.destinationOfSymbolicLink(atPath: claudeLink.path)) == nil)
             assert(fm.fileExists(atPath: hermesLocation.appendingPathComponent("SKILL.md").path))
 
+            assert(AgentSkillInstaller.skillVersion(skill(7)) == 7)
+            assert(AgentSkillInstaller.skillVersion("---\nname: poolbar\n---\n") == nil)
+            assert(AgentSkillInstaller.skillVersion("---\nname: poolbar\nmetadata:\n  version: '4'\n---\n") == 4)
+            assert(AgentSkillInstaller.freshness(installed: skill(1), shipped: skill(2)) == .outdated)
+            assert(AgentSkillInstaller.freshness(installed: "---\nname: poolbar\n---\nold", shipped: skill(1)) == .outdated)
             assert(AgentSkillInstaller.isPoolBarSkill("---\nname: poolbar\ndescription: x\n---\nbody"))
             assert(!AgentSkillInstaller.isPoolBarSkill("# name: poolbar"))
             assert(AgentSkillInstaller.relativePath(from: URL(fileURLWithPath: "/h/.config/devin/skills"), to: URL(fileURLWithPath: "/h/.agents/skills/poolbar")) == "../../../.agents/skills/poolbar")
         } catch { assertionFailure("agent skill installer: \(error)") }
+
+        // The shipped SKILL.md is pinned to its version: editing the skill without bumping
+        // `metadata.version` would leave installed copies stale, so this fails until both change.
+        do {
+            let repoSkill = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("skills/poolbar/SKILL.md")
+            let data = try Data(contentsOf: repoSkill)
+            let text = String(decoding: data, as: UTF8.self)
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let pinned: [Int: String] = [
+                2: "df7c4c41297e04bfdbc4d08f3a5bb6b78fb66deade025e3ef844f40709750e2a",
+            ]
+            let version = AgentSkillInstaller.skillVersion(text)
+            assert(AgentSkillInstaller.isPoolBarSkill(text))
+            assert(version.flatMap { pinned[$0] } == digest,
+                   "skills/poolbar/SKILL.md changed: bump metadata.version and pin the new SHA-256 (\(digest)) here")
+        } catch { assertionFailure("bundled skill: \(error)") }
 
         print("PoolBarTests passed")
     }

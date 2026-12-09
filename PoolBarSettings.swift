@@ -57,6 +57,7 @@ struct PoolBarSettingsView: View {
     @State private var skillMessage: String?
     @State private var skillMessageIsError = false
     @State private var commandLinkInstalled = AgentSkillInstaller.commandLinkInstalled()
+    @State private var skillAutoUpdate = AgentSkillInstaller.autoUpdateEnabled
     @State private var pendingRemoveServer: PoolServerSourceConfig?
 
     enum SettingsTab: String, CaseIterable, Identifiable {
@@ -894,9 +895,12 @@ struct PoolBarSettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             VStack(alignment: .leading, spacing: 3) {
-                Toggle("Universal — ~/.agents/skills/poolbar", isOn: .constant(true))
-                    .toggleStyle(.checkbox)
-                    .disabled(true)
+                HStack(spacing: 6) {
+                    Image(systemName: skillReport.universal == .notInstalled ? "circle" : "checkmark.circle.fill")
+                        .foregroundStyle(skillReport.universal == .notInstalled ? Color.secondary : (skillReport.universal == .outdated ? Color.orange : Color.green))
+                    Text("Universal — ~/.agents/skills/poolbar")
+                    Text("always included").font(.caption2).foregroundStyle(.tertiary)
+                }
                 Text("Read directly by \(AgentSkillInstaller.universalAgentNames.joined(separator: ", ")).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -928,11 +932,21 @@ struct PoolBarSettingsView: View {
             }
 
             HStack(spacing: 8) {
-                Button(skillReport.universal == .notInstalled ? "Install Skill" : "Update Skill") { installSkill() }
+                Button(skillInstallButtonTitle) { installSkill() }
                 Button("Remove") { removeSkill() }
                     .disabled(skillReport.universal == .notInstalled && !skillReport.targets.contains { $0.state == .installed || $0.state == .outdated })
                 Spacer()
             }
+            Toggle("Update the installed skill when PoolBar updates", isOn: Binding(
+                get: { skillAutoUpdate },
+                set: { on in
+                    skillAutoUpdate = on
+                    AgentSkillInstaller.autoUpdateEnabled = on
+                }
+            ))
+            .toggleStyle(.checkbox)
+            .font(.caption)
+            .help("Refreshes copies that are already installed. PoolBar never installs the skill on its own.")
             if let skillMessage {
                 Text(skillMessage)
                     .font(.caption)
@@ -961,11 +975,23 @@ struct PoolBarSettingsView: View {
     }
 
     private var skillStateText: String {
+        let installed = skillReport.installedVersion.map { "v\($0)" }
+        let bundled = skillReport.bundledVersion.map { "v\($0)" }
         switch skillReport.universal {
         case .notInstalled: return "Not installed"
-        case .installed: return "Installed"
-        case .outdated: return "Update available"
+        case .installed: return installed.map { "Installed · \($0)" } ?? "Installed"
+        case .outdated:
+            if let installed, let bundled { return "Update available · \(installed) → \(bundled)" }
+            return "Update available"
         case .foreign: return "Blocked by another \"poolbar\" skill"
+        }
+    }
+
+    private var skillInstallButtonTitle: String {
+        switch skillReport.universal {
+        case .notInstalled, .foreign: return "Install Skill"
+        case .outdated: return "Update Skill"
+        case .installed: return "Save Links"
         }
     }
 
@@ -993,7 +1019,8 @@ struct PoolBarSettingsView: View {
     private func installSkill() {
         let selected = AgentSkillInstaller.linkTargets.filter { selectedSkillAgents.contains($0.id) }
         do {
-            var lines = try AgentSkillInstaller.install(targets: selected)
+            // An up-to-date install only needs its links changed; leave the universal copy alone.
+            var lines = try AgentSkillInstaller.install(targets: selected, refreshUniversal: skillReport.universal != .installed)
             for status in skillReport.targets where !selectedSkillAgents.contains(status.id)
                 && (status.state == .installed || status.state == .outdated) {
                 if AgentSkillInstaller.removeLink(for: status.target) { lines.append("Unlinked \(status.target.name)") }

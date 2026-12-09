@@ -98,11 +98,58 @@ JSON 출력에는 `cache.fetched_at`, `cache.age_seconds`, `cache.stale`이 포�
 
 PoolBar에는 [에이전트 스킬](../../skills/poolbar/SKILL.md)이 함께 들어 있습니다. 코딩 에이전트가 길거나 비싼 작업 전에 `poolbar status --json`으로 쿼터를 확인하고, 여유가 가장 많은 계정을 고르고, 곧 만료되는 리셋 크레딧을 알려주도록 가르칩니다.
 
-- **앱에서:** 설정 → **Agents** → 사용하는 에이전트 선택 → **Install Skill**. 스킬 원본은 유니버설 경로 `~/.agents/skills/poolbar`에 설치되고(Codex, Cursor, OpenCode, Gemini CLI, GitHub Copilot, Amp, Cline, Warp, OMP가 바로 읽음), 체크한 에이전트(Claude Code, Hermes, Pi, Devin, Factory Droid, Goose, Qwen Code, Kiro, Kilo Code, ZCode)에는 심볼릭 링크로 연결됩니다. 이 Mac에서 찾은 에이전트는 미리 선택돼 있습니다.
-- **터미널에서:** `poolbar skill install`(찾은 에이전트 전부 연결), `poolbar skill install --agent claude-code,hermes`, `--link-command`를 붙이면 `~/.local/bin/poolbar`도 함께 설치, `poolbar skill list`, `poolbar skill uninstall`.
-- **앱 없이:** `npx skills add sm1ee/PoolBar`로 [skills](https://github.com/vercel-labs/skills) CLI를 통해 같은 스킬을 설치할 수 있습니다.
+스킬은 유니버설 경로 `~/.agents/skills/poolbar`에 설치되고, Codex, Cursor, OpenCode, Gemini CLI, GitHub Copilot, Amp, Cline, Warp, OMP가 여기서 바로 읽습니다. 자체 스킬 폴더를 쓰는 에이전트(Claude Code, Hermes, Pi, Devin, Factory Droid, Goose, Qwen Code, Kiro, Kilo Code, ZCode)에는 심볼릭 링크로 연결됩니다. 직접 설치하기 전에는 아무것도 설치되지 않고, 이름이 `poolbar`인 다른 스킬이 이미 있으면 덮어쓰지 않습니다.
 
-이름이 `poolbar`인 다른 스킬이 이미 있으면 덮어쓰지 않습니다. PoolBar를 업데이트한 뒤에는 **Update Skill**로 스킬도 새 버전으로 바꿀 수 있습니다.
+**앱에서:** 설정 → **Agents** → 사용하는 에이전트 체크 → **Install Skill**. 이 Mac에서 찾은 에이전트는 미리 선택돼 있습니다.
+
+**터미널에서** 이 Mac에서 찾은 에이전트 전부에 설치:
+
+```bash
+poolbar skill install
+```
+
+지정한 에이전트에만 설치:
+
+```bash
+poolbar skill install --agent claude-code,hermes
+```
+
+`poolbar` 명령(`~/.local/bin/poolbar`)도 PATH에 함께 설치:
+
+```bash
+poolbar skill install --link-command
+```
+
+설치 상태 확인과 제거:
+
+```bash
+poolbar skill list
+```
+
+```bash
+poolbar skill uninstall
+```
+
+**앱 없이** [skills](https://github.com/vercel-labs/skills) CLI로 같은 스킬을 설치:
+
+```bash
+npx skills add sm1ee/PoolBar
+```
+
+#### 업데이트
+
+스킬에는 버전 번호가 있습니다. 설치한 뒤에는 PoolBar가 더 새 버전의 스킬을 담고 나오면 앱이 실행될 때 자동으로 바꿔 주므로, 앱을 업데이트하면 스킬도 맞는 버전이 됩니다. 이미 설치된 복사본만 바꾸고, 더 새 버전의 스킬을 옛 버전으로 되돌리지 않습니다. 설정 → Agents에서 끌 수 있고, **Update Skill**을 누르거나 아래 명령으로 직접 업데이트할 수도 있습니다.
+
+```bash
+poolbar skill update
+```
+
+`npx skills`로 설치했다면 아래 명령으로도 업데이트됩니다.
+
+```bash
+npx skills update
+```
+
 ---
 
 ## 지원 프로바이더 (13종 기본 내장)

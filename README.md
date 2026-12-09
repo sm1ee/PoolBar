@@ -97,11 +97,57 @@ JSON output includes `cache.fetched_at`, `cache.age_seconds`, and `cache.stale` 
 
 PoolBar ships an [Agent Skill](skills/poolbar/SKILL.md) that teaches coding agents to check quotas with `poolbar status --json` before long or expensive runs, pick the account with the most headroom, and warn about reset credits that are about to expire.
 
-- **In the app:** Settings → **Agents** → pick your agents → **Install Skill**. The skill goes to the universal `~/.agents/skills/poolbar` (read directly by Codex, Cursor, OpenCode, Gemini CLI, GitHub Copilot, Amp, Cline, Warp, and OMP) and is symlinked into the agents you tick: Claude Code, Hermes, Pi, Devin, Factory Droid, Goose, Qwen Code, Kiro, Kilo Code, ZCode. Agents found on your Mac are pre-selected.
-- **From the terminal:** `poolbar skill install` (links every agent found), `poolbar skill install --agent claude-code,hermes`, `--link-command` to add `~/.local/bin/poolbar` too, `poolbar skill list`, `poolbar skill uninstall`.
-- **Without the app:** `npx skills add sm1ee/PoolBar` installs the same skill with the [skills](https://github.com/vercel-labs/skills) CLI.
+The skill goes to the universal `~/.agents/skills/poolbar`, which Codex, Cursor, OpenCode, Gemini CLI, GitHub Copilot, Amp, Cline, Warp, and OMP read directly. Agents with their own skills folder (Claude Code, Hermes, Pi, Devin, Factory Droid, Goose, Qwen Code, Kiro, Kilo Code, ZCode) get a symlink to it. Nothing is installed until you install it yourself, and a different skill that happens to be named `poolbar` is never overwritten.
 
-The installer never overwrites a different skill that happens to be named `poolbar`, and **Update Skill** refreshes the copy after a PoolBar upgrade.
+**In the app:** Settings → **Agents** → tick your agents → **Install Skill**. Agents found on your Mac are pre-selected.
+
+**From the terminal**, install for every agent found on this Mac:
+
+```bash
+poolbar skill install
+```
+
+Or only for the agents you name:
+
+```bash
+poolbar skill install --agent claude-code,hermes
+```
+
+Also put the `poolbar` command on your PATH (`~/.local/bin/poolbar`) at the same time:
+
+```bash
+poolbar skill install --link-command
+```
+
+Check what is installed, or remove it:
+
+```bash
+poolbar skill list
+```
+
+```bash
+poolbar skill uninstall
+```
+
+**Without the app**, the same skill installs with the [skills](https://github.com/vercel-labs/skills) CLI:
+
+```bash
+npx skills add sm1ee/PoolBar
+```
+
+#### Updates
+
+The skill carries a version number. Once it is installed, PoolBar refreshes it at launch whenever the app ships a newer version, so an app update brings the matching skill. Updates only touch copies that already exist and never downgrade a newer skill. Turn this off in Settings → Agents, or update by hand with **Update Skill** or:
+
+```bash
+poolbar skill update
+```
+
+Installs made with `npx skills` can also be updated with:
+
+```bash
+npx skills update
+```
 
 ---
 

@@ -18,6 +18,7 @@ private enum PoolBarCLICommand: String, CaseIterable {
 private enum PoolBarSkillAction: String {
     case list
     case install
+    case update
     case uninstall
     case show
 }
@@ -336,6 +337,25 @@ enum PoolBarCLI {
         case .uninstall:
             AgentSkillInstaller.uninstall(home: home).forEach { print($0) }
             return 0
+        case .update:
+            let report = AgentSkillInstaller.report(home: home)
+            guard report.universal != .notInstalled || report.targets.contains(where: { $0.state == .installed || $0.state == .outdated }) else {
+                print("The PoolBar skill is not installed. Install it with: poolbar skill install")
+                return 0
+            }
+            do {
+                let lines = try AgentSkillInstaller.updateInstalled(home: home)
+                if lines.isEmpty {
+                    let version = report.bundledVersion.map { " (v\($0))" } ?? ""
+                    print("The PoolBar skill is up to date\(version).")
+                } else {
+                    lines.forEach { print($0) }
+                }
+                return 0
+            } catch {
+                writeStderr("poolbar: \(error.localizedDescription)\n")
+                return 1
+            }
         case .install:
             var targets: [AgentSkillTarget] = []
             if options.skillAllAgents {
@@ -371,13 +391,14 @@ enum PoolBarCLI {
             switch state {
             case .notInstalled: return "not installed"
             case .installed: return "installed"
-            case .outdated: return "outdated (run: poolbar skill install)"
+            case .outdated: return "outdated (run: poolbar skill update)"
             case .foreign: return "blocked (a different \"poolbar\" folder is there)"
             }
         }
         let report = AgentSkillInstaller.report(home: home)
         let canonical = AgentSkillInstaller.displayPath(AgentSkillInstaller.canonicalDirectory(home: home), home: home)
-        print("Universal    \(canonical)  \(label(report.universal))")
+        let installedVersion = report.installedVersion.map { " v\($0)" } ?? ""
+        print("Universal    \(canonical)  \(label(report.universal))\(report.universal == .notInstalled ? "" : installedVersion)")
         print("             read by \(AgentSkillInstaller.universalAgentNames.joined(separator: ", "))")
         for status in report.targets {
             let path = AgentSkillInstaller.displayPath(AgentSkillInstaller.linkLocation(for: status.target, home: home), home: home)
@@ -387,6 +408,9 @@ enum PoolBarCLI {
         }
         let command = AgentSkillInstaller.commandLinkInstalled(home: home) ? "installed" : "not installed (poolbar skill install --link-command)"
         print("Command      ~/.local/bin/poolbar  \(command)")
+        let bundled = report.bundledVersion.map { "v\($0)" } ?? "unknown"
+        let auto = AgentSkillInstaller.autoUpdateEnabled ? "on" : "off"
+        print("This PoolBar ships skill \(bundled); automatic updates of an installed skill: \(auto)")
     }
 
     private static func appVersion() -> String {
@@ -411,12 +435,16 @@ enum PoolBarCLI {
         Agent skill (teaches coding agents to read these commands):
           poolbar skill list
           poolbar skill install [--agent claude-code,hermes] [--all|--universal-only] [--link-command]
+          poolbar skill update
           poolbar skill uninstall
           poolbar skill show
 
         `skill install` writes ~/.agents/skills/poolbar (read by Codex, Cursor, OpenCode, Gemini CLI,
         GitHub Copilot, Amp, Cline, Warp, OMP) and links it into the agents you pick; without --agent it
         links every agent found on this Mac. --link-command also adds ~/.local/bin/poolbar.
+        Nothing is installed until you run `skill install`. `skill update` refreshes an installed
+        skill to the version in this PoolBar build without adding new agents; PoolBar also does
+        this at launch unless it is turned off in Settings → Agents.
 
         Commands return cached PoolBar data quickly when available. Use --refresh to fetch
         live quotas before printing. JSON output never includes OAuth tokens, API keys,

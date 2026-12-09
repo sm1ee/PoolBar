@@ -5,6 +5,11 @@ import Foundation
 // Layout matches the `npx skills` convention: the canonical copy lives in the universal
 // ~/.agents/skills/poolbar (read directly by Codex, Cursor, OpenCode, Gemini CLI, GitHub Copilot,
 // Amp, Cline, Warp, and OMP). Agents with their own skills folder get a relative symlink to it.
+//
+// Updates: SKILL.md carries `metadata.version` (an integer). Bump it whenever the skill text
+// changes; an installed copy with a lower version is refreshed on app launch (unless turned off in
+// Settings → Agents) or by `poolbar skill update`. Updates only touch copies that already exist —
+// nothing is ever installed without an explicit install action.
 
 struct AgentSkillTarget: Identifiable, Hashable {
     /// Stable identifier used by `poolbar skill install --agent <id>`.
@@ -34,6 +39,10 @@ struct AgentSkillTargetStatus: Identifiable {
 struct AgentSkillReport {
     let universal: AgentSkillState
     let targets: [AgentSkillTargetStatus]
+    /// `metadata.version` of the universal copy, when it is installed and is PoolBar's skill.
+    var installedVersion: Int? = nil
+    /// `metadata.version` of the skill shipped in this PoolBar build.
+    var bundledVersion: Int? = nil
 }
 
 enum AgentSkillError: LocalizedError {
@@ -54,6 +63,13 @@ enum AgentSkillInstaller {
     static let skillName = "poolbar"
     static let universalSkillsPath = ".agents/skills"
     static let skillsRepoSource = "sm1ee/PoolBar"
+    static let autoUpdateDefaultsKey = "poolbar.skill.autoUpdate"
+
+    /// Refresh an installed skill when PoolBar ships a newer one. On by default; it never installs.
+    static var autoUpdateEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: autoUpdateDefaultsKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: autoUpdateDefaultsKey) }
+    }
 
     /// Agents that read ~/.agents/skills directly, listed for the UI and help text.
     static let universalAgentNames = ["Codex", "Cursor", "OpenCode", "Gemini CLI", "GitHub Copilot", "Amp", "Cline", "Warp", "OMP"]
@@ -105,44 +121,61 @@ enum AgentSkillInstaller {
 
     static func report(home: URL = defaultHome, bundled: URL? = bundledSkillDirectory) -> AgentSkillReport {
         let canonical = canonicalDirectory(home: home)
-        let universal = canonicalState(canonical, bundled: bundled)
+        let shipped = bundled.flatMap(skillText(in:))
+        let universal = copyState(at: canonical, shipped: shipped)
         let targets = linkTargets.map { target in
             AgentSkillTargetStatus(
                 target: target,
                 detected: isDetected(target, home: home),
-                state: linkState(at: linkLocation(for: target, home: home), canonical: canonical, universal: universal)
+                state: linkState(at: linkLocation(for: target, home: home), canonical: canonical, universal: universal, shipped: shipped)
             )
         }
-        return AgentSkillReport(universal: universal, targets: targets)
+        let installedText = skillText(in: canonical).flatMap { isPoolBarSkill($0) ? $0 : nil }
+        return AgentSkillReport(
+            universal: universal,
+            targets: targets,
+            installedVersion: installedText.flatMap(skillVersion),
+            bundledVersion: shipped.flatMap(skillVersion)
+        )
     }
 
-    private static func canonicalState(_ canonical: URL, bundled: URL?) -> AgentSkillState {
-        guard itemExists(at: canonical) else { return .notInstalled }
-        let skillFile = canonical.appendingPathComponent("SKILL.md")
-        guard let installed = try? String(contentsOf: skillFile, encoding: .utf8), isPoolBarSkill(installed) else { return .foreign }
-        guard let bundled, let shipped = try? String(contentsOf: bundled.appendingPathComponent("SKILL.md"), encoding: .utf8) else {
-            return .installed
-        }
-        return installed == shipped ? .installed : .outdated
+    /// State of a real skill folder (the universal copy, or an agent folder holding a copy).
+    private static func copyState(at directory: URL, shipped: String?) -> AgentSkillState {
+        guard itemExists(at: directory) else { return .notInstalled }
+        guard let installed = skillText(in: directory), isPoolBarSkill(installed) else { return .foreign }
+        guard let shipped else { return .installed }
+        return freshness(installed: installed, shipped: shipped)
     }
 
-    private static func linkState(at location: URL, canonical: URL, universal: AgentSkillState) -> AgentSkillState {
+    /// Outdated only when the shipped skill has a higher `metadata.version`. A copy with the same or
+    /// a newer version (local edits, or a newer skill from `npx skills`) is left as it is.
+    static func freshness(installed: String, shipped: String) -> AgentSkillState {
+        if installed == shipped { return .installed }
+        return (skillVersion(installed) ?? 0) < (skillVersion(shipped) ?? 0) ? .outdated : .installed
+    }
+
+    private static func linkState(at location: URL, canonical: URL, universal: AgentSkillState, shipped: String?) -> AgentSkillState {
         guard itemExists(at: location) else { return .notInstalled }
         if let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: location.path) {
             let resolved = URL(fileURLWithPath: destination, relativeTo: location.deletingLastPathComponent()).standardizedFileURL
             guard resolved.path == canonical.standardizedFileURL.path else {
-                return isManagedSkillDirectory(location) ? .outdated : .foreign
+                return isManagedSkillDirectory(location) ? copyState(at: location, shipped: shipped) : .foreign
             }
-            return universal == .outdated ? .outdated : (universal == .installed ? .installed : .notInstalled)
+            return universal == .foreign ? .notInstalled : universal
         }
-        return isManagedSkillDirectory(location) ? .outdated : .foreign
+        return copyState(at: location, shipped: shipped)
     }
 
     // MARK: Install / uninstall
 
     /// Installs or updates the universal copy, then links each requested agent folder to it.
     @discardableResult
-    static func install(targets: [AgentSkillTarget], home: URL = defaultHome, bundled: URL? = bundledSkillDirectory) throws -> [String] {
+    static func install(
+        targets: [AgentSkillTarget],
+        home: URL = defaultHome,
+        bundled: URL? = bundledSkillDirectory,
+        refreshUniversal: Bool = true
+    ) throws -> [String] {
         guard let bundled else { throw AgentSkillError.bundledSkillMissing }
         let fm = FileManager.default
         let canonical = canonicalDirectory(home: home)
@@ -158,18 +191,10 @@ enum AgentSkillInstaller {
         }
 
         var messages: [String] = []
-        try fm.createDirectory(at: canonical.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let staging = canonical.deletingLastPathComponent()
-            .appendingPathComponent(".\(skillName).staging-\(UUID().uuidString)", isDirectory: true)
-        defer { if itemExists(at: staging) { try? fm.removeItem(at: staging) } }
-        try fm.copyItem(at: bundled, to: staging)
-        if isSymlink(canonical) { try fm.removeItem(at: canonical) }
-        if itemExists(at: canonical) {
-            _ = try fm.replaceItemAt(canonical, withItemAt: staging)
-        } else {
-            try fm.moveItem(at: staging, to: canonical)
+        if refreshUniversal || !isManagedSkillDirectory(canonical) {
+            try copyBundledSkill(bundled, to: canonical)
+            messages.append("Installed \(displayPath(canonical, home: home))")
         }
-        messages.append("Installed \(displayPath(canonical, home: home))")
 
         for target in targets {
             let location = linkLocation(for: target, home: home)
@@ -180,6 +205,41 @@ enum AgentSkillInstaller {
             messages.append("Linked \(target.name): \(displayPath(location, home: home))")
         }
         return messages
+    }
+
+    /// Refreshes skill copies that already exist and are older than the bundled skill: the universal
+    /// copy (agent symlinks follow it) and any agent folder holding a real PoolBar copy. A skill that
+    /// is not installed stays not installed, and symlinked or foreign folders are never touched.
+    @discardableResult
+    static func updateInstalled(home: URL = defaultHome, bundled: URL? = bundledSkillDirectory) throws -> [String] {
+        guard let bundled, let shipped = skillText(in: bundled) else { throw AgentSkillError.bundledSkillMissing }
+        let version = skillVersion(shipped).map { " (v\($0))" } ?? ""
+        var candidates = [canonicalDirectory(home: home)]
+        candidates += linkTargets.map { linkLocation(for: $0, home: home) }
+        var messages: [String] = []
+        for directory in candidates where itemExists(at: directory) && !isSymlink(directory) {
+            guard let installed = skillText(in: directory), isPoolBarSkill(installed),
+                  freshness(installed: installed, shipped: shipped) == .outdated else { continue }
+            try copyBundledSkill(bundled, to: directory)
+            messages.append("Updated \(displayPath(directory, home: home))\(version)")
+        }
+        return messages
+    }
+
+    /// Copies the bundled skill into `destination`, replacing what is there in one step.
+    private static func copyBundledSkill(_ bundled: URL, to destination: URL) throws {
+        let fm = FileManager.default
+        let parent = destination.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let staging = parent.appendingPathComponent(".\(skillName).staging-\(UUID().uuidString)", isDirectory: true)
+        defer { if itemExists(at: staging) { try? fm.removeItem(at: staging) } }
+        try fm.copyItem(at: bundled, to: staging)
+        if isSymlink(destination) { try fm.removeItem(at: destination) }
+        if itemExists(at: destination) {
+            _ = try fm.replaceItemAt(destination, withItemAt: staging)
+        } else {
+            try fm.moveItem(at: staging, to: destination)
+        }
     }
 
     /// Removes one agent's link (or a PoolBar-managed copy) without touching the universal copy.
@@ -268,6 +328,24 @@ enum AgentSkillInstaller {
         return header.split(separator: "\n").contains { line in
             line.trimmingCharacters(in: .whitespaces) == "name: \(skillName)"
         }
+    }
+
+    /// Integer `version:` from the SKILL.md front matter (under `metadata:`), or nil.
+    static func skillVersion(_ text: String) -> Int? {
+        guard text.hasPrefix("---") else { return nil }
+        let header = text.dropFirst(3).components(separatedBy: "\n---").first ?? ""
+        for line in header.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("version:") else { continue }
+            let value = trimmed.dropFirst("version:".count)
+                .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\"'")))
+            return Int(value)
+        }
+        return nil
+    }
+
+    static func skillText(in directory: URL) -> String? {
+        try? String(contentsOf: directory.appendingPathComponent("SKILL.md"), encoding: .utf8)
     }
 
     private static func isManagedSkillDirectory(_ url: URL) -> Bool {

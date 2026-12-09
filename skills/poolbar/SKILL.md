@@ -3,7 +3,7 @@ name: poolbar
 description: Check remaining AI subscription quota, reset times, reset credits, and load-balancer health through the PoolBar CLI. Use before long or expensive agent runs, when the user asks how much Claude, Codex, Gemini, Copilot, Devin, Kimi, or Z.ai quota is left, which account or provider has headroom, when a limit resets, whether CLIProxyAPI, codex-lb, or Sub2API is up, or how many tokens and dollars were used recently.
 metadata:
   author: PoolBar
-  version: "1"
+  version: "2"
 ---
 
 # PoolBar quota check
@@ -16,7 +16,10 @@ The command is read-only for accounts and routing. JSON output never contains OA
 
 1. Run `poolbar version`.
 2. If that fails, try `/Applications/PoolBar.app/Contents/Resources/poolbar version`.
-3. If neither works, PoolBar is not installed. Tell the user it can be installed with `brew install --cask sm1ee/tap/poolbar`, and stop. Do not guess quota numbers.
+3. If `/Applications/PoolBar.app` exists but has no `Contents/Resources/poolbar`, that PoolBar is older than 0.7.0 and has no command line. Tell the user to update PoolBar (menu → Check for Updates…, or `brew upgrade --cask poolbar`), and stop.
+4. If PoolBar is not installed at all, tell the user it can be installed with `brew install --cask sm1ee/tap/poolbar`, and stop.
+
+Never guess quota numbers when the command is unavailable.
 
 Use whichever path worked for every command below.
 

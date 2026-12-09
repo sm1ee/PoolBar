@@ -1875,6 +1875,13 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        // Keep an already-installed agent skill in step with this build's CLI. This only refreshes
+        // existing copies; it never installs the skill anywhere new.
+        if AgentSkillInstaller.autoUpdateEnabled {
+            Task.detached(priority: .utility) {
+                _ = try? AgentSkillInstaller.updateInstalled()
+            }
+        }
         // Incidents restored from the runtime cache were already announced by the previous run;
         // only incidents that appear or change after launch should notify again.
         for (provider, incident) in store.providerIncidents {
