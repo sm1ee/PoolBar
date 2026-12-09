@@ -2,9 +2,10 @@ import Foundation
 
 // MARK: - Agent Skill installer (shared by Settings → Agents and `poolbar skill`)
 //
-// Layout matches the `npx skills` convention: the canonical copy lives in the universal
-// ~/.agents/skills/poolbar (read directly by Codex, Cursor, OpenCode, Gemini CLI, GitHub Copilot,
-// Amp, Cline, Warp, and OMP). Agents with their own skills folder get a relative symlink to it.
+// Layout matches `npx skills add -g` (vercel-labs/skills 1.10): the canonical copy lives in the
+// universal ~/.agents/skills/poolbar. Agents that npx treats as reading it directly get no link;
+// the others get a relative symlink in the same folder npx uses, so either tool can manage an
+// install made by the other.
 //
 // Updates: SKILL.md carries `metadata.version` (an integer). Bump it whenever the skill text
 // changes; an installed copy with a lower version is refreshed on app launch (unless turned off in
@@ -17,8 +18,19 @@ struct AgentSkillTarget: Identifiable, Hashable {
     let name: String
     /// Skills folder, relative to the home directory.
     let skillsPath: String
-    /// Folder whose presence means the agent is installed, relative to the home directory.
-    let detectPath: String
+    /// Folders whose presence means the agent is installed, relative to the home directory.
+    let detectPaths: [String]
+
+    init(id: String, name: String, skillsPath: String, detectPaths: [String]) {
+        self.id = id
+        self.name = name
+        self.skillsPath = skillsPath
+        self.detectPaths = detectPaths
+    }
+
+    init(id: String, name: String, skillsPath: String, detectPath: String) {
+        self.init(id: id, name: name, skillsPath: skillsPath, detectPaths: [detectPath])
+    }
 }
 
 enum AgentSkillState: Equatable {
@@ -73,28 +85,42 @@ enum AgentSkillInstaller {
         set { UserDefaults.standard.set(newValue, forKey: autoUpdateDefaultsKey) }
     }
 
-    /// Agents that read ~/.agents/skills directly, listed for the UI and help text.
-    static let universalAgentNames = ["Codex", "Cursor", "OpenCode", "Gemini CLI", "GitHub Copilot", "Amp", "Cline", "Warp", "OMP"]
+    /// Agents that read ~/.agents/skills directly (npx skills `readsCanonicalGlobally`), for the UI and help.
+    static let universalAgentNames = [
+        "Codex", "Cursor", "OpenCode", "Gemini CLI", "GitHub Copilot", "Amp", "Cline", "Warp",
+        "Pi", "Factory Droid", "Kilo Code", "Kimi Code CLI", "Zed", "OMP",
+    ]
+    /// `--agent` ids that need no link because the agent already reads ~/.agents/skills.
+    static let universalAgentIDs: Set<String> = [
+        "universal", "codex", "cursor", "opencode", "gemini-cli", "gemini", "github-copilot", "copilot", "amp",
+        "cline", "warp", "pi", "droid", "factory", "kilo", "kilocode", "kimi-code-cli", "kimi", "zed", "omp",
+    ]
 
-    /// Agents that only read their own skills folder, so they get a symlink.
+    /// Agents with their own skills folder, so they get a symlink. Same folders as `npx skills add -g`
+    /// (Hermes is not in npx skills and keeps its own folder).
     static let linkTargets: [AgentSkillTarget] = [
         AgentSkillTarget(id: "claude-code", name: "Claude Code", skillsPath: ".claude/skills", detectPath: ".claude"),
         AgentSkillTarget(id: "hermes", name: "Hermes", skillsPath: ".hermes/skills", detectPath: ".hermes"),
-        AgentSkillTarget(id: "pi", name: "Pi", skillsPath: ".pi/agent/skills", detectPath: ".pi"),
         AgentSkillTarget(id: "devin", name: "Devin", skillsPath: ".config/devin/skills", detectPath: ".config/devin"),
-        AgentSkillTarget(id: "droid", name: "Factory Droid", skillsPath: ".factory/skills", detectPath: ".factory"),
         AgentSkillTarget(id: "goose", name: "Goose", skillsPath: ".config/goose/skills", detectPath: ".config/goose"),
         AgentSkillTarget(id: "qwen-code", name: "Qwen Code", skillsPath: ".qwen/skills", detectPath: ".qwen"),
         AgentSkillTarget(id: "kiro-cli", name: "Kiro", skillsPath: ".kiro/skills", detectPath: ".kiro"),
-        AgentSkillTarget(id: "kilo", name: "Kilo Code", skillsPath: ".kilocode/skills", detectPath: ".kilocode"),
         AgentSkillTarget(id: "zcode", name: "ZCode", skillsPath: ".zcode/skills", detectPath: ".zcode"),
     ]
 
+    /// Folders PoolBar 0.7.0–0.7.2 linked into for agents that read ~/.agents/skills themselves
+    /// (Pi, Factory Droid, Kilo Code). A second link there can show the skill twice, so they are removed.
+    static let legacyLinkPaths = [".pi/agent/skills", ".factory/skills", ".kilocode/skills"]
+
     static func target(id: String) -> AgentSkillTarget? {
         let key = id.lowercased()
-        let aliases = ["claude": "claude-code", "factory": "droid", "qwen": "qwen-code", "kiro": "kiro-cli", "kilocode": "kilo"]
+        let aliases = ["claude": "claude-code", "qwen": "qwen-code", "kiro": "kiro-cli"]
         let resolved = aliases[key] ?? key
         return linkTargets.first { $0.id == resolved }
+    }
+
+    static func isUniversalAgent(id: String) -> Bool {
+        universalAgentIDs.contains(id.lowercased())
     }
 
     static var defaultHome: URL { FileManager.default.homeDirectoryForCurrentUser }
@@ -115,8 +141,32 @@ enum AgentSkillInstaller {
     }
 
     static func isDetected(_ target: AgentSkillTarget, home: URL) -> Bool {
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: home.appendingPathComponent(target.detectPath).path, isDirectory: &isDir) && isDir.boolValue
+        target.detectPaths.contains { path in
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: home.appendingPathComponent(path).path, isDirectory: &isDir) && isDir.boolValue
+        }
+    }
+
+    private static func legacyLocation(_ skillsPath: String, home: URL) -> URL {
+        home.appendingPathComponent(skillsPath, isDirectory: true).appendingPathComponent(skillName, isDirectory: true)
+    }
+
+    /// True when `location` is a symlink that resolves to the universal copy.
+    private static func linksToCanonical(_ location: URL, home: URL) -> Bool {
+        guard let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: location.path) else { return false }
+        let resolved = URL(fileURLWithPath: destination, relativeTo: location.deletingLastPathComponent()).standardizedFileURL
+        return resolved.path == canonicalDirectory(home: home).standardizedFileURL.path
+    }
+
+    /// Removes the links PoolBar made in folders it no longer uses (see `legacyLinkPaths`).
+    /// Only symlinks that point at the universal copy are touched.
+    @discardableResult
+    static func migrateLegacyLinks(home: URL = defaultHome) -> [String] {
+        legacyLinkPaths.compactMap { path in
+            let location = legacyLocation(path, home: home)
+            guard linksToCanonical(location, home: home), (try? FileManager.default.removeItem(at: location)) != nil else { return nil }
+            return "Removed old link \(displayPath(location, home: home))"
+        }
     }
 
     // MARK: Status
@@ -192,7 +242,7 @@ enum AgentSkillInstaller {
             }
         }
 
-        var messages: [String] = []
+        var messages = migrateLegacyLinks(home: home)
         if refreshUniversal || !isManagedSkillDirectory(canonical) {
             try copyBundledSkill(bundled, to: canonical)
             messages.append("Installed \(displayPath(canonical, home: home))")
@@ -218,7 +268,7 @@ enum AgentSkillInstaller {
         let version = skillVersion(shipped).map { " (v\($0))" } ?? ""
         var candidates = [canonicalDirectory(home: home)]
         candidates += linkTargets.map { linkLocation(for: $0, home: home) }
-        var messages: [String] = []
+        var messages = migrateLegacyLinks(home: home)
         for directory in candidates where itemExists(at: directory) && !isSymlink(directory) {
             guard let installed = skillText(in: directory), isPoolBarSkill(installed),
                   freshness(installed: installed, shipped: shipped) == .outdated else { continue }
@@ -268,15 +318,11 @@ enum AgentSkillInstaller {
         let fm = FileManager.default
         let canonical = canonicalDirectory(home: home)
         var messages: [String] = []
-        for target in linkTargets {
-            let location = linkLocation(for: target, home: home)
+        let locations = linkTargets.map { linkLocation(for: $0, home: home) }
+            + legacyLinkPaths.map { legacyLocation($0, home: home) }
+        for location in locations {
             guard itemExists(at: location) else { continue }
-            let pointsHome: Bool = {
-                guard let destination = try? fm.destinationOfSymbolicLink(atPath: location.path) else { return false }
-                let resolved = URL(fileURLWithPath: destination, relativeTo: location.deletingLastPathComponent()).standardizedFileURL
-                return resolved.path == canonical.standardizedFileURL.path
-            }()
-            if pointsHome || (!isSymlink(location) && isManagedSkillDirectory(location)) {
+            if linksToCanonical(location, home: home) || (!isSymlink(location) && isManagedSkillDirectory(location)) {
                 if (try? fm.removeItem(at: location)) != nil { messages.append("Removed \(displayPath(location, home: home))") }
             }
         }

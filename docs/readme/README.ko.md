@@ -98,7 +98,7 @@ JSON 출력에는 `cache.fetched_at`, `cache.age_seconds`, `cache.stale`이 포�
 
 PoolBar에는 [에이전트 스킬](../../skills/poolbar/SKILL.md)이 함께 들어 있습니다. 코딩 에이전트가 길거나 비싼 작업 전에 `poolbar status --json`으로 쿼터를 확인하고, 여유가 가장 많은 계정을 고르고, 곧 만료되는 리셋 크레딧을 알려주도록 가르칩니다.
 
-스킬은 유니버설 경로 `~/.agents/skills/poolbar`에 설치되고, Codex, Cursor, OpenCode, Gemini CLI, GitHub Copilot, Amp, Cline, Warp, OMP가 여기서 바로 읽습니다. 자체 스킬 폴더를 쓰는 에이전트(Claude Code, Hermes, Pi, Devin, Factory Droid, Goose, Qwen Code, Kiro, Kilo Code, ZCode)에는 심볼릭 링크로 연결됩니다. 직접 설치하기 전에는 아무것도 설치되지 않고, 이름이 `poolbar`인 다른 스킬이 이미 있으면 덮어쓰지 않습니다.
+스킬은 유니버설 경로 `~/.agents/skills/poolbar`에 설치되고, Codex, Cursor, OpenCode, Gemini CLI, GitHub Copilot, Amp, Cline, Warp, Pi, Factory Droid, Kilo Code, Kimi Code CLI, Zed, OMP가 여기서 바로 읽습니다. 자체 스킬 폴더를 쓰는 에이전트(Claude Code, Hermes, Devin, Goose, Qwen Code, Kiro, ZCode)에는 심볼릭 링크로 연결됩니다. 폴더 위치가 `npx skills add -g`와 같아서 앱, `poolbar` 명령, `npx skills` 중 어느 쪽으로 설치해도 다른 쪽에서 관리할 수 있습니다. 직접 설치하기 전에는 아무것도 설치되지 않고, 이름이 `poolbar`인 다른 스킬이 이미 있으면 덮어쓰지 않습니다.
 
 **앱에서:** 설정 → **Agents** → 사용하는 에이전트 체크 → **Install Skill**. 이 Mac에서 찾은 에이전트는 미리 선택돼 있습니다.
 

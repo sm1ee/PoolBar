@@ -97,7 +97,7 @@ JSON output includes `cache.fetched_at`, `cache.age_seconds`, and `cache.stale` 
 
 PoolBar ships an [Agent Skill](skills/poolbar/SKILL.md) that teaches coding agents to check quotas with `poolbar status --json` before long or expensive runs, pick the account with the most headroom, and warn about reset credits that are about to expire.
 
-The skill goes to the universal `~/.agents/skills/poolbar`, which Codex, Cursor, OpenCode, Gemini CLI, GitHub Copilot, Amp, Cline, Warp, and OMP read directly. Agents with their own skills folder (Claude Code, Hermes, Pi, Devin, Factory Droid, Goose, Qwen Code, Kiro, Kilo Code, ZCode) get a symlink to it. Nothing is installed until you install it yourself, and a different skill that happens to be named `poolbar` is never overwritten.
+The skill goes to the universal `~/.agents/skills/poolbar`, which Codex, Cursor, OpenCode, Gemini CLI, GitHub Copilot, Amp, Cline, Warp, Pi, Factory Droid, Kilo Code, Kimi Code CLI, Zed, and OMP read directly. Agents with their own skills folder (Claude Code, Hermes, Devin, Goose, Qwen Code, Kiro, ZCode) get a symlink to it. The folders are the same ones `npx skills add -g` uses, so the app, the `poolbar` command, and `npx skills` can each manage an install made by another. Nothing is installed until you install it yourself, and a different skill that happens to be named `poolbar` is never overwritten.
 
 **In the app:** Settings → **Agents** → tick your agents → **Install Skill**. Agents found on your Mac are pre-selected.
 

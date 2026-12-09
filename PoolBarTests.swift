@@ -754,15 +754,15 @@ struct PoolBarTests {
             assert(!AgentSkillInstaller.isDetected(AgentSkillInstaller.target(id: "hermes")!, home: home))
             assert(AgentSkillInstaller.report(home: home, bundled: bundled).universal == .notInstalled)
 
-            let pi = AgentSkillInstaller.target(id: "pi")!
-            try AgentSkillInstaller.install(targets: [claude, pi], home: home, bundled: bundled)
+            let devin = AgentSkillInstaller.target(id: "devin")!
+            try AgentSkillInstaller.install(targets: [claude, devin], home: home, bundled: bundled)
             let canonical = AgentSkillInstaller.canonicalDirectory(home: home)
             assert(fm.fileExists(atPath: canonical.appendingPathComponent("SKILL.md").path))
             let claudeLink = AgentSkillInstaller.linkLocation(for: claude, home: home)
             let claudeTarget = try fm.destinationOfSymbolicLink(atPath: claudeLink.path)
             assert(claudeTarget == "../../.agents/skills/poolbar")
-            let piTarget = try fm.destinationOfSymbolicLink(atPath: AgentSkillInstaller.linkLocation(for: pi, home: home).path)
-            assert(piTarget == "../../../.agents/skills/poolbar")
+            let devinTarget = try fm.destinationOfSymbolicLink(atPath: AgentSkillInstaller.linkLocation(for: devin, home: home).path)
+            assert(devinTarget == "../../../.agents/skills/poolbar")
             let linkedText = try String(contentsOf: claudeLink.appendingPathComponent("SKILL.md"), encoding: .utf8)
             assert(linkedText == skillText)
             let report = AgentSkillInstaller.report(home: home, bundled: bundled)
@@ -815,6 +815,37 @@ struct PoolBarTests {
             assert((try? fm.destinationOfSymbolicLink(atPath: gooseLocation.path)) == nil)
             assert(AgentSkillInstaller.report(home: home, bundled: bundled).targets.first { $0.id == "goose" }?.state == .installed)
             try fm.removeItem(at: gooseLocation)
+
+            // Links from 0.7.0–0.7.2 for agents that read ~/.agents/skills themselves (Pi, Factory Droid,
+            // Kilo Code) are removed; `npx skills -g` never links them either.
+            let legacyLinks = AgentSkillInstaller.legacyLinkPaths.map { home.appendingPathComponent($0).appendingPathComponent("poolbar") }
+            for old in legacyLinks {
+                try fm.createDirectory(at: old.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.createSymbolicLink(atPath: old.path, withDestinationPath: AgentSkillInstaller.relativePath(from: old.deletingLastPathComponent(), to: canonical))
+            }
+            let foreignOld = home.appendingPathComponent(".factory/skills/other")
+            try fm.createDirectory(at: foreignOld, withIntermediateDirectories: true)
+            let migrated = try AgentSkillInstaller.updateInstalled(home: home, bundled: bundled)
+            assert(migrated.filter { $0.hasPrefix("Removed old link") }.count == 3)
+            assert(legacyLinks.allSatisfy { (try? fm.destinationOfSymbolicLink(atPath: $0.path)) == nil })
+            assert(fm.fileExists(atPath: foreignOld.path))
+            let migratedAgain = try AgentSkillInstaller.updateInstalled(home: home, bundled: bundled)
+            assert(migratedAgain.isEmpty)
+            // An explicit install also drops them.
+            let oldPi = legacyLinks[0]
+            try fm.createSymbolicLink(atPath: oldPi.path, withDestinationPath: AgentSkillInstaller.relativePath(from: oldPi.deletingLastPathComponent(), to: canonical))
+            try AgentSkillInstaller.install(targets: [claude], home: home, bundled: bundled)
+            assert((try? fm.destinationOfSymbolicLink(atPath: oldPi.path)) == nil)
+
+            // Same split as `npx skills add -g`: universal agents need no link, the rest link here.
+            for id in ["pi", "cursor", "opencode", "gemini-cli", "copilot", "amp", "droid", "kilo", "codex"] {
+                assert(AgentSkillInstaller.target(id: id) == nil && AgentSkillInstaller.isUniversalAgent(id: id))
+            }
+            let expectedLinks = [
+                "claude-code": ".claude/skills", "devin": ".config/devin/skills", "goose": ".config/goose/skills",
+                "qwen-code": ".qwen/skills", "kiro-cli": ".kiro/skills", "zcode": ".zcode/skills", "hermes": ".hermes/skills",
+            ]
+            assert(Dictionary(uniqueKeysWithValues: AgentSkillInstaller.linkTargets.map { ($0.id, $0.skillsPath) }) == expectedLinks)
 
             // Updating never installs: an empty home stays empty.
             let emptyHome = root.appendingPathComponent("empty-home", isDirectory: true)

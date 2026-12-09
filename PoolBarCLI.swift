@@ -362,6 +362,10 @@ enum PoolBarCLI {
                 targets = AgentSkillInstaller.linkTargets
             } else if !options.skillAgents.isEmpty {
                 for id in options.skillAgents {
+                    if AgentSkillInstaller.target(id: id) == nil, AgentSkillInstaller.isUniversalAgent(id: id) {
+                        print("\(id) reads ~/.agents/skills directly; no link needed.")
+                        continue
+                    }
                     guard let target = AgentSkillInstaller.target(id: id) else {
                         let known = AgentSkillInstaller.linkTargets.map(\.id).joined(separator: ", ")
                         writeStderr("poolbar: unknown agent \"\(id)\". Known agents: \(known). Agents that read ~/.agents/skills need no flag.\n")
@@ -439,9 +443,10 @@ enum PoolBarCLI {
           poolbar skill uninstall
           poolbar skill show
 
-        `skill install` writes ~/.agents/skills/poolbar (read by Codex, Cursor, OpenCode, Gemini CLI,
-        GitHub Copilot, Amp, Cline, Warp, OMP) and links it into the agents you pick; without --agent it
-        links every agent found on this Mac. --link-command also adds ~/.local/bin/poolbar.
+        `skill install` writes ~/.agents/skills/poolbar (read by \(AgentSkillInstaller.universalAgentNames.joined(separator: ", ")))
+        and links it into the agents you pick (\(AgentSkillInstaller.linkTargets.map(\.id).joined(separator: ", ")));
+        without --agent it links every agent found on this Mac. --link-command also adds ~/.local/bin/poolbar.
+        Folders match `npx skills add -g`, so either tool can manage the other's install.
         Nothing is installed until you run `skill install`. `skill update` refreshes an installed
         skill to the version in this PoolBar build without adding new agents; PoolBar also does
         this at launch unless it is turned off in Settings → Agents.
