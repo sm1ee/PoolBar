@@ -130,10 +130,10 @@ poolbar skill list
 poolbar skill uninstall
 ```
 
-**앱 없이** [skills](https://github.com/vercel-labs/skills) CLI로 같은 스킬을 설치:
+**앱 없이** [skills](https://github.com/vercel-labs/skills) CLI로 같은 스킬을 설치합니다. `-g`를 빼면 현재 프로젝트 폴더에 설치되니 꼭 붙이세요.
 
 ```bash
-npx skills add sm1ee/PoolBar
+npx skills add sm1ee/PoolBar -g
 ```
 
 #### 업데이트
@@ -147,7 +147,7 @@ poolbar skill update
 `npx skills`로 설치했다면 아래 명령으로도 업데이트됩니다.
 
 ```bash
-npx skills update
+npx skills update -g
 ```
 
 ---

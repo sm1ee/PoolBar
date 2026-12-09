@@ -129,10 +129,10 @@ poolbar skill list
 poolbar skill uninstall
 ```
 
-**Without the app**, the same skill installs with the [skills](https://github.com/vercel-labs/skills) CLI:
+**Without the app**, the same skill installs with the [skills](https://github.com/vercel-labs/skills) CLI. Keep `-g` so it goes to your user folders instead of the current project:
 
 ```bash
-npx skills add sm1ee/PoolBar
+npx skills add sm1ee/PoolBar -g
 ```
 
 #### Updates
@@ -146,7 +146,7 @@ poolbar skill update
 Installs made with `npx skills` can also be updated with:
 
 ```bash
-npx skills update
+npx skills update -g
 ```
 
 ---

@@ -63,6 +63,8 @@ enum AgentSkillInstaller {
     static let skillName = "poolbar"
     static let universalSkillsPath = ".agents/skills"
     static let skillsRepoSource = "sm1ee/PoolBar"
+    /// `-g` installs for the user; without it `npx skills` installs into the current project folder.
+    static let npxInstallCommand = "npx skills add \(skillsRepoSource) -g"
     static let autoUpdateDefaultsKey = "poolbar.skill.autoUpdate"
 
     /// Refresh an installed skill when PoolBar ships a newer one. On by default; it never installs.

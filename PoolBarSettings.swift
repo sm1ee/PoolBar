@@ -961,12 +961,12 @@ struct PoolBarSettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack(spacing: 8) {
-                Text("npx skills add \(AgentSkillInstaller.skillsRepoSource)")
+                Text(AgentSkillInstaller.npxInstallCommand)
                     .font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled)
                 Button("Copy") {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString("npx skills add \(AgentSkillInstaller.skillsRepoSource)", forType: .string)
+                    NSPasteboard.general.setString(AgentSkillInstaller.npxInstallCommand, forType: .string)
                 }
                 .controlSize(.small)
             }
