@@ -516,8 +516,8 @@ struct PoolBarTests {
         assert(buildPercentEncodedQuery([("refresh_token", "ab+c/d=e&f g")]) == "refresh_token=ab%2Bc%2Fd%3De%26f%20g")
 
         let weeklyLow = QuotaWindow(label: "Weekly", remaining: 20, reset: now.addingTimeInterval(3 * 86_400), duration: 604_800)
-        let alertBefore = lowQuotaAlertKeys(accountID: "acct", windows: [QuotaWindow(label: "5h", remaining: 80, reset: now.addingTimeInterval(3_600), duration: 18_000), weeklyLow])
-        let alertAfter = lowQuotaAlertKeys(accountID: "acct", windows: [QuotaWindow(label: "5h", remaining: 95, reset: now.addingTimeInterval(5 * 3_600), duration: 18_000), weeklyLow])
+        let alertBefore = lowQuotaAlertKeys(accountID: "acct", windows: [QuotaWindow(label: "5h", remaining: 80, reset: now.addingTimeInterval(3_600), duration: 18_000), weeklyLow], now: now)
+        let alertAfter = lowQuotaAlertKeys(accountID: "acct", windows: [QuotaWindow(label: "5h", remaining: 95, reset: now.addingTimeInterval(5 * 3_600), duration: 18_000), weeklyLow], now: now)
         assert(alertBefore != nil && alertBefore?.low == alertAfter?.low && alertBefore?.remaining == 20)
 
         for raw in ["2026-12-11T14:59:59Z", "2026-12-11T14:59:59.943648+00:00", "2026-12-11T23:59:59.5-05:00", "2024-02-29T00:00:00Z", "1999-12-31T23:59:59.123Z"] {
