@@ -100,7 +100,10 @@ final class AppUpdater {
             defer { self.isChecking = false }
             do {
                 if let update = try await self.fetchLatestUpdate() {
-                    self.presentUpdatePrompt(update)
+                    let mode = await Task.detached(priority: .utility) {
+                        Self.installMode(for: Bundle.main.bundleURL)
+                    }.value
+                    self.presentUpdatePrompt(update, mode: mode)
                 } else if interactive {
                     self.showAlert(title: "You're up to date", detail: "PoolBar \(self.currentVersion) is the latest version.")
                 }
@@ -146,23 +149,35 @@ final class AppUpdater {
         )
     }
 
-    private func presentUpdatePrompt(_ update: AvailableAppUpdate) {
-        let parentDir = (Bundle.main.bundlePath as NSString).deletingLastPathComponent
-        let canAuto = canSelfUpdate(bundlePath: Bundle.main.bundlePath)
-            && FileManager.default.isWritableFile(atPath: parentDir)
+    nonisolated static func installMode(for appURL: URL) -> UpdateInstallMode {
+        UpdateInstallMode(
+            current: signatureSummary(for: appURL),
+            bundlePath: appURL.path,
+            parentWritable: FileManager.default.isWritableFile(atPath: appURL.deletingLastPathComponent().path)
+        )
+    }
+
+    private func presentUpdatePrompt(_ update: AvailableAppUpdate, mode: UpdateInstallMode) {
         let alert = NSAlert()
         alert.messageText = "PoolBar \(update.version) is available"
-        alert.informativeText = canAuto
-            ? "You are currently running \(currentVersion). Download and install \(update.assetName)?"
-            : "You are currently running \(currentVersion). Open the GitHub release page to download \(update.assetName)."
-        alert.addButton(withTitle: canAuto ? "Install Update" : "Open Release Page")
-        if canAuto { alert.addButton(withTitle: "Release Notes") }
+        switch mode {
+        case .localBuild:
+            alert.informativeText = "Your copy of PoolBar \(currentVersion) uses a local signing certificate. To keep its permissions, quit PoolBar and run ./build.sh from the new release’s source with the same certificate."
+            alert.addButton(withTitle: "Release Notes")
+        case .releasePage:
+            alert.informativeText = "You are currently running \(currentVersion). Open the GitHub release page to download \(update.assetName)."
+            alert.addButton(withTitle: "Open Release Page")
+        case .inApp:
+            alert.informativeText = "You are currently running \(currentVersion). Download and install \(update.assetName)?"
+            alert.addButton(withTitle: "Install Update")
+            alert.addButton(withTitle: "Release Notes")
+        }
         alert.addButton(withTitle: "Later")
         NSApp.activate(ignoringOtherApps: true)
         let res = alert.runModal()
         if res == .alertFirstButtonReturn {
-            if canAuto { startInstall(update) } else { NSWorkspace.shared.open(update.releaseURL) }
-        } else if canAuto && res == .alertSecondButtonReturn {
+            if mode == .inApp { startInstall(update) } else { NSWorkspace.shared.open(update.releaseURL) }
+        } else if mode == .inApp && res == .alertSecondButtonReturn {
             NSWorkspace.shared.open(update.releaseURL)
         }
     }

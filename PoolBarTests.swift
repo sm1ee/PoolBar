@@ -393,7 +393,6 @@ struct PoolBarTests {
         assert(isNewerVersion("v0.3.2", than: "0.3.1"))
         assert(isAppUpdateAsset("PoolBar-0.3.2.dmg"))
         assert(!isAppUpdateAsset("SHA256SUMS"))
-        assert(canSelfUpdate(bundlePath: "/Applications/PoolBar.app"))
         assert(normalizeServerURL("https://user:secret@example.com/cpa/") == "https://example.com/cpa")
         let sums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  dist/PoolBar-0.3.2.dmg\n"
         assert(sha256Checksum(forAsset: "PoolBar-0.3.2.dmg", inChecksums: sums) == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
@@ -424,6 +423,18 @@ struct PoolBarTests {
             certificateFingerprints: [], leafCommonName: nil,
             certificateChainValidated: false
         )
+        func installMode(_ signature: CodeSignatureSummary?, path: String = "/Applications/PoolBar.app",
+                         writable: Bool = true) -> UpdateInstallMode {
+            UpdateInstallMode(current: signature, bundlePath: path, parentWritable: writable)
+        }
+        assert(installMode(selfSig, path: "/project/build/PoolBar.app") == .localBuild)
+        assert(installMode(selfSig) == .localBuild)
+        assert(installMode(adHocSig) == .inApp)
+        assert(installMode(appleSig) == .inApp)
+        assert(installMode(nil) == .releasePage)
+        assert(installMode(adHocSig, writable: false) == .releasePage)
+        assert(installMode(adHocSig, path: "/Volumes/PoolBar/PoolBar.app") == .releasePage)
+        assert(installMode(adHocSig, path: "/tmp/AppTranslocation/PoolBar.app") == .releasePage)
         assert(validateUpdateSignature(downloaded: adHocSig, current: adHocSig) == .trusted)
         assert(validateUpdateSignature(downloaded: adHocSig, current: nil) == .unsigned)
         assert(validateUpdateSignature(downloaded: adHocSig, current: selfSig) == .unsigned)

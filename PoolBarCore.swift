@@ -2090,8 +2090,22 @@ func sha256FromDigest(_ digest: String?) -> String? {
     return hex.count == 64 && hex.allSatisfy(\.isHexDigit) ? hex : nil
 }
 
-func canSelfUpdate(bundlePath: String) -> Bool {
-    bundlePath.hasSuffix(".app") && !bundlePath.hasPrefix("/Volumes/") && !bundlePath.contains("/AppTranslocation/")
+enum UpdateInstallMode {
+    case inApp, releasePage, localBuild
+
+    init(current: CodeSignatureSummary?, bundlePath: String, parentWritable: Bool) {
+        // build.sh uses this local certificate to preserve macOS privacy grants.
+        // It can only restrict the prompt. Install-time trust still requires the actual signer.
+        if let current, current.isSigned, current.teamIdentifier == nil,
+           current.leafCommonName == "PoolBar Local Signing" {
+            self = .localBuild
+        } else if current != nil, parentWritable, bundlePath.hasSuffix(".app"),
+                  !bundlePath.hasPrefix("/Volumes/"), !bundlePath.contains("/AppTranslocation/") {
+            self = .inApp
+        } else {
+            self = .releasePage
+        }
+    }
 }
 
 func sha256Checksum(forAsset assetName: String, inChecksums text: String) -> String? {
