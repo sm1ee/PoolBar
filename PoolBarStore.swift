@@ -182,6 +182,13 @@ final class PoolBarStore: ObservableObject {
     @Published private(set) var overviewIsLocalCLI = false
     @Published private(set) var providerIncidents: [ProviderKind: ProviderIncident] = [:]
     @Published private(set) var sourceHealth: [String: SourceHealth] = [:]
+    var gatewayReports: [GatewayUsageReport] {
+        serverSources.compactMap { server in
+            guard server.enabled, let health = sourceHealth[server.id], health.ok,
+                  let report = health.gatewayUsage, report.period == runtimeUsagePeriod.shortLabel else { return nil }
+            return report
+        }
+    }
     @Published private(set) var fetchedAt = Date.distantPast
     @Published private(set) var refreshing = false
     private(set) var runtimeUsagePeriod: UsagePeriod
@@ -245,7 +252,11 @@ final class PoolBarStore: ObservableObject {
         self.accountUsage = restoreUsage ? runtimeCache?.accountUsage ?? [:] : [:]
         self.overview = restoreUsage ? runtimeCache?.overview : nil
         self.overviewIsLocalCLI = restoreUsage && (runtimeCache?.overviewIsLocalCLI ?? false)
-        self.sourceHealth = runtimeCache?.sourceHealth ?? [:]
+        var cachedHealth = runtimeCache?.sourceHealth ?? [:]
+        if !restoreUsage {
+            for id in cachedHealth.keys { cachedHealth[id]?.gatewayUsage = nil }
+        }
+        self.sourceHealth = cachedHealth
         var cachedIncidents: [ProviderKind: ProviderIncident] = [:]
         for (rawProvider, incident) in runtimeCache?.providerIncidents ?? [:] {
             cachedIncidents[ProviderKind(rawProvider: rawProvider)] = incident
@@ -402,7 +413,7 @@ final class PoolBarStore: ObservableObject {
     }
 
     /// Zero-typing 1-click onboarding: imports local CLI accounts, migrates legacy statusbar configs,
-    /// and auto-discovers live local EasyCLIProxyAPI / codex-lb servers on loopback ports.
+    /// and discovers the CC Switch database and local EasyCLIProxyAPI / codex-lb servers.
     func autoDetectEverything() async -> AutoDetectSummary {
         let service = self.directService
         async let cliTask = Task.detached(priority: .userInitiated) {
@@ -412,10 +423,14 @@ final class PoolBarStore: ObservableObject {
             service.discoverLegacyStatusBarServers()
         }.value
         async let liveLocalTask = service.scanLocalLoopbackServers()
+        async let ccSwitch = Task.detached(priority: .userInitiated) {
+            CCSwitchUsage.detect()
+        }.value
 
         let foundCLI = await cliTask
         let legacyCandidates = await legacyTask
-        let liveLocal = await liveLocalTask
+        var liveLocal = await liveLocalTask
+        if let database = await ccSwitch { liveLocal.append(database) }
 
         applyImportedCLIAccounts(foundCLI, triggerRefresh: false)
         let legacy = applyLegacyServerCandidates(legacyCandidates, triggerRefresh: false)
@@ -423,7 +438,7 @@ final class PoolBarStore: ObservableObject {
         var addedLocal: [DetectedServerInfo] = []
         for info in liveLocal {
             let exists = serverSources.contains {
-                $0.kind == info.kind && (normalizeServerURL($0.baseURL) ?? $0.baseURL) == info.baseURL
+                $0.kind == info.kind && ($0.kind.normalizedEndpoint($0.baseURL) ?? $0.baseURL) == info.baseURL
             }
             guard !exists else { continue }
             let role = (info.kind == .codexLB && info.guestAvailable && info.authRequired) ? "guest" : "admin"
@@ -988,7 +1003,8 @@ final class PoolBarStore: ObservableObject {
                     healthMap[server.id] = SourceHealth(
                         sourceID: server.id, name: server.name, kind: server.kind,
                         ok: true, summary: snap.statusSummary, error: nil,
-                        gatewayEndpoint: server.kind.isReadOnlyGateway ? server.baseURL : nil
+                        gatewayEndpoint: server.kind.isReadOnlyGateway ? server.baseURL : nil,
+                        gatewayUsage: snap.gatewayUsage
                     )
                 case .totp(let server):
                     pendingTotpSource = server

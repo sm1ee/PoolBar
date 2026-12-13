@@ -64,13 +64,15 @@ In **Settings → Sources → Load Balancers & Proxies → + Add Server**, choos
 
 | Source | Input | What PoolBar reads |
 | --- | --- | --- |
-| [CC Switch](https://github.com/farion1231/cc-switch) | Local SQLite path, normally `~/.cc-switch/cc-switch.db` | Retained proxy requests, tokens, cost, failures and chart. Excludes imported CLI sessions and archived daily rollups. |
-| [OmniRoute](https://github.com/cheaper-inference/OmniRoute) | Port 20128 and an API key with **Allow Usage Command** | Key spending limits and cached provider quotas exposed to that key by `/api/usage/om-usage?format=json`. An empty quota cache is valid. |
-| [9router](https://github.com/decolua/9router) | Port 20128 with direct read access to `/api/usage/stats` | Requests, prompt plus completion tokens and cost for the selected period. Dashboard login is unsupported. Keep existing access controls in place. |
-| [LiteLLM](https://github.com/BerriAI/litellm) | Port 4000 and a virtual key permitted to read `/key/info` | Current key spend, remaining budget and next budget reset when configured. |
-| [opencodex](https://github.com/lidge-jun/opencodex) | Port 10100 and a management API token | Requests, tokens and estimated cost from `/api/usage` with explicit time bounds. Requires custom-window support. |
+| [CC Switch](https://github.com/farion1231/cc-switch) | Auto-Detect or a local SQLite path, normally `~/.cc-switch/cc-switch.db` | Retained proxy requests, tokens, cost, failures, timeline, and provider and model breakdowns. Imported CLI sessions and archived daily rollups are excluded. |
+| [OmniRoute](https://github.com/cheaper-inference/OmniRoute) | Port 20128 and an API key | **Allow Usage Command** exposes key limits and cached provider quotas. **QUOTA_SELF_PANEL** plus **self:usage** exposes key requests, errors, billed cost, providers, models and UTC days. Each permission works independently. |
+| [9router](https://github.com/decolua/9router) | Port 20128 with direct read access to `/api/usage/stats` | Requests, tokens and cost by account, provider and model. An optional chart provides hourly data for 24h and daily data for 7 or 30 server calendar days. Dashboard login is unsupported. Keep access controls in place. |
+| [LiteLLM](https://github.com/BerriAI/litellm) | Port 4000 and a virtual key | Key spend, budget windows and reset dates from `/key/info`. When available, `/key/spend/report` adds model costs and tokens for the current UTC day or the last 7 or 30 UTC dates including today. This separate report has no request count and is excluded from the combined overview. |
+| [opencodex](https://github.com/lidge-jun/opencodex) | Port 10100 and a management API token | Cached account states, plans and quota windows from `/api/quota-pool`. Custom-window usage, providers, models, account log labels, daily totals and optional 24h/7d charts. Account references and historical labels are kept separate. |
 
-These integrations are experimental and have been tested with fixtures. Check each source with `poolbar health --cached`, quota windows with `poolbar status --cached` and combined totals with `poolbar usage --days 7`. Aggregate reports do not create accounts. If two proxies report the same traffic, enable only one for accurate totals. When outcomes are missing, the CLI omits the corresponding JSON counts and error rate.
+Open **Gateway Usage…** from the menu bar to select a source and period, or run `poolbar usage --days 7 --json` and inspect `gateway_reports`. Each dimension describes the same traffic. Use the report total for aggregation. Check source status with `poolbar health --cached` and quotas with `poolbar status --cached`.
+
+These experimental sources were tested with fixtures. Aggregate activity does not create accounts. If two proxies report the same traffic, enable only one for accurate totals. When outcomes are missing, the CLI omits the corresponding JSON counts and error rate.
 
 ---
 

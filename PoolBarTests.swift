@@ -51,10 +51,53 @@ private final class GatewayProtocol: URLProtocol {
         let status: Int
         let json: String
         switch url.path {
+        case "/proxy/key/spend/report", "/spend/key/spend/report":
+            assert(auth == "Bearer sample-key" && url.query == "start_date=2027-01-15&end_date=2027-01-15")
+            status = 200
+            json = #"[{"api_key":"sample-key","total_input_tokens":40,"total_output_tokens":10,"total_cost":0.51,"model_details":[{"model":"model-a","total_cost":0.51,"total_input_tokens":40,"total_output_tokens":10}]}]"#
+        case "/proxy/api/v1/me/usage", "/self/api/v1/me/usage":
+            assert(auth == "Bearer sample-key" && url.query == "range=1d")
+            status = 200
+            json = #"{"range":"1d","coverage":{"truncatedByRetention":false},"summary":{"requests":5,"successfulRequests":4,"totalTokens":150,"costUsd":1.5},"daily":[{"date":"2027-01-15","requests":5,"totalTokens":150,"costUsd":1.5}],"byProvider":[{"provider":"claude","requests":5,"totalTokens":150,"costUsd":1.5}],"byModel":[{"model":"model-a","provider":"claude","requests":5,"totalTokens":150,"costUsd":1.5}],"byModelTruncated":true}"#
+        case "/retention/api/v1/me/usage":
+            status = 200
+            json = #"{"range":"1d","coverage":{"truncatedByRetention":true},"summary":{"requests":1,"successfulRequests":1,"totalTokens":1}}"#
+        case "/spend/key/info", "/self/api/usage/om-usage", "/denied/api/v1/me/usage", "/expired/key/spend/report":
+            status = 403
+            json = #"{"error":"sample-key"}"#
+        case "/proxy/api/usage/chart":
+            assert(auth == nil && url.query == "period=24h")
+            status = 200
+            let points = Array(repeating: #"{"requests":0,"tokens":0}"#, count: 23) + [#"{"requests":3,"tokens":360}"#]
+            json = "[" + points.joined(separator: ",") + "]"
+        case "/proxy/api/usage/timeline":
+            assert(auth == "Bearer sample-key" && url.query == "hours=24&bucketMinutes=60&metric=total&aggregation=sum")
+            status = 200
+            let points = Array(repeating: "0", count: 23).joined(separator: ",")
+            json = #"{"start":1799917200,"end":1800003600,"metric":"total","aggregation":"sum","bucketSeconds":3600,"buckets":24,"series":[{"points":[\#(points),500]},{"points":[\#(points),300]}],"truncated":false}"#
+        case "/proxy/api/quota-pool", "/pool/api/quota-pool":
+            assert(auth == "Bearer sample-key" && url.query == nil)
+            status = 200
+            json = #"""
+            {"schema":"ocx.quota-pool/1","providers":[{"provider":"openai-codex","accounts":[
+              {"provider":"openai-codex","accountRef":"opaque","label":"main","plan":"plus","state":"available","windows":[
+                {"kind":"burst_5h","label":"5-hour","usedPercent":20,"windowSeconds":18000,"resetsAt":"2027-01-15T10:00:00Z"},
+                {"kind":"weekly","label":"Week","used":4,"limit":10},{"kind":"daily","label":"Expired","usedPercent":95,"resetsAt":"2027-01-01T00:00:00Z"}]},
+              {"provider":"openai-codex","accountRef":"opaque","state":"paused","windows":[]},
+              {"provider":"openai-codex","accountRef":"b","state":"paused","windows":[]},
+              {"provider":"openai-codex","accountRef":"c","state":"reauth","windows":[]},
+              {"provider":"openai-codex","accountRef":"d","state":"unknown","windows":[{"kind":"custom","label":"Missing"}]},
+              {"provider":"openai-codex","accountRef":"e","state":"exhausted","windows":[{"kind":"weekly","label":"Week","exhausted":true}]}
+            ]}]}
+            """#
+        case "/partial/api/quota-pool", "/partial/api/usage/timeline", "/empty/api/v1/me/usage",
+             "/invalid/api/usage/chart", "/pool/api/usage", "/pool/api/usage/timeline":
+            status = 404
+            json = "{}"
         case "/proxy/key/info":
             assert(auth == "Bearer sample-key" && url.query == nil)
             status = 200
-            json = #"{"key":"sample-key","info":{"spend":3.5,"max_budget":10,"budget_reset_at":"2027-01-01T00:00:00Z","budget_duration":"30d","status":"active"}}"#
+            json = #"{"key":"sample-key","info":{"spend":3.5,"max_budget":10,"budget_reset_at":"2027-01-01T00:00:00Z","budget_duration":"30d","status":"active","budget_limits":[{"budget_duration":"1d","max_budget":4},{"budget_duration":"5h","max_budget":10}],"budget_limits_usage":{"1d":{"current_spend":1}}}}"#
         case "/expired/key/info":
             status = 200
             json = #"{"info":{"spend":0,"max_budget":null,"status":"expired"}}"#
@@ -65,20 +108,20 @@ private final class GatewayProtocol: URLProtocol {
         case "/denied/api/usage/om-usage":
             status = 403
             json = #"{"allowed":false,"error":{"message":"sample-key"}}"#
-        case "/empty/api/usage/om-usage":
+        case "/empty/api/usage/om-usage", "/retention/api/usage/om-usage":
             status = 200
             json = #"{"allowed":true,"personal":null,"provider":null,"providers":[]}"#
         case "/proxy/api/usage/stats":
             assert(auth == nil && url.query == "period=24h")
             status = 200
-            json = #"{"totalRequests":3,"totalPromptTokens":300,"totalCompletionTokens":60,"totalCachedTokens":50,"totalCost":0.75}"#
+            json = #"{"totalRequests":3,"totalPromptTokens":300,"totalCompletionTokens":60,"totalCachedTokens":50,"totalCost":0.75,"byAccount":{"one":{"connectionId":"abc","accountName":"User A","provider":"claude","requests":1,"promptTokens":100,"completionTokens":20,"cost":0.25},"two":{"connectionId":"abc","accountName":"User A","provider":"claude","requests":2,"promptTokens":200,"completionTokens":40,"cost":0.5}},"byProvider":{"claude":{"requests":3,"promptTokens":300,"completionTokens":60}},"byModel":{"alpha":{"rawModel":"model-a","requests":1,"promptTokens":100,"completionTokens":20}},"byApiKey":{"sample-key":{}}}"#
         case "/invalid/api/usage/stats":
             status = 200
             json = #"{"totalRequests":3,"totalPromptTokens":9223372036854775807,"totalCompletionTokens":1}"#
         case "/proxy/api/usage":
             assert(auth == "Bearer sample-key" && url.query == "since=1799913600000&until=1800000000000")
             status = 200
-            json = #"{"customWindow":true,"since":1799913600000,"until":1800000000000,"summary":{"requests":5,"totalTokens":800,"estimatedCostUsd":0.5,"pricedRequests":4}}"#
+            json = #"{"customWindow":true,"since":1799913600000,"until":1800000000000,"summary":{"requests":5,"totalTokens":800,"estimatedCostUsd":0.5,"pricedRequests":4},"accounts":[{"accountLogLabel":"main","ambiguous":true,"requests":5,"totalTokens":800}],"providers":[{"provider":"openai","requests":5,"totalTokens":800}],"models":[{"model":"model-b","requests":5,"totalTokens":800}],"days":[{"date":"2027-01-15","requests":5,"totalTokens":800}]}"#
         case "/partial/api/usage":
             status = 200
             json = #"{"historyTruncated":true,"customWindow":true,"summary":{"requests":3,"totalTokens":1}}"#
@@ -1112,19 +1155,51 @@ struct PoolBarTests {
         assert(!account.capabilities.canPauseResume && !account.capabilities.canReauth && !account.capabilities.canEditNote)
         let encoded = try JSONEncoder().encode(lite.accounts)
         assert(!String(decoding: encoded, as: UTF8.self).contains("sample-key"))
+        assert(lite.quotas[account.id]!.windows.map(\.remaining) == [65, 75])
+        assert(lite.overview == nil && lite.gatewayUsage?.includedInOverview == false && lite.gatewayUsage?.total.requests == nil)
+        assert(lite.gatewayUsage?.rows.first?.label == "model-a" && lite.gatewayUsage?.total.tokens == 50)
+        assert(lite.gatewayUsage?.scope.contains("2027-01-15 UTC") == true)
+        let spendOnly = try await fetch(.liteLLM, "spend")
+        assert(spendOnly.gatewayUsage == lite.gatewayUsage && spendOnly.accounts.isEmpty && spendOnly.overview == nil)
         let expired = try await fetch(.liteLLM, "expired")
+        assert(expired.gatewayUsage == nil)
         assert(expired.accounts[0].state == .unavailable && expired.quotas.values.first?.windows.isEmpty == true)
         let omni = try await fetch(.omniRoute)
         assert(omni.accounts.count == 2 && omni.accounts[0].state == .quotaExceeded)
         assert(omni.quotas[omni.accounts[0].id]?.windows.map(\.remaining) == [50, 0])
         assert(omni.accounts[1].providerKind == .claude)
         assert(omni.quotas[omni.accounts[1].id]?.windows.map(\.remaining) == [25, 80])
+        assert(omni.usageByAccount.count == 1 && omni.usageByAccount[omni.accounts[0].id]?.failures == 1)
+        assert(omni.overview?.errorRate == 20 && omni.overview?.totalTokens == 150 && omni.gatewayUsage?.rows.count == 3)
+        assert(omni.gatewayUsage?.scope.contains("top models") == true)
+        let keyOnly = try await fetch(.omniRoute, "self")
+        assert(keyOnly.accounts.count == 1 && keyOnly.usageByAccount.count == 1 && keyOnly.overview == omni.overview)
+        let truncated = try await fetch(.omniRoute, "retention")
+        assert(truncated.gatewayUsage == nil && truncated.overview == nil)
         let empty = try await fetch(.omniRoute, "empty")
         assert(empty.accounts.isEmpty && empty.overview == nil)
         let nine = try await fetch(.nineRouter)
         assert(nine.accounts.isEmpty && nine.overview?.totalRequests == 3 && nine.overview?.totalTokens == 360)
+        let accountRows = nine.gatewayUsage!.rows.filter { $0.dimension == .account }
+        assert(accountRows.count == 1 && accountRows[0].metrics.tokens == 360 && accountRows[0].metrics.costUSD == 0.75)
+        assert(nine.gatewayUsage?.rows.count == 3 && nine.overview?.timeline.count == 24)
+        assert(nine.overview?.tokenSeries(period: .day, now: now).last == 360)
         let ocx = try await fetch(.openCodex)
-        assert(ocx.accounts.isEmpty && ocx.overview?.estimatedCost == 0.5 && ocx.overview?.pricedRequests == 4)
+        assert(ocx.accounts.map(\.state) == [.available, .paused, .reauthRequired, .unknown, .quotaExceeded])
+        assert(ocx.accounts[1].disabled && ocx.accounts[2].requiresLogin && ocx.accounts[0].providerKind == .codex)
+        assert(!ocx.accounts.contains(where: { $0.capabilities.canPauseResume }) && ocx.usageByAccount.isEmpty)
+        let windows = ocx.quotas[ocx.accounts[0].id]!.windows
+        assert(windows.map(\.label) == ["5h", "Weekly"] && windows.map(\.remaining) == [80, 60])
+        assert(windows[0].duration == 18000 && windows[0].reset != nil)
+        assert(ocx.quotas[ocx.accounts[3].id]!.windows.isEmpty && ocx.quotas[ocx.accounts[4].id]?.windows.first?.remaining == 0)
+        assert(ocx.gatewayUsage?.rows.count == 4 && ocx.gatewayUsage?.rows[1].label == "main (ambiguous)")
+        assert(ocx.overview?.timeline.last?.tokens == 800)
+        let quotaOnly = try await fetch(.openCodex, "pool")
+        assert(quotaOnly.accounts.map(\.id) == ocx.accounts.map(\.id) && quotaOnly.quotas == ocx.quotas)
+        assert(quotaOnly.overview == nil && quotaOnly.gatewayUsage == nil)
+        let data = try JSONEncoder().encode([omni, nine, lite, ocx].compactMap(\.gatewayUsage))
+        assert(!String(decoding: data, as: UTF8.self).contains("sample-key"))
+        assert(ocx.overview?.estimatedCost == 0.5 && ocx.overview?.pricedRequests == 4)
         let combined = UsageOverview.merge([nine.overview!, ocx.overview!])
         assert(combined?.totalTokens == 1160 && combined?.reportsOutcomes == false)
         for (kind, path) in [(PoolSourceKind.omniRoute, "denied"), (.nineRouter, "invalid"), (.openCodex, "partial")] {
@@ -1139,6 +1214,32 @@ struct PoolBarTests {
             _ = try await fetch(.liteLLM, key: nil)
             assertionFailure("Missing key accepted")
         } catch SourceError.authFailed {}
+
+        // A partial chart or an incomplete response must never turn into a full report.
+        let gateway = GatewaySourceClient(config: .init(kind: .nineRouter, name: "9router", baseURL: "https://fixture.invalid"), key: nil)
+        let stats = ["totalRequests": 7, "totalPromptTokens": 700, "totalCompletionTokens": 70]
+        let daily: [[String: Any]] = (1...7).map { ["label": "Jan \($0)", "requests": 1, "tokens": 110] }
+        let (seven, dailyReport) = try gateway.nineUsage(stats, chart: daily, period: .week, now: now)
+        assert(seven.timeline.isEmpty && dailyReport.rows.count == 7 && dailyReport.rows.last?.metrics.tokens == 110)
+        let (_, partialChart) = try gateway.nineUsage(stats, chart: Array(daily.dropLast()), period: .week, now: now)
+        assert(partialChart.rows.isEmpty && partialChart.total.tokens == 770)
+        let mismatched = ["totalRequests": 7, "totalPromptTokens": 701, "totalCompletionTokens": 70]
+        let (_, mismatchedChart) = try gateway.nineUsage(mismatched, chart: daily, period: .week, now: now)
+        assert(mismatchedChart.rows.isEmpty && mismatchedChart.total.tokens == 771)
+        assert(gateway.liteRange(.week, now: now).start == "2027-01-09")
+        assert(gateway.liteRange(.month, now: now).start == "2026-12-17")
+        assert(gateway.liteUsage([[:], [:]], period: .day, now: now) == nil)
+        var usageResponse: [String: Any] = ["since": 1799913600000, "until": 1800000000000, "customWindow": true,
+                                            "summary": ["requests": 1, "totalTokens": 2]]
+        let chart: [String: Any] = ["start": 1799917200, "end": 1800003600, "buckets": 24, "bucketSeconds": 3600,
+                                    "metric": "total", "aggregation": "sum", "series": [["points": Array(repeating: 1, count: 24)]],
+                                    "truncated": true]
+        let (summaryOnly, _) = try gateway.openCodexUsage(usageResponse, chart: chart, period: .day, now: now)
+        assert(summaryOnly.timeline.isEmpty && summaryOnly.totalTokens == 2)
+        usageResponse["usageIncomplete"] = true
+        assert((try? gateway.openCodexUsage(usageResponse, chart: nil, period: .day, now: now)) == nil)
+        usageResponse["usageIncomplete"] = nil
+        assert((try? gateway.openCodexUsage(usageResponse, chart: nil, period: .week, now: now)) == nil)
 
         let file = URL(fileURLWithPath: home).appendingPathComponent("cc-switch.db")
         var db: OpaquePointer?
@@ -1166,6 +1267,29 @@ struct PoolBarTests {
         let week = try await client.fetchSnapshot(period: .week, now: now)
         assert(week.overview?.totalTokens == 400)
         assert((try? Data(contentsOf: file)) == original)
+        assert(CCSwitchUsage.detect(path: file.path) == nil)
+        assert(day.gatewayUsage?.rows.count == 3 && day.overview?.timeline.count == 1)
+        assert(sqlite3_open(file.path, &db) == SQLITE_OK)
+        let updates = """
+        ALTER TABLE proxy_request_logs ADD COLUMN provider_id TEXT DEFAULT 'same';
+        ALTER TABLE proxy_request_logs ADD COLUMN model TEXT DEFAULT 'model-a';
+        CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT);
+        INSERT INTO providers VALUES ('same','codex','OpenAI'), ('same','claude','Claude'), ('same','claude','Other');
+        UPDATE proxy_request_logs SET model='model-b' WHERE app_type='claude';
+        """
+        assert(sqlite3_exec(db, updates, nil, nil, nil) == SQLITE_OK)
+        assert(sqlite3_close(db) == SQLITE_OK)
+        assert(CCSwitchUsage.detect(path: file.path)?.kind == .ccSwitch)
+        let modern = try await client.fetchSnapshot(period: .day, now: now)
+        assert(modern.overview == day.overview && modern.gatewayUsage?.rows.count == 5)
+        let groups = modern.gatewayUsage!.rows
+        assert(groups.first(where: { $0.label == "codex · OpenAI" })?.metrics.tokens == 110)
+        assert(groups.first(where: { $0.label == "model-a" })?.metrics.tokens == 230)
+        assert(groups.first(where: { $0.label == "model-b" })?.metrics.failures == 1)
+        assert(sqlite3_open(file.path, &db) == SQLITE_OK)
+        let current = "UPDATE proxy_request_logs SET created_at = \(Int(Date().timeIntervalSince1970) - 60) WHERE data_source='proxy'"
+        assert(sqlite3_exec(db, current, nil, nil, nil) == SQLITE_OK)
+        assert(sqlite3_close(db) == SQLITE_OK)
         let defaults = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
         defer { UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain) }
         var fixture = defaults
@@ -1174,15 +1298,23 @@ struct PoolBarTests {
         let store = PoolBarStore(mode: .cliUsage)
         await store.refresh(usagePeriod: .day)
         assert(store.sourceHealth[config.id]?.ok == true && store.overview != nil && !store.overviewIsLocalCLI)
-        assert(store.accounts.isEmpty)
+        assert(store.accounts.isEmpty && store.gatewayReports.count == 1)
+        let restored = PoolBarStore(mode: .cliUsage)
+        assert(restored.gatewayReports == store.gatewayReports)
+        assert(PoolBarStore().gatewayReports.isEmpty)
         var moved = config
         moved.baseURL = file.path + ".missing"
         fixture["poolbar.serverSources.v1"] = try JSONEncoder().encode([moved])
         UserDefaults.standard.setVolatileDomain(fixture, forName: UserDefaults.argumentDomain)
         let changed = PoolBarStore(mode: .cliUsage)
-        assert(changed.overview == nil)
+        assert(changed.overview == nil && changed.gatewayReports.isEmpty)
         await changed.refresh(usagePeriod: .day)
         assert(changed.sourceHealth[config.id]?.ok == false && !FileManager.default.fileExists(atPath: moved.baseURL))
+        // Restore a successful snapshot before running the CLI cache checks in a separate process.
+        fixture["poolbar.serverSources.v1"] = try JSONEncoder().encode([config])
+        UserDefaults.standard.setVolatileDomain(fixture, forName: UserDefaults.argumentDomain)
+        await store.refresh(usagePeriod: .day)
+        assert(store.gatewayReports.first?.total.requests == 5)
         print("Read-only gateway tests passed")
     }
 
@@ -1195,7 +1327,11 @@ struct PoolBarTests {
         else { fatalError("Expected an isolated cache home") }
 
         // A blank URL fails before any network I/O and exercises the offline fallback.
-        let server = PoolServerSourceConfig(id: "fixture", kind: .easyCLIProxyAPI, name: "Test", baseURL: "")
+        let gatewayChild = CommandLine.arguments.contains("--gateway-cache")
+        let server = gatewayChild
+            ? PoolServerSourceConfig(id: "local", kind: .ccSwitch, name: "Local",
+                                     baseURL: URL(fileURLWithPath: home).appendingPathComponent("cc-switch.db").path)
+            : PoolServerSourceConfig(id: "fixture", kind: .easyCLIProxyAPI, name: "Test", baseURL: "")
         var preferences = PoolPreferences()
         preferences.periodRaw = UsagePeriod.week.rawValue
         preferences.localUsageScan = false
@@ -1207,7 +1343,7 @@ struct PoolBarTests {
             "poolbar.directAccounts.v1": try encoder.encode([DirectAccountRecord]())
         ], forName: UserDefaults.argumentDomain)
         if CommandLine.arguments.count > 2 {
-            exit(await PoolBarCLI.run(arguments: Array(CommandLine.arguments.dropFirst())))
+            exit(await PoolBarCLI.run(arguments: Array(CommandLine.arguments.dropFirst().filter { $0 != "--gateway-cache" })))
         }
 
         let account = PoolAccount(
@@ -1298,6 +1434,14 @@ struct PoolBarTests {
         assert(snapshot.accounts.first?.state == .quotaExceeded)
         assert(snapshot.overview?.totalTokens == overview.totalTokens && snapshot.usageByAccount[account.id] == usage)
         try await gatewayTests(home: home)
+        let gatewayDay = try cli("--gateway-cache", "usage", "--days", "1")
+        let reports = gatewayDay["gateway_reports"] as! [[String: Any]]
+        assert(reports.count == 1 && reports[0]["kind"] as? String == "cc-switch")
+        assert((reports[0]["total"] as? [String: Any])?["requests"] as? Int == 5)
+        assert((reports[0]["rows"] as? [[String: Any]])?.count == 5)
+        assert((gatewayDay["account_usage"] as? [[String: Any]])?.isEmpty == true)
+        let gatewayWeek = try cli("--gateway-cache", "usage", "--days", "7")
+        assert((gatewayWeek["gateway_reports"] as? [[String: Any]])?.isEmpty == true)
         print("Runtime cache and CLI tests passed")
     }
 

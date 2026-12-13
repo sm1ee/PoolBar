@@ -64,13 +64,15 @@ PoolBar는 단독 Direct 계정과 풀링된 서버 백엔드를 하나의 네�
 
 | 소스 | 설정 | 표시 항목 |
 | --- | --- | --- |
-| [CC Switch](https://github.com/farion1231/cc-switch) | 기본 DB 경로 `~/.cc-switch/cc-switch.db` | DB에 남은 프록시 요청의 건수, 토큰, 비용, 실패 및 차트. 가져온 CLI 세션과 일별 보관 통계는 제외합니다. |
-| [OmniRoute](https://github.com/cheaper-inference/OmniRoute) | 기본 포트 20128, **Allow Usage Command**를 허용한 API 키 | 키별 지출 한도와 해당 키에 공개된 공급자별 캐시 잔량. 캐시가 아직 없을 수 있습니다. |
-| [9router](https://github.com/decolua/9router) | 기본 포트 20128, `/api/usage/stats` 직접 조회 권한 | 기간별 요청, 입력·출력 토큰과 비용. 대시보드 로그인이 필요한 환경은 지원하지 않습니다. 기존 접근 제한은 유지하세요. |
-| [LiteLLM](https://github.com/BerriAI/litellm) | 기본 포트 4000, `/key/info`를 조회할 수 있는 가상 키 | 키의 지출액과 설정된 예산 잔량, 다음 갱신 시각 |
-| [opencodex](https://github.com/lidge-jun/opencodex) | 기본 포트 10100, 관리 API 토큰 | `/api/usage`의 기간별 요청, 토큰과 추정 비용. 시작·종료 시각을 지정할 수 있는 버전이 필요합니다. |
+| [CC Switch](https://github.com/farion1231/cc-switch) | **Auto-Detect** 또는 로컬 DB 경로 `~/.cc-switch/cc-switch.db` | 프록시 요청 수, 토큰, 비용, 실패 건수, 차트와 공급자·모델별 내역. 가져온 CLI 세션과 일별 보관 통계는 제외합니다. |
+| [OmniRoute](https://github.com/cheaper-inference/OmniRoute) | 기본 포트 20128, API 키 | **Allow Usage Command**로 키 한도와 공급자별 캐시 잔량을 조회합니다. **QUOTA_SELF_PANEL**과 **self:usage** 권한이 있으면 키별 요청·실패·비용과 공급자·모델·UTC 일자별 내역도 표시합니다. 두 조회는 각각 동작합니다. |
+| [9router](https://github.com/decolua/9router) | 기본 포트 20128, `/api/usage/stats` 직접 조회 권한 | 계정·공급자·모델별 요청, 토큰, 비용. 차트 API를 사용할 수 있으면 24시간은 시간별로, 7일·30일은 서버 날짜별로 표시합니다. 대시보드 로그인은 지원하지 않습니다. 기존 접근 제한은 유지하세요. |
+| [LiteLLM](https://github.com/BerriAI/litellm) | 기본 포트 4000, 가상 키 | `/key/info`에서 키 지출, 기간별 예산 잔량과 갱신 시각을 조회합니다. `/key/spend/report`가 허용되면 UTC 기준 오늘 또는 오늘을 포함한 7일·30일의 모델별 비용과 토큰을 표시합니다. 요청 수가 없고 날짜 기준이 달라 전체 합계에서 제외합니다. |
+| [opencodex](https://github.com/lidge-jun/opencodex) | 기본 포트 10100, 관리 API 토큰 | `/api/quota-pool`에서 캐시된 계정 상태·플랜·잔량을 조회합니다. 기간 지정이 가능하면 공급자·모델·계정 로그 라벨·날짜별 사용량을 표시합니다. 24시간·7일 차트는 API가 지원할 때 표시합니다. 계정 참조값과 로그 라벨은 따로 관리합니다. |
 
-다섯 연동은 모의 데이터로 검증한 실험 기능입니다. 소스별 상태는 `poolbar health --cached`, 잔량은 `poolbar status --cached`, 합계는 `poolbar usage --days 7`로 확인합니다. 통계만 제공하는 소스는 계정 수에 포함하지 않습니다. 같은 요청이 두 프록시를 거치면 한 곳만 활성화해 중복 집계를 피하세요. 성공·실패 건수가 없는 통계는 CLI JSON에서 해당 건수와 오류율을 생략합니다.
+메뉴 막대의 **Gateway Usage…**에서 소스와 기간을 선택하거나 `poolbar usage --days 7 --json`의 `gateway_reports`를 확인하세요. 분류별 내역은 같은 트래픽을 여러 기준으로 보여 주므로 합계에는 `total`을 사용하세요. 소스 상태는 `poolbar health --cached`, 한도는 `poolbar status --cached`에서 확인할 수 있습니다.
+
+다섯 연동은 모의 데이터로 검증한 실험 기능입니다. 과거 통계는 계정 수에 포함하지 않습니다. 같은 요청이 두 프록시를 거치면 한 곳만 활성화해 중복 집계를 피하세요. 성공·실패 건수가 없는 통계는 CLI JSON에서 해당 건수와 오류율을 생략합니다.
 
 ---
 

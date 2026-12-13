@@ -194,6 +194,7 @@ private struct CLIUsagePayload: Codable {
     let overview: CLIUsageOverview?
     let overviewIsLocalCLI: Bool?
     let accountUsage: [CLIAccountUsageEntry]
+    let gatewayReports: [GatewayUsageReport]
 }
 
 enum PoolBarCLI {
@@ -508,7 +509,7 @@ private final class PoolBarCLIController {
         guard !options.cached else { return false }
         let noRuntimeCache = store.fetchedAt == .distantPast
         let missingUsage = usagePeriod != nil && (store.runtimeUsagePeriod != usagePeriod
-            || (store.overview == nil && store.accountUsage.isEmpty))
+            || (store.overview == nil && store.accountUsage.isEmpty && store.gatewayReports.isEmpty))
         guard options.refresh || noRuntimeCache || missingUsage else { return false }
         await store.refresh(forceQuotas: options.refresh, usagePeriod: usagePeriod ?? store.runtimeUsagePeriod)
         await store.waitForLocalUsageScan()
@@ -575,7 +576,8 @@ private final class PoolBarCLIController {
             periodMismatch: periodMismatch,
             overview: overview,
             overviewIsLocalCLI: overview == nil ? nil : store.overviewIsLocalCLI,
-            accountUsage: entries
+            accountUsage: entries,
+            gatewayReports: periodMismatch ? [] : store.gatewayReports
         )
         if options.json {
             printJSON(payload, pretty: true)
@@ -826,6 +828,8 @@ private final class PoolBarCLIController {
             if let cost = overview.estimatedCost {
                 lines[0] += " · $\(String(format: "%.2f", cost))"
             }
+        } else if !payload.gatewayReports.isEmpty {
+            lines.append("Gateway reports")
         } else if !payload.accountUsage.isEmpty {
             lines.append("Usage \(payload.period) · account totals only")
         } else {
@@ -836,6 +840,25 @@ private final class PoolBarCLIController {
             lines.append("\(padded("ACCOUNT", 30)) \(padded("PROVIDER", 12)) REQUESTS  TOKENS  FAILURES")
             for entry in payload.accountUsage.sorted(by: { $0.tokens > $1.tokens }).prefix(12) {
                 lines.append("\(padded(entry.name, 30)) \(padded(entry.provider, 12)) \(entry.requests.formatted())  \(entry.tokens.formatted())  \(entry.failures.formatted())")
+            }
+        }
+        func metrics(_ value: GatewayUsageReport.Metrics) -> String {
+            var fields: [String] = []
+            if let count = value.requests { fields.append("\(count.formatted()) requests") }
+            fields.append("\(value.tokens.formatted()) tokens")
+            if let failures = value.failures { fields.append("\(failures.formatted()) failures") }
+            if let cost = value.costUSD { fields.append(String(format: "$%.4f", cost)) }
+            return fields.joined(separator: " · ")
+        }
+        for report in payload.gatewayReports {
+            lines.append("\n\(report.name) [\(report.kind.displayName)] · \(report.scope)")
+            lines.append("  Total · \(metrics(report.total))")
+            for group in GatewayUsageReport.Dimension.allCases {
+                let rows = report.rows.filter { $0.dimension == group }
+                for row in rows.prefix(12) {
+                    lines.append("  \(group.rawValue) · \(row.label) · \(metrics(row.metrics))")
+                }
+                if rows.count > 12 { lines.append("  … \(rows.count - 12) more · see --json") }
             }
         }
         return lines.joined(separator: "\n")

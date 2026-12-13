@@ -51,6 +51,7 @@ struct ServerSourceSnapshot {
     let overview: UsageOverview?
     let serverVersion: String?
     let statusSummary: String
+    var gatewayUsage: GatewayUsageReport?
 }
 
 struct ServerConnectionTestResult {

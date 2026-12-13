@@ -9,6 +9,7 @@ xcrun swiftc -O -assert-config Debug -parse-as-library \
   "$ROOT/LocalUsageScanner.swift" \
   "$ROOT/ProviderStatusMonitor.swift" \
   "$ROOT/DirectAuthService.swift" \
+  "$ROOT/GatewayUsage.swift" \
   "$ROOT/GatewaySources.swift" \
   "$ROOT/SourceClients.swift" \
   "$ROOT/AgentSkills.swift" \

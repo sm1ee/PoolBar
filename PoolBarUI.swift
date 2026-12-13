@@ -1607,7 +1607,10 @@ private final class PoolAccountsPanelView: NSView {
 
         var headerViews: [NSView] = [makeLabel("Accounts", size: 13, weight: .semibold), refreshControl, NSView.spacer(), meta]
         if let srcTitle = sourceFilterTitle, let srcAction = sourceFilterAction {
-            headerViews.append(HeaderChipButton(title: srcTitle, symbolName: "server.rack", active: sourceFilterActive, target: target, action: srcAction))
+            let button = HeaderChipButton(title: nil, symbolName: "server.rack", active: sourceFilterActive, target: target, action: srcAction)
+            button.toolTip = "\(srcTitle) · Click to filter accounts by source type"
+            button.setAccessibilityLabel(button.toolTip)
+            headerViews.append(button)
         }
         if let provTitle = providerFilterTitle, let provAction = providerFilterAction {
             headerViews.append(HeaderChipButton(title: provTitle, symbolName: "square.grid.2x2", active: providerFilterActive, target: target, action: provAction))
@@ -1839,6 +1842,79 @@ private final class MenuContentContainerView: NSView {
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
 }
 
+private struct GatewayUsageView: View {
+    @ObservedObject var store: PoolBarStore
+    @State private var selection = ""
+
+    var body: some View {
+        let reports = store.gatewayReports
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Gateway Usage").font(.title2.bold())
+                Spacer()
+                Picker("Period", selection: $store.preferences.periodRaw) {
+                    ForEach(UsagePeriod.allCases) { period in Text(period.shortLabel).tag(period.rawValue) }
+                }
+                .labelsHidden().pickerStyle(.segmented).frame(width: 170)
+                Button { Task { await store.refresh(forceQuotas: true) } } label: {
+                    Image(systemName: "arrow.clockwise")
+                }.disabled(store.refreshing).help("Refresh")
+            }
+            if store.runtimeUsagePeriod != store.preferences.period {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let report = reports.first(where: { $0.id == selection }) ?? reports.first {
+                Picker("Source", selection: Binding(get: { report.id }, set: { selection = $0 })) {
+                    ForEach(reports) { item in Text("\(item.name) · \(item.kind.displayName)").tag(item.id) }
+                }
+                Text(report.scope).font(.callout).foregroundStyle(.secondary)
+                usageLine("Total", report.total).fontWeight(.semibold)
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 9) {
+                        ForEach(GatewayUsageReport.Dimension.allCases, id: \.self) { group in
+                            let rows = report.rows.filter { $0.dimension == group }
+                            if !rows.isEmpty {
+                                Text("By \(group.rawValue)").font(.headline).padding(.top, 6)
+                                let maxTokens = rows.map(\.metrics.tokens).max() ?? 0
+                                LazyVStack(alignment: .leading, spacing: 9) {
+                                    ForEach(rows.indices, id: \.self) { index in
+                                        let row = rows[index]
+                                        usageLine(row.label, row.metrics)
+                                            .background(alignment: .leading) {
+                                                GeometryReader { geometry in
+                                                    RoundedRectangle(cornerRadius: 4)
+                                                        .fill(Color.accentColor.opacity(0.12))
+                                                        .frame(width: geometry.size.width * CGFloat(row.metrics.tokens) / CGFloat(max(1, maxTokens)))
+                                                }
+                                            }
+                                    }
+                                }
+                            }
+                        }
+                    }.padding(.trailing, 8)
+                }.id(report.id + report.period)
+                Text("Bars show tokens within each group. Each group describes the same traffic.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("No usage report for this period. Check the source permissions in Settings.")
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .padding(20).frame(minWidth: 600, minHeight: 380)
+    }
+
+    private func usageLine(_ name: String, _ metrics: GatewayUsageReport.Metrics) -> some View {
+        HStack(spacing: 12) {
+            Text(name).lineLimit(1).truncationMode(.middle).help(name)
+            Spacer(minLength: 2)
+            if let requests = metrics.requests { Text("\(requests.formatted()) req") }
+            if let failures = metrics.failures { Text(failures == 1 ? "1 error" : "\(failures.formatted()) errors") }
+            Text("\(metrics.tokens.formatted()) tokens")
+            if let cost = metrics.costUSD { Text(String(format: "$%.4f", cost)) }
+        }.monospacedDigit().padding(5).textSelection(.enabled)
+    }
+}
+
 // MARK: - App Delegate & Menu Controller
 
 @MainActor
@@ -1848,6 +1924,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private var statusItem: NSStatusItem!
     private var menu = NSMenu()
     private var settingsWindow: NSWindow?
+    private var gatewayWindow: NSWindow?
     private var cancellables: Set<AnyCancellable> = []
     private var refreshTimer: Timer?
     private var trackingMenu = false
@@ -1940,6 +2017,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     func windowWillClose(_ notification: Notification) {
+        if let win = notification.object as? NSWindow, win === gatewayWindow { gatewayWindow = nil }
         if let win = notification.object as? NSWindow, win === settingsWindow {
             settingsWindow = nil
         }
@@ -2113,6 +2191,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         let target = preferredAppearance()
         menu.appearance = target
         settingsWindow?.appearance = target
+        gatewayWindow?.appearance = target
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
@@ -2451,7 +2530,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         let screenVisibleH = (statusItem.button?.window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 800
         let incidentsH: CGFloat = activeIncidents.isEmpty ? 0 : (CGFloat(activeIncidents.count) * 32 + 12)
         let usageH: CGFloat = (prefs.showUsage && store.overview != nil) ? 168 : 0
-        let menuOverhead: CGFloat = 175 + incidentsH + usageH
+        let menuOverhead: CGFloat = 175 + incidentsH + usageH + (gatewaySummary == nil ? 0 : 24)
         let dynamicMaxAccountsH = max(240, screenVisibleH - menuOverhead)
 
         let accountsPanel = PoolAccountsPanelView(
@@ -2466,14 +2545,14 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             hiddenByFilterCount: hiddenByFilterCount,
             providerFilterTitle: distinctProviders.count > 1 ? (selectedProviderFilter?.displayName ?? (prioritizedProvider.map { "↑ \($0.displayName)" } ?? "All")) : nil,
             providerFilterActive: selectedProviderFilter != nil || prioritizedProvider != nil,
-            sourceFilterTitle: nil,
-            sourceFilterActive: false,
+            sourceFilterTitle: distinctSources.count > 1 ? (selectedSourceFilter?.displayName ?? "All sources") : nil,
+            sourceFilterActive: selectedSourceFilter != nil,
             target: self,
             refresh: #selector(refreshNow),
             sortAction: #selector(cycleSort),
             filterAction: #selector(toggleAttentionOnly),
             providerFilterAction: distinctProviders.count > 1 ? #selector(cycleProviderFilter) : nil,
-            sourceFilterAction: nil,
+            sourceFilterAction: distinctSources.count > 1 ? #selector(cycleSourceFilter) : nil,
             gatewaySummary: gatewaySummary,
             autoDetectAction: #selector(runAutoDetectAllAction),
             quickClaudeAction: #selector(quickAddClaudeAction),
@@ -2521,6 +2600,9 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         menu.addItem(.separator())
         if let totpServer = store.pendingTotpSource {
             menu.addItem(menuAction("Enter 2FA Code for \(totpServer.name)…", "lock.shield", #selector(promptPendingTotpAction(_:)), payload: totpServer))
+        }
+        if store.serverSources.contains(where: { $0.enabled && $0.kind.isReadOnlyGateway }) {
+            menu.addItem(menuAction("Gateway Usage…", "chart.bar", #selector(openGatewayUsage)))
         }
         menu.addItem(menuAction("Settings…", "gearshape", #selector(openSettings), key: ","))
         menu.addItem(menuAction("Check for Updates…", "arrow.triangle.2.circlepath", #selector(checkUpdates)))
@@ -2638,6 +2720,22 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     // MARK: - Actions
+
+    @objc private func openGatewayUsage() {
+        if gatewayWindow == nil {
+            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 540),
+                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            win.title = "PoolBar · Gateway Usage"
+            win.isReleasedWhenClosed = false
+            win.delegate = self
+            win.contentView = NSHostingView(rootView: GatewayUsageView(store: store))
+            win.center()
+            gatewayWindow = win
+        }
+        gatewayWindow?.appearance = preferredAppearance()
+        NSApp.activate(ignoringOtherApps: true)
+        gatewayWindow?.makeKeyAndOrderFront(nil)
+    }
 
     @objc private func refreshNow() { Task { await store.refresh(forceQuotas: true) } }
     @objc private func checkUpdates() { updater.checkForUpdates(interactive: true) }

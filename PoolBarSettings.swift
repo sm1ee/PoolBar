@@ -1148,7 +1148,7 @@ private extension PoolSourceKind {
     var credentialHint: String {
         switch self {
         case .sub2api: return "Sub2API admin API key (x-api-key)"
-        case .omniRoute: return "OmniRoute key with Allow Usage Command"
+        case .omniRoute: return "OmniRoute key with usage or quota access"
         case .liteLLM: return "LiteLLM virtual key"
         case .openCodex: return "opencodex management API token"
         default: return "Dashboard password (optional if open)"
@@ -1157,11 +1157,11 @@ private extension PoolSourceKind {
 
     var gatewayHint: String? {
         switch self {
-        case .ccSwitch: return "Local database · Retained proxy requests only. Imported sessions and daily rollups are excluded."
-        case .nineRouter: return "Usage totals only. Requires direct access to usage stats without dashboard login."
-        case .omniRoute: return "Key limits and cached provider quotas. Enable Allow Usage Command. Use HTTPS outside localhost."
-        case .liteLLM: return "Virtual key spend and remaining budget. Use the proxy root URL and HTTPS outside localhost."
-        case .openCodex: return "Usage totals for the selected period. Use the management URL and HTTPS outside localhost."
+        case .ccSwitch: return "Auto-Detect checks the default local database. Provider and model reports use retained proxy requests only."
+        case .nineRouter: return "Account, provider, model and chart data require direct read access to usage stats without dashboard login."
+        case .omniRoute: return "Allow Usage Command exposes quotas. Key statistics require QUOTA_SELF_PANEL and self:usage. Use HTTPS outside localhost."
+        case .liteLLM: return "Virtual key budgets and optional model spend by UTC date. Use the proxy root URL and HTTPS outside localhost."
+        case .openCodex: return "Cached account quotas, usage and charts. Use the management URL and HTTPS outside localhost."
         default: return nil
         }
     }

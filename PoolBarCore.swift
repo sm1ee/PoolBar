@@ -287,6 +287,7 @@ struct SourceHealth: Equatable, Codable {
     let error: String?
     var localNetworkBlocked = false
     var gatewayEndpoint: String?
+    var gatewayUsage: GatewayUsageReport?
 }
 
 enum PoolAccountState: Equatable, Codable {
