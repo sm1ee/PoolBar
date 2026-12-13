@@ -1472,6 +1472,7 @@ func serverPasswordKey(kind: PoolSourceKind, id: String) -> String {
     case .easyCLIProxyAPI: return EasyCLIProxyAPIClient.passwordKey(for: id)
     case .codexLB: return CodexLBClient.passwordKey(for: id)
     case .sub2api: return Sub2APIClient.passwordKey(for: id)
+    case .ccSwitch, .omniRoute, .nineRouter, .liteLLM, .openCodex: return "server.\(kind.rawValue).password.\(id)"
     case .direct: return "server.direct.password.\(id)"
     }
 }

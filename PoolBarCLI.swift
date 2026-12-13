@@ -166,13 +166,13 @@ private struct CLIUsagePoint: Codable {
 
 private struct CLIUsageOverview: Codable {
     let totalRequests: Int
-    let successCount: Int
-    let failureCount: Int
-    let canceledCount: Int
+    let successCount: Int?
+    let failureCount: Int?
+    let canceledCount: Int?
     let totalTokens: Int
     let estimatedCost: Double?
     let pricedRequests: Int?
-    let errorRatePercent: Double
+    let errorRatePercent: Double?
     let timeline: [CLIUsagePoint]
 }
 
@@ -557,13 +557,13 @@ private final class PoolBarCLIController {
         let overview = periodMismatch ? nil : store.overview.map {
             CLIUsageOverview(
                 totalRequests: $0.totalRequests,
-                successCount: $0.successCount,
-                failureCount: $0.failureCount,
-                canceledCount: $0.canceledCount,
+                successCount: $0.reportsOutcomes ? $0.successCount : nil,
+                failureCount: $0.reportsOutcomes ? $0.failureCount : nil,
+                canceledCount: $0.reportsOutcomes ? $0.canceledCount : nil,
                 totalTokens: $0.totalTokens,
                 estimatedCost: $0.estimatedCost,
                 pricedRequests: $0.pricedRequests,
-                errorRatePercent: $0.errorRate,
+                errorRatePercent: $0.reportsOutcomes ? $0.errorRate : nil,
                 timeline: $0.timeline.map { CLIUsagePoint(date: $0.date, tokens: $0.tokens) }
             )
         }
@@ -819,7 +819,10 @@ private final class PoolBarCLIController {
         var lines: [String] = []
         if let overview = payload.overview {
             let origin = payload.overviewIsLocalCLI == true ? " (Local CLI)" : ""
-            lines.append("Usage \(payload.period)\(origin): \(overview.totalRequests.formatted()) requests · \(overview.totalTokens.formatted()) tokens · \(String(format: "%.1f", overview.errorRatePercent))% errors")
+            lines.append("Usage \(payload.period)\(origin): \(overview.totalRequests.formatted()) requests · \(overview.totalTokens.formatted()) tokens")
+            if let rate = overview.errorRatePercent {
+                lines[0] += " · \(String(format: "%.1f", rate))% errors"
+            }
             if let cost = overview.estimatedCost {
                 lines[0] += " · $\(String(format: "%.2f", cost))"
             }

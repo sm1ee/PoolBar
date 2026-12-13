@@ -111,6 +111,11 @@ enum PoolSourceKind: String, Codable, CaseIterable, Identifiable {
     case easyCLIProxyAPI = "easycliproxyapi"
     case codexLB = "codex-lb"
     case sub2api = "sub2api"
+    case ccSwitch = "cc-switch"
+    case omniRoute = "omniroute"
+    case nineRouter = "9router"
+    case liteLLM = "litellm"
+    case openCodex = "opencodex"
 
     var id: Self { self }
 
@@ -120,16 +125,46 @@ enum PoolSourceKind: String, Codable, CaseIterable, Identifiable {
         case .easyCLIProxyAPI: return "CLIProxyAPI"
         case .codexLB: return "codex-lb"
         case .sub2api: return "Sub2API"
+        case .ccSwitch: return "CC Switch"
+        case .omniRoute: return "OmniRoute"
+        case .nineRouter: return "9router"
+        case .liteLLM: return "LiteLLM"
+        case .openCodex: return "opencodex"
         }
     }
 
     /// Sources written from the public docs/source only, never run against a live server.
-    var isExperimental: Bool { self == .sub2api }
+    var isExperimental: Bool { self == .sub2api || isReadOnlyGateway }
+
+    var isReadOnlyGateway: Bool {
+        switch self {
+        case .ccSwitch, .omniRoute, .nineRouter, .liteLLM, .openCodex: return true
+        default: return false
+        }
+    }
+
+    var requiresGatewayKey: Bool { self == .omniRoute || self == .liteLLM || self == .openCodex }
+
+    func normalizedEndpoint(_ raw: String) -> String? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if self == .ccSwitch {
+            guard value.hasPrefix("~/") || value.hasPrefix("/") else { return nil }
+            return (value as NSString).standardizingPath
+        }
+        guard let endpoint = normalizeServerURL(value) else { return nil }
+        guard isReadOnlyGateway else { return endpoint }
+        guard let url = URL(string: endpoint), let host = url.host, !host.isEmpty,
+              url.query == nil, url.fragment == nil,
+              (1...65535).contains(url.port ?? 80) else { return nil }
+        if requiresGatewayKey, url.scheme?.lowercased() != "https",
+           !["127.0.0.1", "localhost", "[::1]", "::1"].contains(host.lowercased()) { return nil }
+        return endpoint
+    }
 }
 
 struct PoolServerSourceConfig: Codable, Equatable, Identifiable {
     let id: String
-    var kind: PoolSourceKind // .easyCLIProxyAPI, .codexLB or .sub2api
+    var kind: PoolSourceKind
     var name: String
     var baseURL: String
     var enabled: Bool
@@ -251,6 +286,7 @@ struct SourceHealth: Equatable, Codable {
     let summary: String
     let error: String?
     var localNetworkBlocked = false
+    var gatewayEndpoint: String?
 }
 
 enum PoolAccountState: Equatable, Codable {
@@ -498,6 +534,10 @@ struct UsageOverview: Equatable {
             if a.date != b.date || a.tokens != b.tokens { return false }
         }
         return true
+    }
+
+    var reportsOutcomes: Bool {
+        countSum([successCount, failureCount, canceledCount]) == totalRequests
     }
 
     var errorRate: Double {
@@ -1741,7 +1781,7 @@ func deduplicatePoolAccounts(
     guard enabled else { return accounts }
     var serverIdentities: Set<String> = []
     var serverAccountIDs: Set<String> = []
-    for account in accounts where account.sourceKind != .direct && account.isActive(sourceHealth: sourceHealth) {
+    for account in accounts where account.sourceKind != .direct && !account.sourceKind.isReadOnlyGateway && account.isActive(sourceHealth: sourceHealth) {
         serverIdentities.insert(canonicalAccountIdentity(account))
         let sub = account.detailSubtitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if sub.contains("@") {

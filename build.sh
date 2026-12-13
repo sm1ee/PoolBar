@@ -18,6 +18,7 @@ SOURCES=(
   "$ROOT/LocalUsageScanner.swift"
   "$ROOT/ProviderStatusMonitor.swift"
   "$ROOT/DirectAuthService.swift"
+  "$ROOT/GatewaySources.swift"
   "$ROOT/SourceClients.swift"
   "$ROOT/PoolBarStore.swift"
   "$ROOT/PoolBarUpdater.swift"

@@ -46,7 +46,7 @@ Download the latest universal (`arm64` + `x86_64`) disk image from [GitHub Relea
 
 ---
 
-## Load Balancer & Proxy Support (`EasyCLIProxyAPI` / `CLIProxyAPI` & `codex-lb`)
+## Load Balancer & Proxy Support
 
 PoolBar unifies standalone Direct accounts with pooled server backends — replacing separate [CLIProxyAPI-Statusbar](https://github.com/sm1ee/CLIProxyAPI-Statusbar) and [codex-lb-statusbar](https://github.com/sm1ee/codex-lb-statusbar) apps in one native menu bar:
 
@@ -57,6 +57,20 @@ PoolBar unifies standalone Direct accounts with pooled server backends — repla
 
 - **1-Click Migration**: `Import Existing` automatically migrates saved server URLs and roles from `CLIProxyAPI-Statusbar` and `codex-lb-statusbar`.
 - **Multiple Servers Side by Side**: Connect multiple `EasyCLIProxyAPI` and `codex-lb` instances simultaneously alongside Direct & local CLI accounts with automatic deduplication.
+
+### Read-only sources
+
+In **Settings → Sources → Load Balancers & Proxies → + Add Server**, choose the type manually and use **Test Connection**. Enter the server root, including any reverse-proxy prefix. Keep API keys in the dedicated field. Use HTTPS for keys outside localhost.
+
+| Source | Input | What PoolBar reads |
+| --- | --- | --- |
+| [CC Switch](https://github.com/farion1231/cc-switch) | Local SQLite path, normally `~/.cc-switch/cc-switch.db` | Retained proxy requests, tokens, cost, failures and chart. Excludes imported CLI sessions and archived daily rollups. |
+| [OmniRoute](https://github.com/cheaper-inference/OmniRoute) | Port 20128 and an API key with **Allow Usage Command** | Key spending limits and cached provider quotas exposed to that key by `/api/usage/om-usage?format=json`. An empty quota cache is valid. |
+| [9router](https://github.com/decolua/9router) | Port 20128 with direct read access to `/api/usage/stats` | Requests, prompt plus completion tokens and cost for the selected period. Dashboard login is unsupported. Keep existing access controls in place. |
+| [LiteLLM](https://github.com/BerriAI/litellm) | Port 4000 and a virtual key permitted to read `/key/info` | Current key spend, remaining budget and next budget reset when configured. |
+| [opencodex](https://github.com/lidge-jun/opencodex) | Port 10100 and a management API token | Requests, tokens and estimated cost from `/api/usage` with explicit time bounds. Requires custom-window support. |
+
+These integrations are experimental and have been tested with fixtures. Check each source with `poolbar health --cached`, quota windows with `poolbar status --cached` and combined totals with `poolbar usage --days 7`. Aggregate reports do not create accounts. If two proxies report the same traffic, enable only one for accurate totals. When outcomes are missing, the CLI omits the corresponding JSON counts and error rate.
 
 ---
 

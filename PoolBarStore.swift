@@ -229,7 +229,7 @@ final class PoolBarStore: ObservableObject {
         let storedServers = load([PoolServerSourceConfig].self, key: Self.serversKey) ?? []
         let normalizedServers = storedServers.map { config -> PoolServerSourceConfig in
             var normalizedConfig = config
-            if let normalized = normalizeServerURL(config.baseURL) { normalizedConfig.baseURL = normalized }
+            if let normalized = config.kind.normalizedEndpoint(config.baseURL) { normalizedConfig.baseURL = normalized }
             return normalizedConfig
         }
         self.serverSources = normalizedServers
@@ -262,7 +262,10 @@ final class PoolBarStore: ObservableObject {
         // refresh. Never restore accounts for a disabled, removed or repointed server.
         let enabled = normalizedServers.filter(\.enabled)
         var obsolete = Set(sourceHealth.values.filter { health in
-            health.kind != .direct && !enabled.contains { $0.id == health.sourceID && $0.kind == health.kind }
+            health.kind != .direct && !enabled.contains {
+                $0.id == health.sourceID && $0.kind == health.kind &&
+                (health.gatewayEndpoint == nil || $0.baseURL == health.gatewayEndpoint)
+            }
         }.map(\.sourceID))
         for account in accounts where account.sourceKind != .direct {
             let endpoint = account.capabilities.dashboardURL.flatMap { normalizeServerURL($0.absoluteString) }
@@ -510,7 +513,10 @@ final class PoolBarStore: ObservableObject {
     }
 
     func addServerSource(kind: PoolSourceKind, name: String, rawURL: String, password: String?, loginRole: String = "admin") throws {
-        guard let normalized = normalizeServerURL(rawURL) else { throw SourceError.invalidURL }
+        guard let normalized = kind.normalizedEndpoint(rawURL) else { throw SourceError.invalidURL }
+        if kind.requiresGatewayKey && (password ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw SourceError.authFailed("Enter a \(kind.displayName) API key.")
+        }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let config = PoolServerSourceConfig(
             kind: kind,
@@ -519,26 +525,31 @@ final class PoolBarStore: ObservableObject {
             enabled: true,
             loginRole: loginRole
         )
-        if let password, !password.isEmpty {
-            let key = serverPasswordKey(kind: kind, id: config.id)
-            PoolBarKeychain.save(password, account: key)
-        }
+        try saveServerCredential(password, for: config)
         serverSources.append(config)
         Task { await refresh(forceQuotas: true) }
     }
 
-    func updateServerSource(_ updated: PoolServerSourceConfig, newPassword: String?) {
+    private func saveServerCredential(_ value: String?, for config: PoolServerSourceConfig) throws {
+        guard !config.kind.isReadOnlyGateway || config.kind.requiresGatewayKey, let value, !value.isEmpty else { return }
+        let key = serverPasswordKey(kind: config.kind, id: config.id)
+        guard PoolBarKeychain.save(value, account: key) else {
+            throw SourceError.invalidResponse("Could not save the credential. The source was not changed.")
+        }
+    }
+
+    func setServerEnabled(id: String, enabled: Bool) {
+        guard var config = serverSources.first(where: { $0.id == id }) else { return }
+        config.enabled = enabled
+        updateServerSource(config)
+    }
+
+    private func updateServerSource(_ updated: PoolServerSourceConfig) {
         guard let idx = serverSources.firstIndex(where: { $0.id == updated.id }) else { return }
-        var normalizedConfig = updated
-        if let norm = normalizeServerURL(updated.baseURL) { normalizedConfig.baseURL = norm }
-        serverSources[idx] = normalizedConfig
+        serverSources[idx] = updated
         cpaClients.removeValue(forKey: updated.id)?.invalidate()
         codexLBClients.removeValue(forKey: updated.id)?.invalidate()
         sub2apiClients.removeValue(forKey: updated.id)?.invalidate()
-        if let newPassword, !newPassword.isEmpty {
-            let key = serverPasswordKey(kind: updated.kind, id: updated.id)
-            PoolBarKeychain.save(newPassword, account: key)
-        }
         Task { await refresh(forceQuotas: true) }
     }
 
@@ -546,7 +557,7 @@ final class PoolBarStore: ObservableObject {
         guard serverSources.contains(where: { $0.id == updated.id }) else {
             throw SourceError.invalidResponse("Server not found.")
         }
-        guard let normalized = normalizeServerURL(updated.baseURL) else {
+        guard let normalized = updated.kind.normalizedEndpoint(updated.baseURL) else {
             throw SourceError.invalidURL
         }
         var normalizedConfig = updated
@@ -561,7 +572,8 @@ final class PoolBarStore: ObservableObject {
         guard serverSources.contains(where: { $0.id == normalizedConfig.id }) else {
             throw SourceError.invalidResponse("Server was removed.")
         }
-        updateServerSource(normalizedConfig, newPassword: newPassword)
+        try saveServerCredential(newPassword, for: normalizedConfig)
+        updateServerSource(normalizedConfig)
         return result
     }
 
@@ -569,6 +581,9 @@ final class PoolBarStore: ObservableObject {
         cpaClients.removeValue(forKey: id)?.invalidate()
         codexLBClients.removeValue(forKey: id)?.invalidate()
         sub2apiClients.removeValue(forKey: id)?.invalidate()
+        if let source = serverSources.first(where: { $0.id == id }), source.kind.requiresGatewayKey {
+            PoolBarKeychain.delete(account: serverPasswordKey(kind: source.kind, id: id))
+        }
         PoolBarKeychain.delete(account: EasyCLIProxyAPIClient.passwordKey(for: id))
         PoolBarKeychain.delete(account: CodexLBClient.passwordKey(for: id))
         PoolBarKeychain.delete(account: Sub2APIClient.passwordKey(for: id))
@@ -600,7 +615,7 @@ final class PoolBarStore: ObservableObject {
         loginRole: String = "admin",
         existingSourceID: String? = nil
     ) async throws -> ServerConnectionTestResult {
-        guard let normalized = normalizeServerURL(rawURL) else { throw SourceError.invalidURL }
+        guard let normalized = kind.normalizedEndpoint(rawURL) else { throw SourceError.invalidURL }
         let tempConfig = PoolServerSourceConfig(
             id: existingSourceID ?? UUID().uuidString,
             kind: kind,
@@ -609,10 +624,17 @@ final class PoolBarStore: ObservableObject {
             enabled: true,
             loginRole: loginRole
         )
+        if kind.requiresGatewayKey, let existingSourceID,
+           let saved = serverSources.first(where: { $0.id == existingSourceID }),
+           saved.baseURL != normalized, (password ?? "").isEmpty {
+            throw SourceError.authFailed("Enter the API key again for the new address.")
+        }
         let effectivePassword: String? = {
+            if kind.isReadOnlyGateway && !kind.requiresGatewayKey { return nil }
             if let password, !password.isEmpty { return password }
             if let existingSourceID {
-                return PoolBarKeychain.read(account: serverPasswordKey(kind: kind, id: existingSourceID))
+                let key = serverPasswordKey(kind: kind, id: existingSourceID)
+                return kind.requiresGatewayKey ? PoolBarKeychain.readActiveOnly(account: key) : PoolBarKeychain.read(account: key)
             }
             return nil
         }()
@@ -629,6 +651,10 @@ final class PoolBarStore: ObservableObject {
             let client = try Sub2APIClient(config: tempConfig)
             defer { client.invalidate() }
             return try await client.testConnection(password: effectivePassword)
+        case .ccSwitch, .nineRouter, .omniRoute, .liteLLM, .openCodex:
+            let report = try await GatewaySourceClient(config: tempConfig, key: effectivePassword)
+                .fetchSnapshot(period: preferences.period)
+            return ServerConnectionTestResult(version: nil, accountCount: report.accounts.count, summary: report.statusSummary)
         case .direct:
             throw SourceError.invalidURL
         }
@@ -677,8 +703,8 @@ final class PoolBarStore: ObservableObject {
         case .codexLB:
             let client = try codexLBClient(forID: account.sourceID)
             return try await client.startOAuth(account: account)
-        case .sub2api:
-            throw SourceError.invalidResponse("Re-authenticate this account in the Sub2API dashboard.")
+        case .sub2api, .ccSwitch, .nineRouter, .omniRoute, .liteLLM, .openCodex:
+            throw SourceError.invalidResponse("Re-authenticate this account in the source dashboard.")
         case .direct:
             throw SourceError.invalidResponse("Use direct sign-in for direct accounts.")
         }
@@ -692,7 +718,7 @@ final class PoolBarStore: ObservableObject {
         case .codexLB:
             let client = try codexLBClient(forID: session.sourceID)
             try await client.finishOAuth(session, callback: callback)
-        case .sub2api, .direct:
+        case .sub2api, .direct, .ccSwitch, .nineRouter, .omniRoute, .liteLLM, .openCodex:
             break
         }
         await refresh(forceQuotas: true)
@@ -804,6 +830,7 @@ final class PoolBarStore: ObservableObject {
             case cpa(PoolServerSourceConfig, EasyCLIProxyAPIClient)
             case codexLB(PoolServerSourceConfig, CodexLBClient)
             case sub2api(PoolServerSourceConfig, Sub2APIClient)
+            case gateway(PoolServerSourceConfig)
             case failed(PoolServerSourceConfig, String)
         }
         let serverJobs: [ServerJob] = enabledServers.compactMap { server in
@@ -815,6 +842,8 @@ final class PoolBarStore: ObservableObject {
                     return .codexLB(server, try codexLBClient(for: server))
                 case .sub2api:
                     return .sub2api(server, try sub2apiClient(for: server))
+                case .ccSwitch, .nineRouter, .omniRoute, .liteLLM, .openCodex:
+                    return .gateway(server)
                 case .direct:
                     return nil
                 }
@@ -846,6 +875,15 @@ final class PoolBarStore: ObservableObject {
                     case .sub2api(let server, let client):
                         do {
                             let snap = try await client.fetchSnapshot(period: period)
+                            return .success(server, snap)
+                        } catch {
+                            return .failure(server, error.localizedDescription, isLocalNetworkBlockedError(error))
+                        }
+                    case .gateway(let server):
+                        do {
+                            let key = server.kind.requiresGatewayKey
+                                ? PoolBarKeychain.readActiveOnly(account: serverPasswordKey(kind: server.kind, id: server.id)) : nil
+                            let snap = try await GatewaySourceClient(config: server, key: key).fetchSnapshot(period: period)
                             return .success(server, snap)
                         } catch {
                             return .failure(server, error.localizedDescription, isLocalNetworkBlockedError(error))
@@ -939,7 +977,7 @@ final class PoolBarStore: ObservableObject {
                     }
                     mergedAccounts.append(contentsOf: snap.accounts)
                     for (id, q) in snap.quotas {
-                        mergedQuotas[id] = q.mergingMetadata(from: mergedQuotas[id])
+                        mergedQuotas[id] = server.kind.isReadOnlyGateway ? q : q.mergingMetadata(from: mergedQuotas[id])
                         mergedErrors.remove(id)
                     }
                     for failedID in snap.failedQuotaIDs {
@@ -949,7 +987,8 @@ final class PoolBarStore: ObservableObject {
                     if let ov = snap.overview { overviews.append(ov) }
                     healthMap[server.id] = SourceHealth(
                         sourceID: server.id, name: server.name, kind: server.kind,
-                        ok: true, summary: snap.statusSummary, error: nil
+                        ok: true, summary: snap.statusSummary, error: nil,
+                        gatewayEndpoint: server.kind.isReadOnlyGateway ? server.baseURL : nil
                     )
                 case .totp(let server):
                     pendingTotpSource = server
@@ -1217,6 +1256,8 @@ final class PoolBarStore: ObservableObject {
                 let client = try sub2apiClient(forID: account.sourceID)
                 try await client.setSchedulable(account, schedulable: !nextDisabled)
                 await refresh(forceQuotas: !nextDisabled)
+            case .ccSwitch, .nineRouter, .omniRoute, .liteLLM, .openCodex:
+                throw SourceError.invalidResponse("Read-only source.")
             }
         } catch {
             restoreAccount(previousAccount)
@@ -1244,7 +1285,7 @@ final class PoolBarStore: ObservableObject {
                 let client = try codexLBClient(forID: account.sourceID)
                 try await client.updateRoutingPolicy(account, policy: next)
                 await refresh(forceQuotas: false)
-            case .direct, .sub2api:
+            case .direct, .sub2api, .ccSwitch, .nineRouter, .omniRoute, .liteLLM, .openCodex:
                 break
             }
         } catch {
@@ -1270,6 +1311,7 @@ final class PoolBarStore: ObservableObject {
     }
 
     func editNote(_ account: PoolAccount, value: String) async throws {
+        guard !account.sourceKind.isReadOnlyGateway else { throw SourceError.invalidResponse("Read-only source.") }
         guard mutatingAccounts[account.id] == nil else { return }
         mutatingAccounts[account.id] = .note
         defer { mutatingAccounts.removeValue(forKey: account.id) }
@@ -1298,7 +1340,7 @@ final class PoolBarStore: ObservableObject {
                 let client = try codexLBClient(forID: account.sourceID)
                 try await client.updateAlias(account, alias: trimmed)
                 await refresh(forceQuotas: false)
-            case .sub2api:
+            case .sub2api, .ccSwitch, .nineRouter, .omniRoute, .liteLLM, .openCodex:
                 break
             }
         } catch {
@@ -1342,7 +1384,7 @@ final class PoolBarStore: ObservableObject {
             let client = try cpaClient(forID: account.sourceID)
             try await client.refreshToken(for: account)
             await refresh(forceQuotas: true)
-        case .codexLB, .sub2api:
+        case .codexLB, .sub2api, .ccSwitch, .nineRouter, .omniRoute, .liteLLM, .openCodex:
             break
         }
     }
@@ -1384,8 +1426,8 @@ final class PoolBarStore: ObservableObject {
         case .codexLB:
             let client = try codexLBClient(forID: account.sourceID)
             result = try await client.consumeResetCredit(account, redeemRequestID: requestID)
-        case .sub2api:
-            throw SourceError.invalidResponse("Reset credits are not supported for Sub2API accounts.")
+        case .sub2api, .ccSwitch, .nineRouter, .omniRoute, .liteLLM, .openCodex:
+            throw SourceError.invalidResponse("This source does not support reset credits.")
         }
         await refresh(forceQuotas: true)
         return result

@@ -46,7 +46,7 @@ brew install --cask sm1ee/tap/poolbar
 
 ---
 
-## 로드밸런서 및 프록시 지원 (`EasyCLIProxyAPI` / `CLIProxyAPI` & `codex-lb`)
+## 로드밸런서 및 프록시 지원
 
 PoolBar는 단독 Direct 계정과 풀링된 서버 백엔드를 하나의 네이티브 메뉴바 앱으로 통합합니다. 별도의 [CLIProxyAPI-Statusbar](https://github.com/sm1ee/CLIProxyAPI-Statusbar)와 [codex-lb-statusbar](https://github.com/sm1ee/codex-lb-statusbar)를 하나로 대체할 수 있습니다.
 
@@ -57,6 +57,20 @@ PoolBar는 단독 Direct 계정과 풀링된 서버 백엔드를 하나의 네�
 
 - **원클릭 마이그레이션**: `Import Existing`으로 기존 `CLIProxyAPI-Statusbar` / `codex-lb-statusbar`에 저장된 서버 URL과 역할을 바로 불러옵니다.
 - **멀티 서버 동시 연결**: 여러 대의 `EasyCLIProxyAPI`와 `codex-lb` 서버를 Direct·로컬 CLI 계정과 함께 연결해도 동일 계정은 자동으로 중복 제거됩니다.
+
+### 읽기 전용 연동
+
+**Settings → Sources → Load Balancers & Proxies → + Add Server**에서 유형을 직접 선택하고 **Test Connection**으로 확인합니다. 서버 기본 주소에는 리버스 프록시 경로까지 포함합니다. 키는 전용 입력란에 넣고 로컬 컴퓨터 밖으로 키를 보낼 때는 HTTPS를 사용합니다.
+
+| 소스 | 설정 | 표시 항목 |
+| --- | --- | --- |
+| [CC Switch](https://github.com/farion1231/cc-switch) | 기본 DB 경로 `~/.cc-switch/cc-switch.db` | DB에 남은 프록시 요청의 건수, 토큰, 비용, 실패 및 차트. 가져온 CLI 세션과 일별 보관 통계는 제외합니다. |
+| [OmniRoute](https://github.com/cheaper-inference/OmniRoute) | 기본 포트 20128, **Allow Usage Command**를 허용한 API 키 | 키별 지출 한도와 해당 키에 공개된 공급자별 캐시 잔량. 캐시가 아직 없을 수 있습니다. |
+| [9router](https://github.com/decolua/9router) | 기본 포트 20128, `/api/usage/stats` 직접 조회 권한 | 기간별 요청, 입력·출력 토큰과 비용. 대시보드 로그인이 필요한 환경은 지원하지 않습니다. 기존 접근 제한은 유지하세요. |
+| [LiteLLM](https://github.com/BerriAI/litellm) | 기본 포트 4000, `/key/info`를 조회할 수 있는 가상 키 | 키의 지출액과 설정된 예산 잔량, 다음 갱신 시각 |
+| [opencodex](https://github.com/lidge-jun/opencodex) | 기본 포트 10100, 관리 API 토큰 | `/api/usage`의 기간별 요청, 토큰과 추정 비용. 시작·종료 시각을 지정할 수 있는 버전이 필요합니다. |
+
+다섯 연동은 모의 데이터로 검증한 실험 기능입니다. 소스별 상태는 `poolbar health --cached`, 잔량은 `poolbar status --cached`, 합계는 `poolbar usage --days 7`로 확인합니다. 통계만 제공하는 소스는 계정 수에 포함하지 않습니다. 같은 요청이 두 프록시를 거치면 한 곳만 활성화해 중복 집계를 피하세요. 성공·실패 건수가 없는 통계는 CLI JSON에서 해당 건수와 오류율을 생략합니다.
 
 ---
 

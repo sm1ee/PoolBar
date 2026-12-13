@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import SQLite3
 
 /// Serves only synthetic responses. The usage endpoints take longer than the menu's
 /// wait budget, while the account list is ready immediately.
@@ -36,6 +37,58 @@ private final class SlowUsageProtocol: URLProtocol {
     }
 
     override func stopLoading() { pending?.cancel() }
+}
+
+private final class GatewayProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        assert(request.httpMethod == "GET" && url.host == "fixture.invalid")
+        assert(!url.absoluteString.contains("sample-key"))
+        let auth = request.value(forHTTPHeaderField: "Authorization")
+        let status: Int
+        let json: String
+        switch url.path {
+        case "/proxy/key/info":
+            assert(auth == "Bearer sample-key" && url.query == nil)
+            status = 200
+            json = #"{"key":"sample-key","info":{"spend":3.5,"max_budget":10,"budget_reset_at":"2027-01-01T00:00:00Z","budget_duration":"30d","status":"active"}}"#
+        case "/expired/key/info":
+            status = 200
+            json = #"{"info":{"spend":0,"max_budget":null,"status":"expired"}}"#
+        case "/proxy/api/usage/om-usage":
+            assert(auth == "Bearer sample-key" && url.query == "format=json")
+            status = 200
+            json = #"{"allowed":true,"personal":{"fiveHourSpentUsd":2,"fiveHourLimitUsd":4,"dailySpentUsd":10,"dailyLimitUsd":10},"providers":[{"provider":"claude","connectionId":"123abc","quotas":{"Weekly":{"used":40,"total":200,"resetAt":"2027-01-01T00:00:00Z"},"5h":{"remainingPercentage":25}}}],"provider":{"provider":"claude","connectionId":"123abc","quotas":{"5h":{"usedPercentage":90}}}}"#
+        case "/denied/api/usage/om-usage":
+            status = 403
+            json = #"{"allowed":false,"error":{"message":"sample-key"}}"#
+        case "/empty/api/usage/om-usage":
+            status = 200
+            json = #"{"allowed":true,"personal":null,"provider":null,"providers":[]}"#
+        case "/proxy/api/usage/stats":
+            assert(auth == nil && url.query == "period=24h")
+            status = 200
+            json = #"{"totalRequests":3,"totalPromptTokens":300,"totalCompletionTokens":60,"totalCachedTokens":50,"totalCost":0.75}"#
+        case "/invalid/api/usage/stats":
+            status = 200
+            json = #"{"totalRequests":3,"totalPromptTokens":9223372036854775807,"totalCompletionTokens":1}"#
+        case "/proxy/api/usage":
+            assert(auth == "Bearer sample-key" && url.query == "since=1799913600000&until=1800000000000")
+            status = 200
+            json = #"{"customWindow":true,"since":1799913600000,"until":1800000000000,"summary":{"requests":5,"totalTokens":800,"estimatedCostUsd":0.5,"pricedRequests":4}}"#
+        case "/partial/api/usage":
+            status = 200
+            json = #"{"historyTruncated":true,"customWindow":true,"summary":{"requests":3,"totalTokens":1}}"#
+        default: fatalError("Unexpected gateway request")
+        }
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(json.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
 }
 
 @main
@@ -1038,6 +1091,102 @@ struct PoolBarTests {
     }
 
     @MainActor
+    static func gatewayTests(home: String) async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func fetch(_ kind: PoolSourceKind, _ path: String = "proxy", key: String? = "sample-key") async throws -> ServerSourceSnapshot {
+            let url = "https://fixture.invalid/" + path
+            let config = PoolServerSourceConfig(id: "test", kind: kind, name: "Test", baseURL: url)
+            let session = URLSessionConfiguration.ephemeral
+            session.protocolClasses = [GatewayProtocol.self]
+            return try await GatewaySourceClient(config: config, key: key)
+                .fetchSnapshot(period: .day, now: now, configuration: session)
+        }
+        assert(PoolSourceKind.liteLLM.normalizedEndpoint("http://example.org") == nil)
+        assert(PoolSourceKind.openCodex.normalizedEndpoint("http://127.0.0.1:10100/") == "http://127.0.0.1:10100")
+        assert(PoolSourceKind.omniRoute.normalizedEndpoint("https://example.org?sample=1") == nil)
+        assert(PoolSourceKind.ccSwitch.normalizedEndpoint("https://example.org") == nil)
+        let lite = try await fetch(.liteLLM)
+        let account = lite.accounts[0]
+        let budget = lite.quotas[account.id]!.windows[0]
+        assert(account.state == .available && budget.remaining == 65 && budget.reset != nil)
+        assert(!account.capabilities.canPauseResume && !account.capabilities.canReauth && !account.capabilities.canEditNote)
+        let encoded = try JSONEncoder().encode(lite.accounts)
+        assert(!String(decoding: encoded, as: UTF8.self).contains("sample-key"))
+        let expired = try await fetch(.liteLLM, "expired")
+        assert(expired.accounts[0].state == .unavailable && expired.quotas.values.first?.windows.isEmpty == true)
+        let omni = try await fetch(.omniRoute)
+        assert(omni.accounts.count == 2 && omni.accounts[0].state == .quotaExceeded)
+        assert(omni.quotas[omni.accounts[0].id]?.windows.map(\.remaining) == [50, 0])
+        assert(omni.accounts[1].providerKind == .claude)
+        assert(omni.quotas[omni.accounts[1].id]?.windows.map(\.remaining) == [25, 80])
+        let empty = try await fetch(.omniRoute, "empty")
+        assert(empty.accounts.isEmpty && empty.overview == nil)
+        let nine = try await fetch(.nineRouter)
+        assert(nine.accounts.isEmpty && nine.overview?.totalRequests == 3 && nine.overview?.totalTokens == 360)
+        let ocx = try await fetch(.openCodex)
+        assert(ocx.accounts.isEmpty && ocx.overview?.estimatedCost == 0.5 && ocx.overview?.pricedRequests == 4)
+        let combined = UsageOverview.merge([nine.overview!, ocx.overview!])
+        assert(combined?.totalTokens == 1160 && combined?.reportsOutcomes == false)
+        for (kind, path) in [(PoolSourceKind.omniRoute, "denied"), (.nineRouter, "invalid"), (.openCodex, "partial")] {
+            do {
+                _ = try await fetch(kind, path)
+                assertionFailure("Invalid report accepted")
+            } catch let error as SourceError {
+                assert(!error.localizedDescription.contains("sample-key"))
+            }
+        }
+        do {
+            _ = try await fetch(.liteLLM, key: nil)
+            assertionFailure("Missing key accepted")
+        } catch SourceError.authFailed {}
+
+        let file = URL(fileURLWithPath: home).appendingPathComponent("cc-switch.db")
+        var db: OpaquePointer?
+        assert(sqlite3_open(file.path, &db) == SQLITE_OK)
+        let setup = """
+        CREATE TABLE proxy_request_logs (created_at INTEGER, app_type TEXT, input_tokens INTEGER,
+            output_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER,
+            status_code INTEGER, total_cost_usd TEXT, data_source TEXT, input_token_semantics INTEGER);
+        INSERT INTO proxy_request_logs VALUES
+            (1799999950,'codex',100,10,20,10,200,'0.1','proxy',1),
+            (1799999951,'claude',100,10,20,10,503,'0.2','proxy',2),
+            (1799999952,'gemini',100,10,20,10,200,'0.3','proxy',0),
+            (1799999953,'codex',999,0,0,0,200,'0.5','codex_session',1),
+            (1800000001,'codex',999,0,0,0,200,'0.5','proxy',1),
+            (1799900000,'codex',30,0,0,0,200,'0.5','proxy',1);
+        """
+        assert(sqlite3_exec(db, setup, nil, nil, nil) == SQLITE_OK)
+        assert(sqlite3_close(db) == SQLITE_OK)
+        let original = try Data(contentsOf: file)
+        let config = PoolServerSourceConfig(id: "local", kind: .ccSwitch, name: "Local", baseURL: file.path)
+        let client = GatewaySourceClient(config: config, key: nil)
+        let day = try await client.fetchSnapshot(period: .day, now: now)
+        assert(day.accounts.isEmpty && day.overview?.totalRequests == 3 && day.overview?.totalTokens == 370)
+        assert(day.overview?.reportsOutcomes == true && day.overview?.failureCount == 1)
+        let week = try await client.fetchSnapshot(period: .week, now: now)
+        assert(week.overview?.totalTokens == 400)
+        assert((try? Data(contentsOf: file)) == original)
+        let defaults = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain) }
+        var fixture = defaults
+        fixture["poolbar.serverSources.v1"] = try JSONEncoder().encode([config])
+        UserDefaults.standard.setVolatileDomain(fixture, forName: UserDefaults.argumentDomain)
+        let store = PoolBarStore(mode: .cliUsage)
+        await store.refresh(usagePeriod: .day)
+        assert(store.sourceHealth[config.id]?.ok == true && store.overview != nil && !store.overviewIsLocalCLI)
+        assert(store.accounts.isEmpty)
+        var moved = config
+        moved.baseURL = file.path + ".missing"
+        fixture["poolbar.serverSources.v1"] = try JSONEncoder().encode([moved])
+        UserDefaults.standard.setVolatileDomain(fixture, forName: UserDefaults.argumentDomain)
+        let changed = PoolBarStore(mode: .cliUsage)
+        assert(changed.overview == nil)
+        await changed.refresh(usagePeriod: .day)
+        assert(changed.sourceHealth[config.id]?.ok == false && !FileManager.default.fileExists(atPath: moved.baseURL))
+        print("Read-only gateway tests passed")
+    }
+
+    @MainActor
     static func runtimeCacheTests() async throws {
         let fm = FileManager.default
         let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -1148,6 +1297,7 @@ struct PoolBarTests {
         let snapshot = try await client.fetchSnapshot(period: .day, includeQuotas: false, waitForUsage: true)
         assert(snapshot.accounts.first?.state == .quotaExceeded)
         assert(snapshot.overview?.totalTokens == overview.totalTokens && snapshot.usageByAccount[account.id] == usage)
+        try await gatewayTests(home: home)
         print("Runtime cache and CLI tests passed")
     }
 

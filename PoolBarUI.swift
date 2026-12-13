@@ -1491,7 +1491,7 @@ private final class PoolUsagePanelView: NSView {
             metric("Est. cost", overview.estimatedCost.map(currencyText) ?? "—"),
             metric("Tokens", compactNumber(overview.totalTokens)),
             metric("Requests", compactNumber(overview.totalRequests)),
-            metric("Error rate", String(format: "%.1f%%", overview.errorRate)),
+            metric("Error rate", overview.reportsOutcomes ? String(format: "%.1f%%", overview.errorRate) : "—"),
         ])
         metrics.orientation = .horizontal; metrics.distribution = .fillEqually
         metrics.translatesAutoresizingMaskIntoConstraints = false
@@ -1507,11 +1507,15 @@ private final class PoolUsagePanelView: NSView {
         ])
         axis.orientation = .horizontal; axis.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(axis)
+        if overview.timeline.isEmpty {
+            graph.isHidden = true
+            axis.isHidden = true
+        }
 
         let pad = VisualStyle.horizontalInset
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: VisualStyle.menuWidth),
-            heightAnchor.constraint(equalToConstant: 156),
+            heightAnchor.constraint(equalToConstant: overview.timeline.isEmpty ? 100 : 156),
             header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
             header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
             header.topAnchor.constraint(equalTo: topAnchor, constant: 6),
@@ -1559,6 +1563,7 @@ private final class PoolAccountsPanelView: NSView {
         filterAction: Selector,
         providerFilterAction: Selector?,
         sourceFilterAction: Selector?,
+        gatewaySummary: String? = nil,
         autoDetectAction: Selector? = nil,
         quickClaudeAction: Selector? = nil,
         quickCodexAction: Selector? = nil,
@@ -1569,7 +1574,7 @@ private final class PoolAccountsPanelView: NSView {
         let showFilterNotice = attentionOnly && hiddenByFilterCount > 0
         let filterNoticeHeight: CGFloat = showFilterNotice ? 28 : 0
         let chrome: CGFloat = 38 + filterNoticeHeight
-        let showOnboarding = cards.isEmpty && total == 0 && autoDetectAction != nil
+        let showOnboarding = cards.isEmpty && total == 0 && gatewaySummary == nil && autoDetectAction != nil
         let emptyHeight: CGFloat = showOnboarding ? 124 : 64
         let listHeight = cards.isEmpty ? emptyHeight : cards.reduce(CGFloat(0)) { $0 + $1.cardHeight } + CGFloat(max(0, cards.count - 1)) * gap
         let firstFour = cards.prefix(4)
@@ -1700,7 +1705,7 @@ private final class PoolAccountsPanelView: NSView {
                 ])
             } else {
                 let empty = makeLabel(
-                    total > 0 ? "No accounts match the active filter." : "Open Settings… to sign in directly or connect EasyCLIProxyAPI / codex-lb.",
+                    total > 0 ? "No accounts match the active filter." : (gatewaySummary ?? "Open Settings… to sign in directly or connect a server."),
                     size: 11.5, color: VisualStyle.textSecondary
                 )
                 empty.lineBreakMode = .byWordWrapping; empty.maximumNumberOfLines = 2
@@ -2354,9 +2359,18 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         button.toolTip = buildStatusBarTooltip(accounts: counted, prefs: prefs)
     }
 
+    private var gatewaySummary: String? {
+        let sources = store.serverSources.filter { $0.enabled && $0.kind.isReadOnlyGateway }
+        guard !sources.isEmpty else { return nil }
+        return sources.map { source in
+            guard let health = store.sourceHealth[source.id] else { return source.name }
+            return health.ok ? health.summary : "\(source.name) · \(health.error ?? "Offline")"
+        }.joined(separator: "\n")
+    }
+
     private func buildStatusBarTooltip(accounts: [PoolAccount], prefs: PoolPreferences) -> String {
         guard !accounts.isEmpty else {
-            return "PoolBar — Click to auto-detect local tools or connect servers"
+            return gatewaySummary ?? "PoolBar — Click to auto-detect local tools or connect servers"
         }
         let minimums = accounts.compactMap { remaining($0) }
         let average: Double = minimums.isEmpty ? 0 : minimums.reduce(0, +) / Double(minimums.count)
@@ -2460,6 +2474,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             filterAction: #selector(toggleAttentionOnly),
             providerFilterAction: distinctProviders.count > 1 ? #selector(cycleProviderFilter) : nil,
             sourceFilterAction: nil,
+            gatewaySummary: gatewaySummary,
             autoDetectAction: #selector(runAutoDetectAllAction),
             quickClaudeAction: #selector(quickAddClaudeAction),
             quickCodexAction: #selector(quickAddCodexAction),

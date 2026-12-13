@@ -249,7 +249,7 @@ struct PoolBarSettingsView: View {
             }
 
             if store.serverSources.isEmpty {
-                Text("No EasyCLIProxyAPI, codex-lb or Sub2API servers added.")
+                Text("No load balancers or proxies added.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 6)
@@ -267,19 +267,21 @@ struct PoolBarSettingsView: View {
     private var addServerForm: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("URL:").frame(width: 72, alignment: .trailing)
-                TextField("Paste server URL (e.g. 127.0.0.1:9317 or :2455)", text: $newServerURL)
+                Text(newServerKind == .ccSwitch ? "Database:" : "URL:").frame(width: 72, alignment: .trailing)
+                TextField(defaultServerURL(for: newServerKind), text: $newServerURL)
                     .onValueChange(of: newServerURL) { updatedURL in
                         if updatedURL != detectedInfo?.baseURL {
                             detectedInfo = nil
                             newServerLocalNetworkBlocked = false
                         }
                     }
-                Button(detectingServer ? "Detecting…" : "Detect") {
-                    detectNewServer()
+                if !newServerKind.isReadOnlyGateway {
+                    Button(detectingServer ? "Detecting…" : "Detect") {
+                        detectNewServer()
+                    }
+                    .controlSize(.small)
+                    .disabled(detectingServer || newServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                .controlSize(.small)
-                .disabled(detectingServer || newServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             HStack {
                 Text("Type:").frame(width: 72, alignment: .trailing)
@@ -287,15 +289,23 @@ struct PoolBarSettingsView: View {
                     Text("EasyCLIProxyAPI").tag(PoolSourceKind.easyCLIProxyAPI)
                     Text("codex-lb").tag(PoolSourceKind.codexLB)
                     Text("Sub2API (not tested)").tag(PoolSourceKind.sub2api)
+                    ForEach(PoolSourceKind.allCases.filter(\.isReadOnlyGateway)) { kind in
+                        Text(kind.displayName + " · Read only").tag(kind)
+                    }
                 }
                 .labelsHidden()
+                .disabled(detectingServer || testingNewServer)
                 .onValueChange(of: newServerKind) { kind in
                     if suppressKindChangeClear {
                         suppressKindChangeClear = false
                         return
                     }
-                    let defaults = ["http://127.0.0.1:9317", "http://127.0.0.1:2455", "http://127.0.0.1:8080"]
-                    if defaults.contains(newServerURL) {
+                    detectedInfo = nil
+                    newServerPassword = ""
+                    formError = nil
+                    let defaults = PoolSourceKind.allCases.map { defaultServerURL(for: $0) }
+                    if defaults.contains(newServerURL) || newServerURL.isEmpty || kind == .ccSwitch
+                        || newServerURL.hasPrefix("/") || newServerURL.hasPrefix("~/") {
                         newServerURL = defaultServerURL(for: kind)
                     }
                     newServerTestMessage = nil
@@ -323,10 +333,13 @@ struct PoolBarSettingsView: View {
                     .frame(width: 160)
                 }
             }
-            if detectedInfo == nil || detectedInfo?.authRequired == true {
+            if let hint = newServerKind.gatewayHint {
+                Text(hint).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if newServerKind.usesCredentialField && detectedInfo?.authRequired != false {
                 HStack {
-                    Text(newServerKind == .sub2api ? "Admin Key:" : "Password:").frame(width: 72, alignment: .trailing)
-                    SecureField(newServerKind == .sub2api ? "Sub2API admin API key (x-api-key)" : "Dashboard password (optional if open)", text: $newServerPassword)
+                    Text(newServerKind.credentialLabel).frame(width: 72, alignment: .trailing)
+                    SecureField(newServerKind.credentialHint, text: $newServerPassword)
                 }
             }
             if let formError {
@@ -391,7 +404,7 @@ struct PoolBarSettingsView: View {
 
     private func connectNewServerSmart() {
         formError = nil
-        if detectedInfo != nil {
+        if newServerKind.isReadOnlyGateway || detectedInfo != nil {
             commitNewServer(kind: newServerKind, name: newServerName, url: newServerURL)
             return
         }
@@ -412,8 +425,11 @@ struct PoolBarSettingsView: View {
     }
 
     private func commitNewServer(kind: PoolSourceKind, name: String, url: String) {
-        if let normalized = normalizeServerURL(url),
-           store.serverSources.contains(where: { $0.kind == kind && (normalizeServerURL($0.baseURL) ?? $0.baseURL) == normalized }) {
+        guard let normalized = kind.normalizedEndpoint(url) else {
+            formError = kind.gatewayHint ?? "Please enter a valid http(s) URL."
+            return
+        }
+        if store.serverSources.contains(where: { $0.kind == kind && (kind.normalizedEndpoint($0.baseURL) ?? $0.baseURL) == normalized }) {
             formError = "This \(kind.displayName) server URL is already added."
             return
         }
@@ -489,6 +505,8 @@ struct PoolBarSettingsView: View {
                             .lineLimit(3)
                     } else if let err = health?.error {
                         Text(err).font(.caption2).foregroundStyle(.orange).lineLimit(3)
+                    } else if server.kind.isReadOnlyGateway, let health, health.ok {
+                        Text(health.summary).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                     }
                     if health?.localNetworkBlocked == true || (health?.ok != true && localNetworkBlockedServerIDs.contains(server.id)) {
                         Button("Open Local Network Settings…") {
@@ -528,9 +546,7 @@ struct PoolBarSettingsView: View {
                 Toggle("", isOn: Binding(
                     get: { server.enabled },
                     set: { enabled in
-                        var copy = server
-                        copy.enabled = enabled
-                        store.updateServerSource(copy, newPassword: nil)
+                        store.setServerEnabled(id: server.id, enabled: enabled)
                     }
                 ))
                 .labelsHidden()
@@ -553,8 +569,8 @@ struct PoolBarSettingsView: View {
                             .onSubmit { saveEditedServer(server) }
                     }
                     HStack {
-                        Text("URL:").font(.caption).frame(width: 68, alignment: .trailing)
-                        TextField("http://127.0.0.1:9317", text: $editURL)
+                        Text(server.kind == .ccSwitch ? "Database:" : "URL:").font(.caption).frame(width: 68, alignment: .trailing)
+                        TextField(defaultServerURL(for: server.kind), text: $editURL)
                             .controlSize(.small)
                             .onSubmit { saveEditedServer(server) }
                     }
@@ -571,11 +587,13 @@ struct PoolBarSettingsView: View {
                             .frame(width: 150)
                         }
                     }
-                    HStack {
-                        Text("Password:").font(.caption).frame(width: 68, alignment: .trailing)
-                        SecureField("Leave blank to keep saved password", text: $editPassword)
-                            .controlSize(.small)
-                            .onSubmit { saveEditedServer(server) }
+                    if server.kind.usesCredentialField {
+                        HStack {
+                            Text(server.kind.credentialLabel).font(.caption).frame(width: 68, alignment: .trailing)
+                            SecureField("Leave blank to keep the saved credential", text: $editPassword)
+                                .controlSize(.small)
+                                .onSubmit { saveEditedServer(server) }
+                        }
                     }
                     if let editError {
                         Text(editError).font(.caption2).foregroundStyle(.red)
@@ -613,7 +631,7 @@ struct PoolBarSettingsView: View {
         Task {
             defer { testingNewServer = false }
             var kind = newServerKind
-            if detectedInfo == nil, let info = await store.probeServer(rawURL: rawURL) {
+            if !kind.isReadOnlyGateway, detectedInfo == nil, let info = await store.probeServer(rawURL: rawURL) {
                 detectedInfo = info
                 kind = info.kind
                 if newServerKind != info.kind {
@@ -639,8 +657,8 @@ struct PoolBarSettingsView: View {
     }
 
     private func saveEditedServer(_ server: PoolServerSourceConfig) {
-        guard let normalized = normalizeServerURL(editURL) else {
-            editError = "Please enter a valid http(s) URL."
+        guard let normalized = server.kind.normalizedEndpoint(editURL) else {
+            editError = server.kind.gatewayHint ?? "Please enter a valid http(s) URL."
             return
         }
         var updated = server
@@ -1111,6 +1129,40 @@ private func defaultServerURL(for kind: PoolSourceKind) -> String {
     switch kind {
     case .codexLB: return "http://127.0.0.1:2455"
     case .sub2api: return "http://127.0.0.1:8080"
+    case .ccSwitch: return "~/.cc-switch/cc-switch.db"
+    case .omniRoute, .nineRouter: return "http://127.0.0.1:20128"
+    case .liteLLM: return "http://127.0.0.1:4000"
+    case .openCodex: return "http://127.0.0.1:10100"
     default: return "http://127.0.0.1:9317"
+    }
+}
+
+private extension PoolSourceKind {
+    var usesCredentialField: Bool { !isReadOnlyGateway || requiresGatewayKey }
+
+    var credentialLabel: String {
+        if self == .sub2api { return "Admin Key:" }
+        return requiresGatewayKey ? "API Key:" : "Password:"
+    }
+
+    var credentialHint: String {
+        switch self {
+        case .sub2api: return "Sub2API admin API key (x-api-key)"
+        case .omniRoute: return "OmniRoute key with Allow Usage Command"
+        case .liteLLM: return "LiteLLM virtual key"
+        case .openCodex: return "opencodex management API token"
+        default: return "Dashboard password (optional if open)"
+        }
+    }
+
+    var gatewayHint: String? {
+        switch self {
+        case .ccSwitch: return "Local database · Retained proxy requests only. Imported sessions and daily rollups are excluded."
+        case .nineRouter: return "Usage totals only. Requires direct access to usage stats without dashboard login."
+        case .omniRoute: return "Key limits and cached provider quotas. Enable Allow Usage Command. Use HTTPS outside localhost."
+        case .liteLLM: return "Virtual key spend and remaining budget. Use the proxy root URL and HTTPS outside localhost."
+        case .openCodex: return "Usage totals for the selected period. Use the management URL and HTTPS outside localhost."
+        default: return nil
+        }
     }
 }
