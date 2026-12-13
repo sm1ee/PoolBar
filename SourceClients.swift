@@ -91,7 +91,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
     // server. They run in the background and are served from this cache so they never hold up the
     // account list and quotas.
     private var usageStats: (key: String, at: Date, upstream: [String: Any]?, overview: [String: Any]?)?
-    private var usageStatsInFlight = false
+    private var usageStatsTask: (key: String, id: UUID, task: Task<Void, Never>)?
     private var usageStatsHandler: (@Sendable () -> Void)?
     private let cookieStorage: HTTPCookieStorage?
     private var loginTask: Task<String?, Error>?
@@ -100,7 +100,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
     /// app launches so a restart does not have to log in again.
     private static let loginTimeout: TimeInterval = 120
     private static let loginWaitBudget: TimeInterval = 4
-    private var usageStatsFailedAt: Date?
+    private var usageStatsFailure: (key: String, at: Date)?
     private static let usageStatsTTL: TimeInterval = 300
     private static let usageStatsRetryAfterFailure: TimeInterval = 120
     private static let usageStatsTimeout: TimeInterval = 90
@@ -110,13 +110,13 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
     private var modelCountInFlight = false
     private static let modelCountTTL: TimeInterval = 600
 
-    init(config: PoolServerSourceConfig) throws {
+    init(config: PoolServerSourceConfig, sessionConfiguration: URLSessionConfiguration = .ephemeral) throws {
         guard let normalized = normalizeServerURL(config.baseURL), let url = URL(string: normalized) else {
             throw SourceError.invalidURL
         }
         self.config = config
         self.baseURL = url
-        let cfg = URLSessionConfiguration.ephemeral
+        let cfg = sessionConfiguration
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 130
         cfg.urlCache = nil
@@ -192,7 +192,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         )
     }
 
-    func ensureAuthenticated(password: String? = nil, forceLogin: Bool = false) async throws -> String? {
+    func ensureAuthenticated(password: String? = nil, forceLogin: Bool = false, waitForLogin: Bool = false) async throws -> String? {
         if !forceLogin {
             let cached = lock.withLock { (authenticated, cachedVersion) }
             if cached.0 { return cached.1 }
@@ -214,6 +214,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             loginTask = created
             return created
         }
+        if waitForLogin { return try await task.value }
         let deadline = Date().addingTimeInterval(Self.loginWaitBudget)
         while Date() < deadline, lock.withLock({ loginTask != nil && !authenticated }) {
             try? await Task.sleep(for: .milliseconds(100))
@@ -253,15 +254,15 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         return value
     }
 
-    func fetchSnapshot(period: UsagePeriod, includeQuotas: Bool) async throws -> ServerSourceSnapshot {
-        let version = try await ensureAuthenticated()
+    func fetchSnapshot(period: UsagePeriod, includeQuotas: Bool, waitForUsage: Bool = false) async throws -> ServerSourceSnapshot {
+        let version = try await ensureAuthenticated(waitForLogin: waitForUsage)
         let target = try await connection(forceRefresh: true)
         let managementRevision = target.remote ? target.revision : nil
         let end = Date()
         let args: [String: Any] = ["targetRevision": target.revision, "query": period.easyCPAQuery(ending: end)]
 
         let statsKey = "\(target.revision)|\(period.rawValue)"
-        startUsageStatsRefreshIfNeeded(key: statsKey, args: args)
+        let statsTask = startUsageStatsRefreshIfNeeded(key: statsKey, args: args)
         async let credTask = management("/credentials", revision: managementRevision)
         startModelCountRefreshIfNeeded(revision: managementRevision)
         async let coreTask = try? rpcObject("get_core_status")
@@ -354,10 +355,15 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         }
         let liveQuotasFetched = !includeQuotas || liveAttempted == 0 || liveSucceeded > 0
 
-        // With no numbers cached for this period yet, give the statistics fetch a short chance to land.
-        let statsDeadline = Date().addingTimeInterval(Self.usageStatsWaitBudget)
-        while Date() < statsDeadline, lock.withLock({ usageStatsInFlight && usageStats?.key != statsKey }) {
-            try? await Task.sleep(for: .milliseconds(100))
+        // A one-shot usage command exits after printing. Join the bounded RPCs instead
+        // of returning local log totals while the server is still computing its reply.
+        if waitForUsage {
+            await statsTask?.value
+        } else {
+            let statsDeadline = Date().addingTimeInterval(Self.usageStatsWaitBudget)
+            while Date() < statsDeadline, lock.withLock({ usageStatsTask?.key == statsKey && usageStats?.key != statsKey }) {
+                try await Task.sleep(for: .milliseconds(100))
+            }
         }
         let stats = lock.withLock { usageStats?.key == statsKey ? usageStats : nil }
         var usageByAuth: [String: AccountUsage] = [:]
@@ -403,31 +409,42 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         lock.withLock { usageStatsHandler = handler }
     }
 
-    private func startUsageStatsRefreshIfNeeded(key: String, args: [String: Any]) {
-        let shouldStart: Bool = lock.withLock {
-            if usageStatsInFlight { return false }
-            if let cached = usageStats, cached.key == key, Date().timeIntervalSince(cached.at) < Self.usageStatsTTL { return false }
-            if let failed = usageStatsFailedAt, Date().timeIntervalSince(failed) < Self.usageStatsRetryAfterFailure { return false }
-            usageStatsInFlight = true
-            return true
-        }
-        guard shouldStart else { return }
-        nonisolated(unsafe) let requestArgs = args
-        Task { [weak self] in
-            guard let self else { return }
-            async let upstream = try? self.rpcObject("get_usage_analysis", args: requestArgs, timeout: Self.usageStatsTimeout)
-            async let overview = try? self.rpcObject("get_usage_overview", args: requestArgs, timeout: Self.usageStatsTimeout)
-            let (u, o) = await (upstream, overview)
-            let handler: (@Sendable () -> Void)? = self.lock.withLock {
-                defer { self.usageStatsInFlight = false }
-                guard u != nil || o != nil else { self.usageStatsFailedAt = Date(); return nil }
-                self.usageStatsFailedAt = nil
-                let previous = self.usageStats?.key == key ? self.usageStats : nil
-                self.usageStats = (key, Date(), u ?? previous?.upstream, o ?? previous?.overview)
-                return previous == nil ? self.usageStatsHandler : nil
+    private func startUsageStatsRefreshIfNeeded(key: String, args: [String: Any]) -> Task<Void, Never>? {
+        // A period switch must never join (or inherit the retry delay of) another period.
+        var superseded: Task<Void, Never>?
+        defer { superseded?.cancel() }
+        return lock.withLock {
+            if let current = usageStatsTask, current.key == key { return current.task }
+            superseded = usageStatsTask?.task
+            usageStatsTask = nil
+            if let cached = usageStats, cached.key == key, Date().timeIntervalSince(cached.at) < Self.usageStatsTTL { return nil }
+            if let failure = usageStatsFailure, failure.key == key,
+               Date().timeIntervalSince(failure.at) < Self.usageStatsRetryAfterFailure { return nil }
+            let id = UUID()
+            let task = Task { [weak self] in
+                guard let self else { return }
+                await self.refreshUsageStats(key: key, id: id, args: args)
             }
-            handler?()
+            usageStatsTask = (key, id, task)
+            return task
         }
+    }
+
+    private func refreshUsageStats(key: String, id: UUID, args: [String: Any]) async {
+        nonisolated(unsafe) let requestArgs = args
+        async let upstream = try? rpcObject("get_usage_analysis", args: requestArgs, timeout: Self.usageStatsTimeout)
+        async let overview = try? rpcObject("get_usage_overview", args: requestArgs, timeout: Self.usageStatsTimeout)
+        let (u, o) = await (upstream, overview)
+        let handler: (@Sendable () -> Void)? = lock.withLock {
+            guard usageStatsTask?.id == id else { return nil }
+            usageStatsTask = nil
+            guard u != nil || o != nil else { usageStatsFailure = (key, Date()); return nil }
+            usageStatsFailure = nil
+            let previous = usageStats?.key == key ? usageStats : nil
+            usageStats = (key, Date(), u ?? previous?.upstream, o ?? previous?.overview)
+            return previous == nil ? usageStatsHandler : nil
+        }
+        handler?()
     }
 
     private func startModelCountRefreshIfNeeded(revision: Int?) {
@@ -763,6 +780,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         let state: PoolAccountState = disabled ? .paused
             : requiresLogin ? .reauthRequired
             : inCooldown ? .cooling
+            : (status == "quota_exceeded" || status == "rate_limited") ? .quotaExceeded
             : (unavailable || status == "error" || status == "unavailable") ? .unavailable
             : (status.isEmpty || status == "active" || status == "ready" || status == "ok") ? .available
             : .unknown
@@ -1275,7 +1293,8 @@ final class CodexLBClient: @unchecked Sendable {
         let parsedOverview: UsageOverview? = metricsObj.map { m in
             let reqs = max(0, quotaInt(m["requests"]) ?? 0)
             let errRate = min(100, max(0, quotaNumber(m["errorRate"]) ?? 0))
-            let fails = min(reqs, max(0, Int((Double(reqs) * errRate / 100.0).rounded())))
+            let estimatedFailures = (Double(reqs) * errRate / 100.0).rounded()
+            let fails = min(reqs, Int(exactly: estimatedFailures) ?? reqs)
             return UsageOverview(
                 totalRequests: reqs,
                 successCount: max(0, reqs - fails),

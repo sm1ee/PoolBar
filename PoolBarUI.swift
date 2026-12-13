@@ -1919,7 +1919,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         rebuildMenu()
 
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.store.refresh(forceQuotas: false) }
+            Task { @MainActor in await self?.store.refreshIfIdle() }
         }
         Task {
             await store.refresh(forceQuotas: true)
@@ -2326,7 +2326,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }
 
         let sparkPoints = prefs.showSparkline
-            ? (store.overview?.tokenSeries(period: prefs.period, now: store.fetchedAt) ?? [])
+            ? (store.overview?.tokenSeries(period: store.runtimeUsagePeriod, now: store.fetchedAt) ?? [])
             : []
 
         if let img = renderStatusBarImage(
@@ -2400,12 +2400,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         if let sf = selectedSourceFilter { filtered = filtered.filter { $0.sourceKind == sf } }
         let preAttentionCount = filtered.count
         if prefs.attentionOnly {
-            filtered = filtered.filter { acct in
-                if acct.state == .paused { return false }
-                let sourceOffline = store.sourceHealth[acct.sourceID]?.ok == false
-                return acct.state != .available || acct.inCooldown || sourceOffline
-                    || (remaining(acct).map { $0 < 30 } ?? false) || store.quotaErrors.contains(acct.id)
-            }
+            filtered = filtered.filter { store.needsAttention($0) }
         }
         let hiddenByFilterCount = prefs.attentionOnly ? max(0, preAttentionCount - filtered.count) : 0
 
@@ -2425,7 +2420,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 accountUsage: store.accountUsage[acct.id],
                 accountQuota: store.quotas[acct.id],
                 quotaStale: store.quotaErrors.contains(acct.id) && store.quotas[acct.id] != nil,
-                usagePeriod: prefs.period,
+                usagePeriod: store.runtimeUsagePeriod,
                 preferences: prefs,
                 sourceOffline: health?.ok == false,
                 isRefreshing: store.refreshing,
@@ -2447,7 +2442,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
         let accountsPanel = PoolAccountsPanelView(
             cards: cards,
-            active: all.filter { $0.state == .available }.count,
+            active: all.filter { $0.isActive(sourceHealth: store.sourceHealth) }.count,
             total: all.count,
             fetchedAt: store.fetchedAt,
             offline: store.allSourcesOffline,
@@ -2480,7 +2475,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         if prefs.showUsage, let ov = store.overview {
             panels.append(PoolUsagePanelView(
                 overview: ov,
-                period: prefs.period,
+                period: store.runtimeUsagePeriod,
                 style: prefs.chart,
                 fetchedAt: store.fetchedAt,
                 isLocalCLI: store.overviewIsLocalCLI,
@@ -2659,6 +2654,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         let report = formatStatusSummaryReport(
             accounts: sorted(store.visibleAccounts),
             quotas: store.quotas,
+            sourceHealth: store.sourceHealth,
             incidentLines: incidents
         )
         NSPasteboard.general.clearContents()

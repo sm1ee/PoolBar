@@ -192,6 +192,7 @@ private struct CLIUsagePayload: Codable {
     let period: String
     let periodMismatch: Bool
     let overview: CLIUsageOverview?
+    let overviewIsLocalCLI: Bool?
     let accountUsage: [CLIAccountUsageEntry]
 }
 
@@ -236,8 +237,8 @@ enum PoolBarCLI {
             if ![1, 7, 30].contains(options.days) {
                 throw PoolBarCLIError.invalidArguments("--days currently supports 1, 7, or 30.")
             }
-            if options.interval < 5 {
-                throw PoolBarCLIError.invalidArguments("--interval must be at least 5 seconds.")
+            if !options.interval.isFinite || options.interval < 5 || options.interval >= Double(Int64.max) {
+                throw PoolBarCLIError.invalidArguments("--interval must be a finite number of at least 5 seconds within the supported range.")
             }
             if options.command != .usage {
                 options.days = 7
@@ -466,12 +467,15 @@ enum PoolBarCLI {
 
 @MainActor
 private final class PoolBarCLIController {
-    private let store: PoolBarStore
+    private var store: PoolBarStore
     private let options: PoolBarCLIOptions
 
     init(options: PoolBarCLIOptions) {
-        PoolBarStore.persistsSettings = false
-        self.store = PoolBarStore()
+        switch options.command {
+        case .usage, .refresh: store = PoolBarStore(mode: .cliUsage)
+        case .watch: store = PoolBarStore(mode: .watch)
+        default: store = PoolBarStore(mode: .cli)
+        }
         self.options = options
     }
 
@@ -503,8 +507,9 @@ private final class PoolBarCLIController {
     private func prepareForRead(usagePeriod: UsagePeriod? = nil) async -> Bool {
         guard !options.cached else { return false }
         let noRuntimeCache = store.fetchedAt == .distantPast
-        let periodMismatch = usagePeriod != nil && store.runtimeUsagePeriod != usagePeriod
-        guard options.refresh || noRuntimeCache || periodMismatch else { return false }
+        let missingUsage = usagePeriod != nil && (store.runtimeUsagePeriod != usagePeriod
+            || (store.overview == nil && store.accountUsage.isEmpty))
+        guard options.refresh || noRuntimeCache || missingUsage else { return false }
         await store.refresh(forceQuotas: options.refresh, usagePeriod: usagePeriod ?? store.runtimeUsagePeriod)
         await store.waitForLocalUsageScan()
         return true
@@ -569,6 +574,7 @@ private final class PoolBarCLIController {
             period: periodKey(options.usagePeriod),
             periodMismatch: periodMismatch,
             overview: overview,
+            overviewIsLocalCLI: overview == nil ? nil : store.overviewIsLocalCLI,
             accountUsage: entries
         )
         if options.json {
@@ -631,8 +637,11 @@ private final class PoolBarCLIController {
     private func runWatch() async -> Int32 {
         let tty = isatty(STDOUT_FILENO) == 1
         var first = true
-        while true {
-            await store.refresh(forceQuotas: false, usagePeriod: store.runtimeUsagePeriod)
+        while !Task.isCancelled {
+            // Keep the clients and their rate limits across ticks until Settings change.
+            if store.watchSettingsChanged { store = PoolBarStore(mode: .watch) }
+            await store.refresh()
+            if store.watchSettingsChanged { continue }
             let accounts = filteredAccounts()
             if options.json {
                 let payload = CLIStatusPayload(
@@ -649,8 +658,9 @@ private final class PoolBarCLIController {
             }
             fflush(stdout)
             first = false
-            try? await Task.sleep(for: .seconds(options.interval))
+            do { try await Task.sleep(for: .seconds(options.interval)) } catch { break }
         }
+        return 0
     }
 
     private func filteredAccounts() -> [CLIAccount] {
@@ -706,16 +716,15 @@ private final class PoolBarCLIController {
     }
 
     private func summary(for accounts: [CLIAccount]) -> CLISummary {
-        let active = accounts.filter { !$0.disabled && !$0.requiresLogin }.count
+        let visible = store.visibleAccounts
+        let selected = visible.filter { options.provider == nil || $0.providerKind == options.provider }
+        let active = selected.filter { $0.isActive(sourceHealth: store.sourceHealth) }.count
         let low = accounts.filter { account in
             account.windows.contains { ($0.remainingPercent ?? 100) < 30 } || account.state == "quota_exceeded"
         }.count
-        let attention = accounts.filter {
-            $0.disabled || $0.requiresLogin || $0.inCooldown || $0.quotaError
-                || $0.windows.contains { ($0.remainingPercent ?? 100) < 30 }
-        }.count
+        let attention = selected.filter { store.needsAttention($0) }.count
         return CLISummary(
-            totalAccounts: store.visibleAccounts.count,
+            totalAccounts: visible.count,
             filteredAccounts: accounts.count,
             activeAccounts: active,
             providers: Set(accounts.map(\.provider)).count,
@@ -804,17 +813,20 @@ private final class PoolBarCLIController {
     }
 
     private func renderUsage(_ payload: CLIUsagePayload) -> String {
-        guard let overview = payload.overview else {
-            if payload.periodMismatch {
-                return "No cached usage data for \(payload.period); the current cache covers \(periodKey(store.runtimeUsagePeriod)). Run without --cached or pass --refresh."
-            }
-            return "No usage data available for \(payload.period). Connect a server or enable local usage scanning."
+        if payload.periodMismatch {
+            return "No cached usage data for \(payload.period). The current cache covers \(periodKey(store.runtimeUsagePeriod)). Run without --cached or pass --refresh."
         }
-        var lines = [
-            "Usage \(payload.period): \(overview.totalRequests.formatted()) requests · \(overview.totalTokens.formatted()) tokens · \(String(format: "%.1f", overview.errorRatePercent))% errors"
-        ]
-        if let cost = overview.estimatedCost {
-            lines[0] += " · $\(String(format: "%.2f", cost))"
+        var lines: [String] = []
+        if let overview = payload.overview {
+            let origin = payload.overviewIsLocalCLI == true ? " (Local CLI)" : ""
+            lines.append("Usage \(payload.period)\(origin): \(overview.totalRequests.formatted()) requests · \(overview.totalTokens.formatted()) tokens · \(String(format: "%.1f", overview.errorRatePercent))% errors")
+            if let cost = overview.estimatedCost {
+                lines[0] += " · $\(String(format: "%.2f", cost))"
+            }
+        } else if !payload.accountUsage.isEmpty {
+            lines.append("Usage \(payload.period) · account totals only")
+        } else {
+            return "No usage data available for \(payload.period). Connect a server or enable local usage scanning."
         }
         if !payload.accountUsage.isEmpty {
             lines.append("")

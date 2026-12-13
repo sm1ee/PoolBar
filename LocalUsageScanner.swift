@@ -14,7 +14,7 @@ struct LocalTokenRecord: Equatable {
     let explicitCostUSD: Double?
     let dedupKey: String?
 
-    init(
+    init?(
         timestamp: Date,
         model: String,
         inputTokens: Int,
@@ -24,6 +24,9 @@ struct LocalTokenRecord: Equatable {
         explicitCostUSD: Double? = nil,
         dedupKey: String? = nil
     ) {
+        // JSONL and SQLite are both external inputs. A corrupt row must not trap
+        // the background scanner or make negative usage cancel valid requests.
+        guard let total = countSum([inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens]), total > 0 else { return nil }
         self.timestamp = timestamp
         self.model = model
         self.inputTokens = inputTokens
@@ -39,7 +42,7 @@ struct LocalTokenRecord: Equatable {
     }
 
     var estimatedCostUSD: Double {
-        if let explicitCostUSD, explicitCostUSD > 0 { return explicitCostUSD }
+        if let explicitCostUSD, explicitCostUSD.isFinite, explicitCostUSD > 0 { return explicitCostUSD }
         let (inPerM, outPerM, cacheReadPerM, cacheWritePerM) = Self.pricePerMillion(model: model)
         return (Double(inputTokens) * inPerM
             + Double(outputTokens) * outPerM
@@ -107,7 +110,6 @@ enum LocalUsageScanner {
         let output = quotaInt(usage["output_tokens"]) ?? 0
         let cacheRead = quotaInt(usage["cache_read_input_tokens"]) ?? 0
         let cacheWrite = quotaInt(usage["cache_creation_input_tokens"]) ?? 0
-        guard input + output + cacheRead + cacheWrite > 0 else { return nil }
         let primaryID = (message?["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let fallbackID = (obj["requestId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let messageID = primaryID ?? fallbackID
@@ -153,13 +155,13 @@ enum LocalUsageScanner {
                   (payload["type"] as? String) == "token_count",
                   let info = payload["info"] as? [String: Any] else { return nil }
 
+            guard let timestamp = quotaDate(obj["timestamp"]) else { return nil }
             let total = quotaInt((info["total_token_usage"] as? [String: Any])?["total_tokens"])
             let previousTotal = lastTotal
             if let total {
+                guard total >= 0 else { return nil }
                 if let previousTotal, total <= previousTotal { return nil }
-                lastTotal = total
             }
-            let timestamp = quotaDate(obj["timestamp"]) ?? Date.distantPast
             let tsPart: String = {
                 if let s = obj["timestamp"] as? String, !s.isEmpty { return s }
                 return String(Int64(timestamp.timeIntervalSince1970 * 1000))
@@ -169,22 +171,22 @@ enum LocalUsageScanner {
             if let lastUsage = info["last_token_usage"] as? [String: Any] {
                 let rawIn = quotaInt(lastUsage["input_tokens"]) ?? 0
                 let cached = quotaInt(lastUsage["cached_input_tokens"]) ?? 0
-                let uncachedIn = max(0, rawIn - cached)
                 let out = quotaInt(lastUsage["output_tokens"]) ?? 0
-                guard uncachedIn + cached + out > 0 else { return nil }
-                return LocalTokenRecord(
-                    timestamp: timestamp,
-                    model: activeModel,
-                    inputTokens: uncachedIn,
-                    outputTokens: out,
-                    cacheReadTokens: cached,
-                    cacheWriteTokens: 0,
-                    dedupKey: dedupKey
-                )
+                if rawIn >= 0, cached >= 0, out >= 0,
+                   let record = LocalTokenRecord(
+                       timestamp: timestamp, model: activeModel, inputTokens: max(0, rawIn - cached),
+                       outputTokens: out, cacheReadTokens: cached, cacheWriteTokens: 0, dedupKey: dedupKey
+                   ) {
+                    if let total { lastTotal = total }
+                    return record
+                }
             }
+            // An empty last_token_usage is equivalent to missing detail. Use the
+            // increase in the cumulative counter, including across append scans.
             guard let total else { return nil }
             let delta = total - (previousTotal ?? 0)
             guard delta > 0 else { return nil }
+            lastTotal = total
             return LocalTokenRecord(
                 timestamp: timestamp,
                 model: activeModel,
@@ -219,6 +221,7 @@ enum LocalUsageScanner {
         var timeline: [(date: Date, tokens: Double)] = []
         timeline.reserveCapacity(records.count)
         for rec in records {
+            guard rec.totalTokens <= Int.max - totalTokens else { return nil }
             totalTokens += rec.totalTokens
             totalCost += rec.estimatedCostUSD
             timeline.append((rec.timestamp, Double(rec.totalTokens)))
@@ -273,8 +276,7 @@ enum LocalUsageScanner {
             let cacheRead = Int(sqlite3_column_int64(stmt, 4))
             let cacheWrite = Int(sqlite3_column_int64(stmt, 5))
             let cost = sqlite3_column_type(stmt, 6) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 6)
-            guard inTok + outTok + cacheRead + cacheWrite > 0 else { continue }
-            out.append(LocalTokenRecord(
+            guard let record = LocalTokenRecord(
                 timestamp: Date(timeIntervalSince1970: recordedMs / 1000.0),
                 model: model,
                 inputTokens: inTok,
@@ -282,7 +284,8 @@ enum LocalUsageScanner {
                 cacheReadTokens: cacheRead,
                 cacheWriteTokens: cacheWrite,
                 explicitCostUSD: cost
-            ))
+            ) else { continue }
+            out.append(record)
         }
         return out
     }
@@ -338,8 +341,7 @@ enum LocalUsageScanner {
                 let actualCost = sqlite3_column_type(stmt, 6) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 6)
                 let estCost = sqlite3_column_type(stmt, 7) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 7)
                 let resolvedCost = (actualCost.flatMap { $0 > 0 ? $0 : nil }) ?? (estCost.flatMap { $0 > 0 ? $0 : nil })
-                guard inTok + outTok + cacheRead + cacheWrite > 0 else { continue }
-                out.append(LocalTokenRecord(
+                guard let record = LocalTokenRecord(
                     timestamp: Date(timeIntervalSince1970: ts),
                     model: model,
                     inputTokens: inTok,
@@ -347,7 +349,8 @@ enum LocalUsageScanner {
                     cacheReadTokens: cacheRead,
                     cacheWriteTokens: cacheWrite,
                     explicitCostUSD: resolvedCost
-                ))
+                ) else { continue }
+                out.append(record)
             }
         }
         return out
@@ -361,8 +364,8 @@ private struct LooseInt: Decodable {
         let container = try decoder.singleValueContainer()
         if let int = try? container.decode(Int.self) {
             value = int
-        } else if let double = try? container.decode(Double.self), double.isFinite {
-            value = Int(double)
+        } else if let double = try? container.decode(Double.self) {
+            value = Int(exactly: double) ?? -1
         } else {
             value = Int((try? container.decode(String.self)) ?? "") ?? 0
         }
@@ -395,7 +398,6 @@ private struct ClaudeLinePayload: Decodable {
         let output = usage.output_tokens?.value ?? 0
         let cacheRead = usage.cache_read_input_tokens?.value ?? 0
         let cacheWrite = usage.cache_creation_input_tokens?.value ?? 0
-        guard input + output + cacheRead + cacheWrite > 0 else { return nil }
         let primaryID = message?.id.flatMap { $0.isEmpty ? nil : $0 }
         let fallbackID = requestId.flatMap { $0.isEmpty ? nil : $0 }
         let messageID = primaryID ?? fallbackID
@@ -478,6 +480,7 @@ final class LocalUsageIndex: @unchecked Sendable {
         var size: UInt64 = 0
         var mtime: TimeInterval = 0
         var offset: UInt64 = 0
+        var boundaryHash = 0
         var keyed: [UInt64: StoredRecord] = [:]
         var unkeyed: [StoredRecord] = []
         var codexState = LocalUsageScanner.CodexParseState()
@@ -517,7 +520,7 @@ final class LocalUsageIndex: @unchecked Sendable {
             for directory in directories {
                 for path in Self.jsonlPaths(under: directory) where !live.contains(path) {
                     var info = stat()
-                    guard stat(path, &info) == 0 else { continue }
+                    guard stat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { continue }
                     let mtime = TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
                     guard mtime >= horizon.timeIntervalSince1970 else { continue }
                     live.insert(path)
@@ -531,18 +534,20 @@ final class LocalUsageIndex: @unchecked Sendable {
 
         let cutoff = now.addingTimeInterval(-period.seconds)
         let cutoffTime = cutoff.timeIntervalSince1970
+        let interval = cutoffTime...now.timeIntervalSince1970
         var best: [UInt64: StoredRecord] = [:]
         var loose: [StoredRecord] = []
         for entry in files.values where entry.mtime >= cutoffTime {
-            for (key, rec) in entry.keyed where rec.time >= cutoffTime {
+            for (key, rec) in entry.keyed where interval.contains(rec.time) {
                 if let existing = best[key], existing.total >= rec.total { continue }
                 best[key] = rec
             }
-            loose.append(contentsOf: entry.unkeyed.filter { $0.time >= cutoffTime })
+            loose.append(contentsOf: entry.unkeyed.filter { interval.contains($0.time) })
         }
         let omp = roots.ompHome.map { LocalUsageScanner.scanOMPClientUsage(home: $0, since: cutoff) } ?? []
         let hermes = roots.ompHome.map { LocalUsageScanner.scanHermesSessions(home: $0, since: cutoff) } ?? []
-        return summarize(Array(best.values) + loose, extra: omp + hermes, cutoffTime: cutoffTime)
+        let extra = (omp + hermes).filter { interval.contains($0.timestamp.timeIntervalSince1970) }
+        return summarize(Array(best.values) + loose, extra: extra, cutoffTime: cutoffTime)
     }
 
     private func summarize(_ records: [StoredRecord], extra: [LocalTokenRecord], cutoffTime: TimeInterval) -> UsageOverview? {
@@ -553,6 +558,7 @@ final class LocalUsageIndex: @unchecked Sendable {
         var totalCost = 0.0
         var perMinute: [Int: Double] = [:]
         for rec in records {
+            guard rec.total <= Int.max - totalTokens else { return nil }
             let price: (Double, Double, Double, Double)
             if let cached = prices[rec.model] {
                 price = cached
@@ -566,6 +572,7 @@ final class LocalUsageIndex: @unchecked Sendable {
             perMinute[Int(rec.time / 60), default: 0] += Double(rec.total)
         }
         for rec in extra {
+            guard rec.totalTokens <= Int.max - totalTokens else { return nil }
             totalTokens += rec.totalTokens
             totalCost += rec.estimatedCostUSD
             perMinute[Int(rec.timestamp.timeIntervalSince1970 / 60), default: 0] += Double(rec.totalTokens)
@@ -588,10 +595,17 @@ final class LocalUsageIndex: @unchecked Sendable {
 
     private func update(path: String, kind: LogKind, fileID: UInt64, size: UInt64, mtime: TimeInterval, horizon: Date, decoder: JSONDecoder) {
         var entry = files[path] ?? FileEntry(kind: kind, fileID: fileID)
-        if entry.kind != kind || entry.fileID != fileID || size < entry.offset {
+        if entry.kind == kind, entry.fileID == fileID, size == entry.size, mtime == entry.mtime { return }
+        let fd = open(path, O_RDONLY)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+
+        // A log may be truncated and rewritten past the old offset between scans.
+        // Only resume when the last complete line still ends at the saved boundary.
+        if entry.kind != kind || entry.fileID != fileID || size <= entry.size
+            || Self.boundaryHash(fd: fd, at: entry.offset) != entry.boundaryHash {
             entry = FileEntry(kind: kind, fileID: fileID)
         }
-        guard size != entry.size || mtime != entry.mtime else { return }
 
         let horizonTime = horizon.timeIntervalSince1970
         let keepLongLine: (UnsafeRawBufferPointer) -> Bool = { head in
@@ -602,7 +616,7 @@ final class LocalUsageIndex: @unchecked Sendable {
                 return Self.contains(head, Self.tokenCountNeedle) || Self.contains(head, Self.turnContextNeedle)
             }
         }
-        let readTo = Self.readLines(path: path, from: entry.offset, keepLongLine: keepLongLine) { line in
+        let readTo = Self.readLines(fd: fd, from: entry.offset, keepLongLine: keepLongLine) { line in
             let parsed: LocalTokenRecord?
             switch kind {
             case .claude:
@@ -633,8 +647,9 @@ final class LocalUsageIndex: @unchecked Sendable {
                 entry.unkeyed.append(stored)
             }
         }
-        guard let readTo else { return }
+        guard let readTo, let boundary = Self.boundaryHash(fd: fd, at: readTo) else { return }
         entry.offset = readTo
+        entry.boundaryHash = boundary
         entry.size = size
         entry.mtime = mtime
         entry.keyed = entry.keyed.filter { $0.value.time >= horizonTime }
@@ -668,6 +683,18 @@ final class LocalUsageIndex: @unchecked Sendable {
         return paths
     }
 
+    private static func boundaryHash(fd: Int32, at offset: UInt64) -> Int? {
+        guard offset > 0 else { return 0 }
+        let length = Int(min(offset, 256))
+        return withUnsafeTemporaryAllocation(byteCount: length, alignment: 1) { buffer in
+            guard pread(fd, buffer.baseAddress, length, off_t(offset) - off_t(length)) == length else { return nil }
+            // Data.hashValue can sample just the prefix, missing a changed token count near the end.
+            var hasher = Hasher()
+            hasher.combine(bytes: UnsafeRawBufferPointer(buffer))
+            return hasher.finalize()
+        }
+    }
+
     static func readLines(
         path: String,
         from offset: UInt64,
@@ -678,6 +705,16 @@ final class LocalUsageIndex: @unchecked Sendable {
         let fd = open(path, O_RDONLY)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
+        return readLines(fd: fd, from: offset, maxLineBytes: maxLineBytes, keepLongLine: keepLongLine, body)
+    }
+
+    private static func readLines(
+        fd: Int32,
+        from offset: UInt64,
+        maxLineBytes: Int = 64 << 20,
+        keepLongLine: (UnsafeRawBufferPointer) -> Bool,
+        _ body: (UnsafeRawBufferPointer) -> Void
+    ) -> UInt64? {
         guard lseek(fd, off_t(offset), SEEK_SET) >= 0 else { return nil }
 
         let chunkSize = 8 << 20

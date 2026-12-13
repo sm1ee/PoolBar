@@ -138,18 +138,40 @@ final class PoolBarStore: ObservableObject {
     private static let prefsKey = "poolbar.preferences.v1"
     private static let directKey = "poolbar.directAccounts.v1"
     private static let serversKey = "poolbar.serverSources.v1"
-    /// The CLI reads the GUI's settings but must never write them back: a long-running
-    /// `poolbar watch` would otherwise overwrite account edits made in the app meanwhile.
-    static var persistsSettings = true
+    enum Mode { case app, cli, cliUsage, watch }
+    private let mode: Mode
+    private let initialSettings: [String: Data]
+
+    private static func settingsSnapshot() -> [String: Data] {
+        var settings: [String: Data] = [:]
+        for key in [prefsKey, directKey, serversKey] {
+            settings[key] = UserDefaults.standard.data(forKey: key)
+        }
+        return settings
+    }
+
+    var watchSettingsChanged: Bool {
+        mode == .watch && initialSettings != Self.settingsSnapshot()
+    }
 
     @Published var preferences: PoolPreferences {
-        didSet { save(preferences, key: Self.prefsKey) }
+        didSet {
+            save(preferences, key: Self.prefsKey)
+            if preferences.period != oldValue.period {
+                Task { await refresh() }
+            }
+        }
     }
     @Published var directAccounts: [DirectAccountRecord] {
         didSet { save(directAccounts, key: Self.directKey) }
     }
     @Published var serverSources: [PoolServerSourceConfig] {
-        didSet { save(serverSources, key: Self.serversKey) }
+        didSet {
+            save(serverSources, key: Self.serversKey)
+            for source in oldValue where source.enabled && !serverSources.contains(source) {
+                discardServerSnapshot(id: source.id)
+            }
+        }
     }
 
     @Published private(set) var accounts: [PoolAccount] = []
@@ -188,16 +210,23 @@ final class PoolBarStore: ObservableObject {
     private var localUsageScanTask: Task<Void, Never>?
     private var statusMonitorTask: Task<Void, Never>?
 
-    init() {
-        let loadedPreferences = Self.load(PoolPreferences.self, key: Self.prefsKey) ?? PoolPreferences()
+    init(mode: Mode = .app) {
+        self.mode = mode
+        let settings = Self.settingsSnapshot()
+        self.initialSettings = mode == .watch ? settings : [:]
+        func load<T: Decodable>(_ type: T.Type, key: String) -> T? {
+            guard let data = settings[key] else { return nil }
+            return try? JSONDecoder().decode(type, from: data)
+        }
+        let loadedPreferences = load(PoolPreferences.self, key: Self.prefsKey) ?? PoolPreferences()
         self.preferences = loadedPreferences
-        let storedDirect = Self.load([DirectAccountRecord].self, key: Self.directKey) ?? []
+        let storedDirect = load([DirectAccountRecord].self, key: Self.directKey) ?? []
         self.directAccounts = storedDirect.map { record in
             var migrated = record
             if migrated.importSource == nil { migrated.importSource = legacyImportSource(note: record.note) }
             return migrated
         }
-        let storedServers = Self.load([PoolServerSourceConfig].self, key: Self.serversKey) ?? []
+        let storedServers = load([PoolServerSourceConfig].self, key: Self.serversKey) ?? []
         let normalizedServers = storedServers.map { config -> PoolServerSourceConfig in
             var normalizedConfig = config
             if let normalized = normalizeServerURL(config.baseURL) { normalizedConfig.baseURL = normalized }
@@ -207,13 +236,15 @@ final class PoolBarStore: ObservableObject {
         let serverURLsWereNormalized = normalizedServers != storedServers
         let runtimeCache = Self.loadRuntimeCache()
         self.accounts = runtimeCache?.accounts ?? []
-        self.quotas = runtimeCache?.quotas ?? Self.loadQuotaCache()
+        let now = Date()
+        self.quotas = (runtimeCache?.quotas ?? Self.loadQuotaCache()).mapValues { $0.currentCredits(at: now) }
         self.quotaErrors = Set(runtimeCache?.quotaErrors ?? [])
         let cachedUsagePeriod = runtimeCache?.usagePeriod
-        let usageMatchesPreferences = cachedUsagePeriod == loadedPreferences.period
-        self.accountUsage = usageMatchesPreferences ? runtimeCache?.accountUsage ?? [:] : [:]
-        self.overview = usageMatchesPreferences ? runtimeCache?.overview : nil
-        self.overviewIsLocalCLI = usageMatchesPreferences && (runtimeCache?.overviewIsLocalCLI ?? false)
+        // The CLI selects its own period. Only the app is bound to the Settings picker.
+        let restoreUsage = cachedUsagePeriod != nil && (mode != .app || cachedUsagePeriod == loadedPreferences.period)
+        self.accountUsage = restoreUsage ? runtimeCache?.accountUsage ?? [:] : [:]
+        self.overview = restoreUsage ? runtimeCache?.overview : nil
+        self.overviewIsLocalCLI = restoreUsage && (runtimeCache?.overviewIsLocalCLI ?? false)
         self.sourceHealth = runtimeCache?.sourceHealth ?? [:]
         var cachedIncidents: [ProviderKind: ProviderIncident] = [:]
         for (rawProvider, incident) in runtimeCache?.providerIncidents ?? [:] {
@@ -222,11 +253,29 @@ final class PoolBarStore: ObservableObject {
         self.providerIncidents = cachedIncidents
         self.fetchedAt = runtimeCache?.fetchedAt ?? .distantPast
         self.runtimeUsagePeriod = cachedUsagePeriod ?? loadedPreferences.period
-        self.cachedLocalOverview = usageMatchesPreferences && runtimeCache?.overviewIsLocalCLI == true ? runtimeCache?.overview : nil
+        self.cachedLocalOverview = self.overviewIsLocalCLI ? self.overview : nil
         self.cachedLocalOverviewPeriod = cachedLocalOverview == nil ? nil : cachedUsagePeriod
         if directAccounts != storedDirect { save(directAccounts, key: Self.directKey) }
         if serverURLsWereNormalized { save(serverSources, key: Self.serversKey) }
         rebuildDirectAccountsSnapshot()
+        // Settings can change in another process, or the app can quit before the next
+        // refresh. Never restore accounts for a disabled, removed or repointed server.
+        let enabled = normalizedServers.filter(\.enabled)
+        var obsolete = Set(sourceHealth.values.filter { health in
+            health.kind != .direct && !enabled.contains { $0.id == health.sourceID && $0.kind == health.kind }
+        }.map(\.sourceID))
+        for account in accounts where account.sourceKind != .direct {
+            let endpoint = account.capabilities.dashboardURL.flatMap { normalizeServerURL($0.absoluteString) }
+            if !enabled.contains(where: {
+                $0.id == account.sourceID && $0.kind == account.sourceKind && (endpoint == nil || $0.baseURL == endpoint)
+            }) {
+                obsolete.insert(account.sourceID)
+            }
+        }
+        for id in obsolete { discardServerSnapshot(id: id) }
+        if directAccounts.isEmpty { sourceHealth.removeValue(forKey: "direct") }
+        let providers = Set(accounts.map(\.providerKind))
+        providerIncidents = providerIncidents.filter { providers.contains($0.key) }
     }
 
     private static var quotaCacheURL: URL {
@@ -246,11 +295,6 @@ final class PoolBarStore: ObservableObject {
               let decoded = try? JSONDecoder().decode(PoolBarRuntimeCache.self, from: data),
               decoded.version == PoolBarRuntimeCache.currentVersion else { return nil }
         return decoded
-    }
-
-    private static func saveRuntimeCache(_ cache: PoolBarRuntimeCache) {
-        guard let data = try? JSONEncoder().encode(cache) else { return }
-        writeUserOnlyAtomically(data, to: runtimeCacheURL)
     }
 
     private static func loadQuotaCache() -> [String: AccountQuota] {
@@ -283,7 +327,12 @@ final class PoolBarStore: ObservableObject {
     }
 
     var visibleAccounts: [PoolAccount] {
-        deduplicatePoolAccounts(accounts, quotas: quotas, enabled: preferences.deduplicateAccounts)
+        deduplicatePoolAccounts(accounts, quotas: quotas, sourceHealth: sourceHealth, enabled: preferences.deduplicateAccounts)
+    }
+
+    func needsAttention(_ account: PoolAccount) -> Bool {
+        !account.isActive(sourceHealth: sourceHealth) || quotaErrors.contains(account.id)
+            || quotas[account.id]?.windows.contains(where: { ($0.remaining ?? 100) < 30 }) == true
     }
 
     func isHiddenFromMenuBar(_ account: PoolAccount) -> Bool {
@@ -343,8 +392,6 @@ final class PoolBarStore: ObservableObject {
 
     func cycleUsagePeriod() {
         preferences.periodRaw = preferences.period.next.rawValue
-        lastLocalUsageScan = nil
-        Task { await refresh(forceQuotas: false) }
     }
 
     func probeServer(rawURL: String) async -> DetectedServerInfo? {
@@ -398,15 +445,11 @@ final class PoolBarStore: ObservableObject {
     // MARK: - Persistence
 
     private func save<T: Encodable>(_ value: T, key: String) {
-        guard Self.persistsSettings else { return }
+        // A long-running CLI watch must never write its settings over later edits in the app.
+        guard mode == .app else { return }
         if let data = try? JSONEncoder().encode(value) {
             UserDefaults.standard.set(data, forKey: key)
         }
-    }
-
-    private static func load<T: Decodable>(_ type: T.Type, key: String) -> T? {
-        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
-        return try? JSONDecoder().decode(type, from: data)
     }
 
     // MARK: - Source Management
@@ -515,18 +558,10 @@ final class PoolBarStore: ObservableObject {
             loginRole: normalizedConfig.loginRole ?? "admin",
             existingSourceID: normalizedConfig.id
         )
-        guard let idx = serverSources.firstIndex(where: { $0.id == normalizedConfig.id }) else {
+        guard serverSources.contains(where: { $0.id == normalizedConfig.id }) else {
             throw SourceError.invalidResponse("Server was removed.")
         }
-        serverSources[idx] = normalizedConfig
-        cpaClients.removeValue(forKey: normalizedConfig.id)?.invalidate()
-        codexLBClients.removeValue(forKey: normalizedConfig.id)?.invalidate()
-        sub2apiClients.removeValue(forKey: normalizedConfig.id)?.invalidate()
-        if let newPassword, !newPassword.isEmpty {
-            let key = serverPasswordKey(kind: normalizedConfig.kind, id: normalizedConfig.id)
-            PoolBarKeychain.save(newPassword, account: key)
-        }
-        Task { await refresh(forceQuotas: true) }
+        updateServerSource(normalizedConfig, newPassword: newPassword)
         return result
     }
 
@@ -539,16 +574,23 @@ final class PoolBarStore: ObservableObject {
         PoolBarKeychain.delete(account: Sub2APIClient.passwordKey(for: id))
         let removedAccountIDs = Set(accounts.filter { $0.sourceID == id }.map(\.id))
         serverSources.removeAll { $0.id == id }
+        preferences.hiddenMenuBarAccountIDs.subtract(removedAccountIDs)
+        Task { await refresh(forceQuotas: false) }
+    }
+
+    private func discardServerSnapshot(id: String) {
+        let removedAccountIDs = Set(accounts.filter { $0.sourceID == id }.map(\.id))
         accounts.removeAll { $0.sourceID == id }
         for acctID in removedAccountIDs {
             quotas.removeValue(forKey: acctID)
             quotaErrors.remove(acctID)
             accountUsage.removeValue(forKey: acctID)
-            preferences.hiddenMenuBarAccountIDs.remove(acctID)
         }
         sourceHealth.removeValue(forKey: id)
         if pendingTotpSource?.id == id { pendingTotpSource = nil }
-        Task { await refresh(forceQuotas: false) }
+        // The combined server total cannot be split back into per-server amounts.
+        if !overviewIsLocalCLI { overview = nil }
+        fetchedAt = .distantPast
     }
 
     func testServerConnection(
@@ -697,10 +739,17 @@ final class PoolBarStore: ObservableObject {
         if let task = refreshTask { await task.value }
     }
 
-    private func performRefresh(forceQuotas: Bool, usagePeriod requestedUsagePeriod: UsagePeriod) async {
+    /// Timer ticks are disposable. Queuing one during every slow refresh would keep the
+    /// drain running forever, including all callers awaiting a manual refresh.
+    func refreshIfIdle() async {
+        guard refreshTask == nil else { return }
+        await refresh()
+    }
+
+    private func performRefresh(forceQuotas: Bool, usagePeriod period: UsagePeriod) async {
+        guard !watchSettingsChanged else { return }
         refreshing = true
         defer { refreshing = false }
-        runtimeUsagePeriod = requestedUsagePeriod
 
         let now = Date()
         let directResetExpired = hasExpiredQuotaWindow(for: .direct, now: now)
@@ -710,7 +759,6 @@ final class PoolBarStore: ObservableObject {
         }
         let needDirectQuotas = forceQuotas || directResetExpired || lastDirectQuotaFetch == nil || now.timeIntervalSince(lastDirectQuotaFetch!) >= 300
         let needCPAQuotas = forceQuotas || cpaResetExpired || lastCPAQuotaFetch == nil || now.timeIntervalSince(lastCPAQuotaFetch!) >= 300
-        let period = requestedUsagePeriod
 
         var mergedAccounts: [PoolAccount] = []
         var mergedQuotas = quotas
@@ -722,6 +770,7 @@ final class PoolBarStore: ObservableObject {
         // 1. Direct Accounts & 2. Server Sources in parallel
         let directSnapshot = directAccounts
         let enabledServers = serverSources.filter(\.enabled)
+        let waitForUsage = mode == .cliUsage
 
         enum ServerResult: Sendable {
             case success(PoolServerSourceConfig, ServerSourceSnapshot)
@@ -780,7 +829,7 @@ final class PoolBarStore: ObservableObject {
                     switch job {
                     case .cpa(let server, let client):
                         do {
-                            let snap = try await client.fetchSnapshot(period: period, includeQuotas: needCPAQuotas)
+                            let snap = try await client.fetchSnapshot(period: period, includeQuotas: needCPAQuotas, waitForUsage: waitForUsage)
                             return .success(server, snap)
                         } catch {
                             return .failure(server, error.localizedDescription, isLocalNetworkBlockedError(error))
@@ -812,10 +861,10 @@ final class PoolBarStore: ObservableObject {
         }
 
         let fetchedDirect = await directTask.value
+        guard !watchSettingsChanged else { return }
 
         // Re-read live directAccounts & enabled serverSources so concurrent deletes/edits are never resurrected.
         let liveDirectIDs = Set(directAccounts.map(\.id))
-        let liveEnabledServerIDs = Set(serverSources.filter(\.enabled).map(\.id))
 
         if !directAccounts.isEmpty {
             var directOKCount = 0
@@ -875,7 +924,7 @@ final class PoolBarStore: ObservableObject {
                 serverResults.first {
                     switch $0 {
                     case .success(let s, _), .totp(let s), .failure(let s, _, _):
-                        return s.id == srv.id && liveEnabledServerIDs.contains(s.id)
+                        return s == srv
                     }
                 }
             }
@@ -906,7 +955,7 @@ final class PoolBarStore: ObservableObject {
                     pendingTotpSource = server
                     let existing = accounts.filter { $0.sourceID == server.id }
                     mergedAccounts.append(contentsOf: existing)
-                    for acct in existing {
+                    for acct in existing where runtimeUsagePeriod == period {
                         if let u = accountUsage[acct.id] { mergedUsage[acct.id] = u }
                     }
                     healthMap[server.id] = SourceHealth(
@@ -923,7 +972,7 @@ final class PoolBarStore: ObservableObject {
                     if localNetworkBlocked { let urls = serverSources.map(\.baseURL); DispatchQueue.main.async { triggerLocalNetworkPermissionPrompt(servers: urls) } }
                     let existing = accounts.filter { $0.sourceID == server.id }
                     mergedAccounts.append(contentsOf: existing)
-                    for acct in existing {
+                    for acct in existing where runtimeUsagePeriod == period {
                         if let u = accountUsage[acct.id] { mergedUsage[acct.id] = u }
                     }
                     healthMap[server.id] = SourceHealth(
@@ -939,7 +988,9 @@ final class PoolBarStore: ObservableObject {
 
         // Prune stale quotas & errors for removed accounts/sources
         let activeAccountIDs = Set(mergedAccounts.map(\.id))
+        let completedAt = Date()
         mergedQuotas = mergedQuotas.filter { activeAccountIDs.contains($0.key) }
+            .mapValues { $0.currentCredits(at: completedAt) }
         mergedErrors = mergedErrors.intersection(activeAccountIDs)
 
         accounts = mergedAccounts
@@ -948,6 +999,9 @@ final class PoolBarStore: ObservableObject {
             Self.saveQuotaCache(mergedQuotas)
         }
         quotaErrors = mergedErrors
+        // Publish the period with its data, after the last suspension point. Background
+        // incident/scan completions can persist the previous snapshot while we wait.
+        runtimeUsagePeriod = period
         accountUsage = mergedUsage
         if let serverOverview = UsageOverview.merge(overviews) {
             overview = serverOverview
@@ -975,13 +1029,14 @@ final class PoolBarStore: ObservableObject {
 
         sourceHealth = healthMap
         fetchedAt = Date()
-        persistRuntimeCache(usagePeriod: period)
+        persistRuntimeCache(supplement: false)
     }
 
-    private func persistRuntimeCache(usagePeriod: UsagePeriod) {
+    private func persistRuntimeCache(supplement: Bool) {
+        guard !watchSettingsChanged else { return }
         let cache = PoolBarRuntimeCache(
             fetchedAt: fetchedAt,
-            usagePeriodRaw: usagePeriod.rawValue,
+            usagePeriodRaw: runtimeUsagePeriod.rawValue,
             accounts: accounts,
             quotas: quotas,
             quotaErrors: quotaErrors,
@@ -991,7 +1046,7 @@ final class PoolBarStore: ObservableObject {
             sourceHealth: sourceHealth,
             providerIncidents: Dictionary(uniqueKeysWithValues: providerIncidents.map { ($0.key.rawIdentifier, $0.value) })
         )
-        Self.saveRuntimeCache(cache)
+        cache.save(to: Self.runtimeCacheURL, supplement: supplement)
     }
 
     private func scheduleStatusCheck(for activeProviders: Set<ProviderKind>, force: Bool) {
@@ -1008,9 +1063,10 @@ final class PoolBarStore: ObservableObject {
             guard let self else { return }
             self.statusMonitorTask = nil
             guard self.preferences.providerStatusAlerts else { return }
-            var nextIncidents = self.providerIncidents.filter { activeProviders.contains($0.key) }
+            let liveProviders = Set(self.accounts.map(\.providerKind))
+            var nextIncidents = self.providerIncidents.filter { liveProviders.contains($0.key) }
             var anySuccess = false
-            for (provider, result) in results {
+            for (provider, result) in results where liveProviders.contains(provider) {
                 switch result {
                 case .incident(let inc):
                     nextIncidents[provider] = inc
@@ -1024,7 +1080,7 @@ final class PoolBarStore: ObservableObject {
                 }
             }
             self.providerIncidents = nextIncidents
-            self.persistRuntimeCache(usagePeriod: self.runtimeUsagePeriod)
+            self.persistRuntimeCache(supplement: true)
             self.lastStatusProviders = activeProviders
             if anySuccess || results.isEmpty {
                 self.lastStatusFetch = Date()
@@ -1058,7 +1114,7 @@ final class PoolBarStore: ObservableObject {
             if self.overview == nil || self.overviewIsLocalCLI {
                 self.overview = scanned
                 self.overviewIsLocalCLI = scanned != nil
-                self.persistRuntimeCache(usagePeriod: period)
+                self.persistRuntimeCache(supplement: true)
             }
         }
     }
@@ -1340,8 +1396,10 @@ final class PoolBarStore: ObservableObject {
     private func cpaClient(for config: PoolServerSourceConfig) throws -> EasyCLIProxyAPIClient {
         if let existing = cpaClients[config.id] { return existing }
         let created = try EasyCLIProxyAPIClient(config: config)
-        created.setUsageStatsUpdatedHandler { [weak self] in
-            Task { @MainActor in await self?.refresh(forceQuotas: false) }
+        if mode != .cliUsage {
+            created.setUsageStatsUpdatedHandler { [weak self] in
+                Task { @MainActor in await self?.refresh(forceQuotas: false) }
+            }
         }
         cpaClients[config.id] = created
         return created
