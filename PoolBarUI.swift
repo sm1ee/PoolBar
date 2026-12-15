@@ -1958,8 +1958,34 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private var notificationAuthRequested = false
     private var promptedTotpSourceIDs: Set<String> = []
 
+    /// A menu bar app shows no main menu, but text fields still look up ⌘X/⌘C/⌘V/⌘A/⌘Z in it.
+    /// Without one, copy and paste do nothing in the sign-in dialogs and in Settings.
+    static func makeEditingMainMenu() -> NSMenu {
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z").keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let window = NSMenu(title: "Window")
+        window.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let main = NSMenu()
+        // The first item is the application menu slot; the editing items go in their own menu.
+        main.addItem(NSMenuItem(title: "PoolBar", action: nil, keyEquivalent: ""))
+        main.items[0].submenu = NSMenu(title: "PoolBar")
+        for menu in [edit, window] {
+            let item = NSMenuItem(title: menu.title, action: nil, keyEquivalent: "")
+            item.submenu = menu
+            main.addItem(item)
+        }
+        return main
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        NSApp.mainMenu = Self.makeEditingMainMenu()
         // Keep an already-installed agent skill in step with this build's CLI. This only refreshes
         // existing copies; it never installs the skill anywhere new.
         if AgentSkillInstaller.autoUpdateEnabled {
