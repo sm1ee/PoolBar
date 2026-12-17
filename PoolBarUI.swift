@@ -1070,8 +1070,11 @@ private final class PoolAccountCardView: NSView {
                 && (w.label != "Fable / Mythos" || preferences.showFable)
         }
         let thirdWindow = filteredWindows.count > 2 ? filteredWindows[2] : nil
+        // The spend cap keeps its own row when three windows already fill the card, as in the Claude app.
+        let creditWindow = filteredWindows.dropFirst(3).first { $0.label == "Extra usage" }
+        let fullRowWindows = [thirdWindow, creditWindow].compactMap { $0 }
         let resetOptions = account.disabled ? [] : (accountQuota?.resetOptions ?? [])
-        self.cardHeight = Self.baseHeight + (thirdWindow == nil ? 0 : Self.extraRowHeight)
+        self.cardHeight = Self.baseHeight + CGFloat(fullRowWindows.count) * Self.extraRowHeight
         self.accountId = account.id
         self.contextMenuProvider = contextMenuProvider
         super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.contentWidth, height: cardHeight))
@@ -1217,21 +1220,21 @@ private final class PoolAccountCardView: NSView {
         quotaStack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(quotaStack)
 
-        var thirdRowView: NSView? = nil
-        if let thirdWindow {
-            let pct = thirdWindow.remaining.map { "\(Int($0.rounded()))%" } ?? "—"
-            let val = makeLabel(pct, size: 11.5, weight: .semibold, color: thirdWindow.remaining.map(quotaColor) ?? VisualStyle.textPrimary)
+        var fullRows: [NSView] = []
+        for rowWindow in fullRowWindows {
+            let pct = rowWindow.remaining.map { "\(Int($0.rounded()))%" } ?? "—"
+            let val = makeLabel(pct, size: 11.5, weight: .semibold, color: rowWindow.remaining.map(quotaColor) ?? VisualStyle.textPrimary)
             val.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
-            let resetText = thirdWindow.reset.map { $0 > Date() ? "Resets in \(shortDuration($0.timeIntervalSinceNow))" : "Reset due" } ?? ""
+            let resetText = rowWindow.reset.map { $0 > Date() ? "Resets in \(shortDuration($0.timeIntervalSinceNow))" : "Reset due" } ?? ""
             let header = NSStackView(views: [
-                makeLabel(thirdWindow.label, size: 11.5, weight: .medium, color: VisualStyle.textSecondary),
+                makeLabel(rowWindow.label, size: 11.5, weight: .medium, color: VisualStyle.textSecondary),
                 makeLabel(resetText, size: 10, color: VisualStyle.textMuted),
                 NSView.spacer(),
                 val,
             ])
             header.orientation = .horizontal; header.alignment = .centerY; header.spacing = 6
             header.translatesAutoresizingMaskIntoConstraints = false
-            let track = QuotaTrack(percent: thirdWindow.remaining, expected: thirdWindow.pace()?.expected)
+            let track = QuotaTrack(percent: rowWindow.remaining, expected: rowWindow.pace()?.expected)
             let stack = NSStackView(views: [header, track])
             stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 4
             stack.translatesAutoresizingMaskIntoConstraints = false
@@ -1241,7 +1244,7 @@ private final class PoolAccountCardView: NSView {
                 track.heightAnchor.constraint(equalToConstant: 6),
             ])
             addSubview(stack)
-            thirdRowView = stack
+            fullRows.append(stack)
         }
 
         let divider = NSView()
@@ -1319,11 +1322,13 @@ private final class PoolAccountCardView: NSView {
             footer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
             footer.heightAnchor.constraint(equalToConstant: 18),
         ]
-        if let thirdRowView {
+        for (index, row) in fullRows.enumerated() {
             constraints.append(contentsOf: [
-                thirdRowView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
-                thirdRowView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
-                thirdRowView.topAnchor.constraint(equalTo: quotaStack.bottomAnchor, constant: 8),
+                row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+                row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+                index == 0
+                    ? row.topAnchor.constraint(equalTo: quotaStack.bottomAnchor, constant: 8)
+                    : row.topAnchor.constraint(equalTo: fullRows[index - 1].topAnchor, constant: Self.extraRowHeight),
             ])
         }
         NSLayoutConstraint.activate(constraints)
@@ -2289,7 +2294,8 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     private func remaining(_ account: PoolAccount) -> Double? {
-        store.quotas[account.id]?.windows.compactMap(\.remaining).min()
+        // Plan quota only: a spent Extra usage cap does not stop the account.
+        store.quotas[account.id]?.windows.filter { $0.label != "Extra usage" }.compactMap(\.remaining).min()
     }
 
     private func sorted(_ list: [PoolAccount]) -> [PoolAccount] {

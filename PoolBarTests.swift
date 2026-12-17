@@ -282,6 +282,30 @@ struct PoolBarTests {
         ], now: now)
         assert(codexUSD.windows.first?.remaining == 80 && codexUSD.balance == nil)
 
+        // Claude usage credits (extra_usage): amounts are in cents, and the cap resets with the UTC calendar month
+        let claudeCredits = AccountQuota(provider: "claude", json: [
+            "five_hour": ["utilization": 28.0, "resets_at": "2026-12-06T04:00:00Z"],
+            "extra_usage": ["is_enabled": true, "monthly_limit": 30_000, "used_credits": 30_016, "utilization": 100.05, "currency": "USD"],
+        ], now: now)
+        assert(claudeCredits.windows.last == QuotaWindow(
+            label: "Extra usage", remaining: 0,
+            reset: ISO8601DateFormatter().date(from: "2027-01-01T00:00:00Z")!, duration: 31 * 86_400
+        ))
+        assert(claudeCredits.balance == "$300.16 / $300.00 credits")
+        // Without utilization the bar comes from the amounts; without a cap only the spend shows
+        let claudeNoUtilization = AccountQuota(provider: "claude", json: [
+            "extra_usage": ["is_enabled": true, "monthly_limit": 5_000, "used_credits": 1_234, "utilization": NSNull()],
+        ], now: now)
+        assert(abs((claudeNoUtilization.windows.first?.remaining ?? 0) - 75.32) < 0.001)
+        let claudeNoCap = AccountQuota(provider: "claude", json: [
+            "extra_usage": ["is_enabled": true, "monthly_limit": NSNull(), "used_credits": 1_234, "utilization": NSNull()],
+        ], now: now)
+        assert(claudeNoCap.windows.isEmpty && claudeNoCap.balance == "$12.34 credits used")
+        let claudeCreditsOff = AccountQuota(provider: "claude", json: [
+            "extra_usage": ["is_enabled": false, "monthly_limit": 30_000, "used_credits": 100, "utilization": 0.33],
+        ], now: now)
+        assert(claudeCreditsOff.windows.isEmpty && claudeCreditsOff.balance == nil)
+
         // A live Claude profile reporting Max 20x shows as Ultra (the stored server tier can be stale Pro)
         let upgraded = AccountQuota(provider: "claude", json: [
             "five_hour": ["utilization": 0.0],
@@ -884,6 +908,13 @@ struct PoolBarTests {
         // 7. lowQuotaAlertKeys ignores already-expired windows
         let expiredZero = QuotaWindow(label: "5h", remaining: 0, reset: now.addingTimeInterval(-60), duration: 18_000)
         assert(lowQuotaAlertKeys(accountID: "acct", windows: [expiredZero], now: now) == nil)
+        // A spent Claude credit cap is overflow money, not plan quota: the Weekly window still drives the alert
+        let spentCredits = lowQuotaAlertKeys(accountID: "acct", windows: [
+            QuotaWindow(label: "5h", remaining: 74, reset: now.addingTimeInterval(3_600), duration: 18_000),
+            QuotaWindow(label: "Weekly", remaining: 29, reset: now.addingTimeInterval(86_400), duration: 604_800),
+            QuotaWindow(label: "Extra usage", remaining: 0, reset: now.addingTimeInterval(20 * 86_400), duration: 31 * 86_400),
+        ], now: now)
+        assert(spentCredits?.remaining == 29 && spentCredits?.low.contains("|Weekly|") == true)
 
         // 8. v0.5.9: EasyCLIProxyAPI embedded quota/model_quotas parser & Codable round-trip
         let futureResetSec = Int(now.addingTimeInterval(3600 * 48).timeIntervalSince1970)

@@ -848,6 +848,7 @@ struct AccountQuota: Equatable, Codable {
 
     init(provider: String, json: [String: Any], now: Date = Date()) {
         var rows: [QuotaWindow] = []
+        var claudeCredits: String?
         func remaining(_ value: Any?) -> Double? {
             guard let used = quotaNumber(value) else { return nil }
             return min(100, max(0, 100 - used))
@@ -898,9 +899,21 @@ struct AccountQuota: Equatable, Codable {
                     rows.append(QuotaWindow(label: label, remaining: left, reset: reset, duration: duration))
                 }
             }
-            if let extra = (json["extra_usage"] ?? json["extraUsage"]) as? [String: Any], extra["is_enabled"] as? Bool == true,
-               let left = remaining(extra["utilization"]) {
-                rows.append(QuotaWindow(label: "Extra usage", remaining: left, reset: nil, duration: nil))
+            if let extra = (json["extra_usage"] ?? json["extraUsage"]) as? [String: Any], extra["is_enabled"] as? Bool == true {
+                // Usage credits, read the way the Claude app reads them: amounts in cents, the cap resets with the UTC calendar month.
+                let used = quotaNumber(extra["used_credits"]), cap = quotaNumber(extra["monthly_limit"])
+                let percent = quotaNumber(extra["utilization"]) ?? cap.flatMap { cap in used.map { cap > 0 ? $0 / cap * 100 : 100 } }
+                var utc = Calendar(identifier: .gregorian)
+                utc.timeZone = .gmt
+                let month = utc.dateInterval(of: .month, for: now)
+                if let left = remaining(percent) {
+                    rows.append(QuotaWindow(label: "Extra usage", remaining: left, reset: month?.end, duration: month?.duration))
+                }
+                if let used {
+                    let style = FloatingPointFormatStyle<Double>.Currency(code: extra["currency"] as? String ?? "USD").locale(Locale(identifier: "en_US"))
+                    let money = { (cents: Double) in (cents / 100).formatted(style) }
+                    claudeCredits = cap.map { "\(money(used)) / \(money($0)) credits" } ?? "\(money(used)) credits used"
+                }
             }
         } else if lowerProvider == "codex" || lowerProvider == "openai" {
             func addLimits(_ value: Any?, prefix: String = "") {
@@ -1172,7 +1185,9 @@ struct AccountQuota: Equatable, Codable {
         let rawPlan: String? = parseClaudeProfilePlan(claudeProfile) ?? (firstPlanValue as? String) ?? inferredPlan
         plan = formatPlanName(rawPlan)
         let credits = json["credits"] as? [String: Any]
-        if let spendLimit, (spendLimit["unit"] as? String ?? "credit") == "credit",
+        if let claudeCredits {
+            balance = claudeCredits
+        } else if let spendLimit, (spendLimit["unit"] as? String ?? "credit") == "credit",
            let used = quotaNumber(spendLimit["used"]), let cap = quotaNumber(spendLimit["limit"]) {
             balance = "\(used.rounded().formatted()) / \(cap.rounded().formatted()) credits"
         } else if credits?["unlimited"] as? Bool == true {
@@ -1708,7 +1723,8 @@ func selectMenuBarWindows(
 func lowQuotaAlertKeys(accountID: String, windows: [QuotaWindow], now: Date = Date()) -> (critical: String, low: String, remaining: Double)? {
     let activeWindows = windows.filter { w in
         if let reset = w.reset, reset <= now { return false }
-        return w.remaining != nil
+        // Extra usage is a spend cap on top of the plan; a spent cap would otherwise mask 5h/Weekly alerts until it resets.
+        return w.remaining != nil && w.label != "Extra usage"
     }
     guard let (window, remaining) = activeWindows
         .compactMap({ w in w.remaining.map { (w, $0) } })

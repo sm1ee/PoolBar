@@ -722,7 +722,7 @@ private final class PoolBarCLIController {
         let selected = visible.filter { options.provider == nil || $0.providerKind == options.provider }
         let active = selected.filter { $0.isActive(sourceHealth: store.sourceHealth) }.count
         let low = accounts.filter { account in
-            account.windows.contains { ($0.remainingPercent ?? 100) < 30 } || account.state == "quota_exceeded"
+            account.windows.contains { $0.label != "Extra usage" && ($0.remainingPercent ?? 100) < 30 } || account.state == "quota_exceeded"
         }.count
         let attention = selected.filter { store.needsAttention($0) }.count
         return CLISummary(
