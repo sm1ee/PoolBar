@@ -15,6 +15,14 @@ private enum VisualStyle {
     static let cardRadius: CGFloat = 10
     static let accountCardHeight: CGFloat = 138
     static let usageCardHeight: CGFloat = 132
+    static let compactCardHeight: CGFloat = 58
+    static let compactExtraRowHeight: CGFloat = 26
+    static let compactCardGap: CGFloat = 6
+    static let compactCardRadius: CGFloat = 8
+    /// The account list scrolls past four comfortable cards; compact cards fill the same height.
+    static let accountListBudget: CGFloat = accountCardHeight * 4 + 8 * 3
+    static let usagePanelHeight: CGFloat = 156
+    static let compactUsagePanelHeight: CGFloat = 26
 
     static let green = NSColor(srgbRed: 0.16, green: 0.78, blue: 0.36, alpha: 1)
     static let amber = NSColor(srgbRed: 0.98, green: 0.62, blue: 0.12, alpha: 1)
@@ -474,29 +482,32 @@ private final class BadgeView: NSButton {
     let accountId: String?
     let currentValue: String?
     private let tone: Tone
+    private let badgeHeight: CGFloat
+    private let horizontalPadding: CGFloat
     private var area: NSTrackingArea?
 
-    init(text: String, tone: Tone, dot: Bool = false, symbolName: String? = nil, accountId: String? = nil, currentValue: String? = nil, target: AnyObject? = nil, action: Selector? = nil, enabled: Bool = false, busy: Bool = false) {
+    init(text: String, tone: Tone, dot: Bool = false, symbolName: String? = nil, accountId: String? = nil, currentValue: String? = nil, target: AnyObject? = nil, action: Selector? = nil, enabled: Bool = false, busy: Bool = false, compact: Bool = false) {
         self.accountId = accountId; self.currentValue = currentValue; self.tone = tone
+        self.badgeHeight = compact ? 18 : 22; self.horizontalPadding = compact ? 12 : 16
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         isBordered = false; setButtonType(.momentaryChange)
         self.target = target; self.action = action; isEnabled = enabled
-        wantsLayer = true; layer?.cornerRadius = 11; layer?.borderWidth = 1
+        wantsLayer = true; layer?.cornerRadius = badgeHeight / 2; layer?.borderWidth = compact ? 0 : 1
         layer?.borderColor = tone.border.resolvedCG; layer?.backgroundColor = tone.bg.resolvedCG
         alphaValue = busy ? 0.55 : 1
         let display = dot ? "● \(text)" : text
         if let symbolName {
             image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
-                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold))
-            imagePosition = .imageLeading; imageHugsTitle = true; contentTintColor = tone.text
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: compact ? 8.5 : 9.5, weight: .semibold))
+            imagePosition = display.isEmpty ? .imageOnly : .imageLeading; imageHugsTitle = true; contentTintColor = tone.text
         }
-        attributedTitle = NSAttributedString(string: display, attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: tone.text])
-        heightAnchor.constraint(equalToConstant: 22).isActive = true
+        attributedTitle = NSAttributedString(string: display, attributes: [.font: NSFont.systemFont(ofSize: compact ? 10.5 : 11, weight: .semibold), .foregroundColor: tone.text])
+        heightAnchor.constraint(equalToConstant: badgeHeight).isActive = true
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.required, for: .horizontal)
     }
-    override var intrinsicContentSize: NSSize { NSSize(width: super.intrinsicContentSize.width + 16, height: 22) }
+    override var intrinsicContentSize: NSSize { NSSize(width: super.intrinsicContentSize.width + horizontalPadding, height: badgeHeight) }
     override func resetCursorRects() { super.resetCursorRects(); if isEnabled { addCursorRect(bounds, cursor: .pointingHand) } }
     override func updateTrackingAreas() {
         if let area { removeTrackingArea(area) }
@@ -519,7 +530,7 @@ private final class ResetCreditButton: NSButton {
     let resetOption: QuotaResetOption
     private var area: NSTrackingArea?
 
-    init(option: QuotaResetOption, accountId: String, target: AnyObject?, action: Selector?, enabled: Bool, busy: Bool) {
+    init(option: QuotaResetOption, accountId: String, target: AnyObject?, action: Selector?, enabled: Bool, busy: Bool, compact: Bool = false) {
         self.accountId = accountId; self.resetOption = option
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -531,15 +542,16 @@ private final class ResetCreditButton: NSButton {
         image = NSImage(systemSymbolName: "arrow.counterclockwise", accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold))
         imagePosition = .imageLeading; imageHugsTitle = true; contentTintColor = color
-        let titleText = busy ? "Resetting..." : option.buttonTitle
+        let titleText = busy ? "Resetting..." : (compact ? "\(option.remainingCount)" : option.buttonTitle)
         let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         let title = NSMutableAttributedString(string: titleText, attributes: [.font: font, .foregroundColor: color])
-        if !busy, let expiry = resetExpiryInfo(option.expiresAt) {
+        if !busy, let expiresAt = option.expiresAt, let expiry = resetExpiryInfo(expiresAt), !compact || expiry.urgency != .relaxed {
             let tone: NSColor = !enabled ? VisualStyle.textMuted
                 : expiry.urgency == .urgent ? VisualStyle.red
                 : expiry.urgency == .soon ? NSColor.systemOrange : VisualStyle.textMuted
-            title.append(NSAttributedString(string: " · \(expiry.text)", attributes: [.font: font, .foregroundColor: tone]))
-        } else if !busy, option.expiresAt == nil, case .codexLBCredit = option.kind {
+            let text = compact ? shortDuration(expiresAt.timeIntervalSinceNow) : expiry.text
+            title.append(NSAttributedString(string: " · \(text)", attributes: [.font: font, .foregroundColor: tone]))
+        } else if !busy, !compact, option.expiresAt == nil, case .codexLBCredit = option.kind {
             title.append(NSAttributedString(string: " · expiry unknown", attributes: [.font: font, .foregroundColor: VisualStyle.textMuted]))
         }
         attributedTitle = title
@@ -557,6 +569,19 @@ private final class ResetCreditButton: NSButton {
     }
     override func mouseEntered(with event: NSEvent) { guard isEnabled else { return }; layer?.backgroundColor = VisualStyle.blue.withAlphaComponent(0.16).resolvedCG }
     override func mouseExited(with event: NSEvent) { layer?.backgroundColor = nil }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+}
+
+private final class StatusDotView: NSView {
+    init(color: NSColor, size: CGFloat = 7) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = size / 2
+        layer?.backgroundColor = color.resolvedCG
+        setContentHuggingPriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([widthAnchor.constraint(equalToConstant: size), heightAnchor.constraint(equalToConstant: size)])
+    }
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
 }
 
@@ -973,13 +998,13 @@ private final class HoverIdentityView: NSView {
     private let fullTitle: String
     private let fullSubtitle: String?
     private let titleLabel: NSTextField
-    private let subtitleLabel: NSTextField
+    private let subtitleLabel: NSTextField?
     private var area: NSTrackingArea?
 
     init(
         content: NSView,
         titleLabel: NSTextField,
-        subtitleLabel: NSTextField,
+        subtitleLabel: NSTextField?,
         fullTitle: String,
         fullSubtitle: String?
     ) {
@@ -1020,7 +1045,7 @@ private final class HoverIdentityView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        if isTruncated(titleLabel) || isTruncated(subtitleLabel) {
+        if isTruncated(titleLabel) || subtitleLabel.map(isTruncated) == true {
             CardHoverTooltip.shared.show(primary: fullTitle, secondary: fullSubtitle, anchorView: self)
         }
     }
@@ -1069,12 +1094,15 @@ private final class PoolAccountCardView: NSView {
                 && (w.label != "Weekly" || preferences.showWeekly)
                 && (w.label != "Fable / Mythos" || preferences.showFable)
         }
+        let compact = preferences.cardDensity == .compact
         let thirdWindow = filteredWindows.count > 2 ? filteredWindows[2] : nil
         // The spend cap keeps its own row when three windows already fill the card, as in the Claude app.
         let creditWindow = filteredWindows.dropFirst(3).first { $0.label == "Extra usage" }
         let fullRowWindows = [thirdWindow, creditWindow].compactMap { $0 }
         let resetOptions = account.disabled ? [] : (accountQuota?.resetOptions ?? [])
-        self.cardHeight = Self.baseHeight + CGFloat(fullRowWindows.count) * Self.extraRowHeight
+        self.cardHeight = compact
+            ? VisualStyle.compactCardHeight + (fullRowWindows.isEmpty ? 0 : VisualStyle.compactExtraRowHeight)
+            : Self.baseHeight + CGFloat(fullRowWindows.count) * Self.extraRowHeight
         self.accountId = account.id
         self.contextMenuProvider = contextMenuProvider
         super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.contentWidth, height: cardHeight))
@@ -1082,37 +1110,54 @@ private final class PoolAccountCardView: NSView {
         wantsLayer = true
         layer?.backgroundColor = VisualStyle.cardBackground.resolvedCG
         layer?.borderColor = VisualStyle.border.resolvedCG
-        layer?.borderWidth = 1
-        layer?.cornerRadius = VisualStyle.cardRadius
+        layer?.borderWidth = compact ? 0 : 1
+        layer?.cornerRadius = compact ? VisualStyle.compactCardRadius : VisualStyle.cardRadius
         if sourceOffline { alphaValue = 0.7 }
 
         let controlsBusy = mutation != nil
-        let icon = ProviderIconView(kind: account.providerKind, size: 18)
-        let title = makeLabel(account.displayName, size: 13, weight: .semibold)
+        let icon = ProviderIconView(kind: account.providerKind, size: compact ? 14 : 18)
+        let title = makeLabel(account.displayName, size: compact ? 12.5 : 13, weight: .semibold)
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        title.toolTip = account.displayName
+        if !compact { title.toolTip = account.displayName }
         let planName = accountQuota?.plan ?? account.plan
+        let planPill = planName.map { PlanPillView(text: $0, tint: providerTint(account.providerKind)) }
         let subtitle = makeLabel(account.detailSubtitle, size: 11, color: VisualStyle.textMuted)
         subtitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         subtitle.toolTip = account.detailSubtitle
+        let verifiedShield: NSImageView? = account.securityWorkAuthorized ? {
+            let shield = NSImageView()
+            shield.image = NSImage(systemSymbolName: "checkmark.shield", accessibilityDescription: "Verified")?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: compact ? 11 : 12, weight: .semibold))
+            shield.contentTintColor = VisualStyle.green
+            shield.translatesAutoresizingMaskIntoConstraints = false
+            return shield
+        }() : nil
 
-        let subtitleRow: NSView
-        if let planName {
-            let pill = PlanPillView(text: planName, tint: providerTint(account.providerKind))
-            let row = NSStackView(views: [pill, subtitle])
-            row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 6
-            row.translatesAutoresizingMaskIntoConstraints = false
-            subtitleRow = row
+        let identityStack: NSStackView
+        if compact {
+            // The subtitle moves to the card tooltip and the hover bubble. Plan and verification stay
+            // beside the name so the right side only shows state.
+            let badges: [NSView?] = [planPill, verifiedShield]
+            identityStack = NSStackView(views: [title] + badges.compactMap { $0 })
+            identityStack.orientation = .horizontal; identityStack.alignment = .centerY; identityStack.spacing = 6
         } else {
-            subtitleRow = subtitle
+            let subtitleRow: NSView
+            if let planPill {
+                let row = NSStackView(views: [planPill, subtitle])
+                row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 6
+                row.translatesAutoresizingMaskIntoConstraints = false
+                subtitleRow = row
+            } else {
+                subtitleRow = subtitle
+            }
+            identityStack = NSStackView(views: [title, subtitleRow])
+            identityStack.orientation = .vertical; identityStack.alignment = .leading; identityStack.spacing = 3
         }
-        let identityStack = NSStackView(views: [title, subtitleRow])
-        identityStack.orientation = .vertical; identityStack.alignment = .leading; identityStack.spacing = 3
         identityStack.translatesAutoresizingMaskIntoConstraints = false
         let identity = HoverIdentityView(
             content: identityStack,
             titleLabel: title,
-            subtitleLabel: subtitle,
+            subtitleLabel: compact ? nil : subtitle,
             fullTitle: account.displayName,
             fullSubtitle: account.detailSubtitle
         )
@@ -1121,27 +1166,72 @@ private final class PoolAccountCardView: NSView {
         let topSpacer = NSView.spacer()
         var topViews: [NSView] = [icon, identity, topSpacer]
 
-        if account.securityWorkAuthorized {
-            let shield = NSImageView()
-            shield.image = NSImage(systemSymbolName: "checkmark.shield", accessibilityDescription: "Verified")?
-                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
-            shield.contentTintColor = VisualStyle.green
-            shield.translatesAutoresizingMaskIntoConstraints = false
-            topViews.append(shield)
+        let requestInfo = accountUsage.map { "\(compactNumber($0.requests)) req · \(compactNumber($0.tokens)) tokens" }
+        let sourceLabel: String = {
+            let sourceText = account.sourceKind == .direct ? "Direct" : account.sourceName
+            if let method = account.authMethod, !method.isEmpty {
+                return "\(method) · \(sourceText)"
+            }
+            return sourceText
+        }()
+        let rightLabelText = quotaStale ? "Stale quota" : sourceLabel
+
+        func resetButtons(compact: Bool) -> [NSView] {
+            let canReset = !sourceOffline && !controlsBusy && !isRefreshing
+            return resetOptions.map { option in
+                let btn = ResetCreditButton(
+                    option: option, accountId: account.id,
+                    target: canReset ? actionTarget : nil,
+                    action: canReset ? resetAction : nil,
+                    enabled: canReset, busy: mutation == .resetCredit, compact: compact
+                )
+                var tips = (compact ? [option.buttonTitle] : []) + [option.shortTitle, option.detailText]
+                if let exp = option.expiresAt {
+                    tips.append("Expires \(DateFormatter.localizedString(from: exp, dateStyle: .medium, timeStyle: .short))")
+                } else if case .codexLBCredit = option.kind {
+                    tips.append(codexLBUnknownExpiryHint)
+                }
+                if let requestInfo { tips.append(requestInfo) }
+                btn.toolTip = tips.joined(separator: " · ")
+                return btn
+            }
         }
 
-        if let rp = account.routingPresentation {
+        if compact {
+            topViews += resetButtons(compact: true)
+            if quotaStale {
+                let stale = NSImageView()
+                stale.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Stale quota")?
+                    .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
+                stale.contentTintColor = VisualStyle.amber
+                stale.toolTip = "Stale quota · The last refresh failed, so these values are cached."
+                stale.translatesAutoresizingMaskIntoConstraints = false
+                topViews.append(stale)
+            }
+        }
+
+        if !compact, let verifiedShield { topViews.append(verifiedShield) }
+
+        // Compact cards hide the default routing; the context menu still changes it.
+        if let rp = account.routingPresentation, !compact || rp.tone != .neutral || mutation == .routing {
             let tone: BadgeView.Tone = rp.tone == .burnFirst ? .warning : (rp.tone == .preserve ? .preserve : .neutral)
+            let canCycle = !sourceOffline && !controlsBusy && account.capabilities.canCycleRouting
             let routingBtn = BadgeView(
-                text: mutation == .routing ? "Updating..." : rp.label,
+                text: compact ? "" : (mutation == .routing ? "Updating..." : rp.label),
                 tone: tone,
                 symbolName: mutation == .routing ? "arrow.triangle.2.circlepath" : rp.symbolName,
                 accountId: account.id,
-                target: (!sourceOffline && !controlsBusy && account.capabilities.canCycleRouting) ? actionTarget : nil,
-                action: (!sourceOffline && !controlsBusy && account.capabilities.canCycleRouting) ? routingAction : nil,
-                enabled: !sourceOffline && !controlsBusy && account.capabilities.canCycleRouting,
-                busy: mutation == .routing
+                target: canCycle ? actionTarget : nil,
+                action: canCycle ? routingAction : nil,
+                enabled: canCycle,
+                busy: mutation == .routing,
+                compact: compact
             )
+            if compact {
+                let label = mutation == .routing ? "Updating routing…" : "Routing: \(rp.label)"
+                routingBtn.toolTip = canCycle ? "\(label) · Click to change" : label
+                routingBtn.setAccessibilityLabel(label)
+            }
             topViews.append(routingBtn)
         }
 
@@ -1161,24 +1251,76 @@ private final class PoolAccountCardView: NSView {
             case .unknown: return ("Unknown", .warning, false, nil, nil)
             }
         }()
-        let statusBtn = BadgeView(
-            text: statusText, tone: statusTone, dot: statusDot, symbolName: statusSym,
-            accountId: account.id, currentValue: statusKind,
-            target: (!sourceOffline && !controlsBusy && statusKind != nil) ? actionTarget : nil,
-            action: (!sourceOffline && !controlsBusy && statusKind != nil) ? statusAction : nil,
-            enabled: !sourceOffline && !controlsBusy && statusKind != nil,
-            busy: mutation == .status || mutation == .reauth
-        )
-        topViews.append(statusBtn)
+        if compact && statusDot {
+            // A healthy account needs no label; pausing moves to the context menu.
+            let dot = StatusDotView(color: VisualStyle.green)
+            dot.toolTip = "Active"
+            dot.setAccessibilityLabel("Active")
+            topViews.append(dot)
+        } else {
+            let statusEnabled = !sourceOffline && !controlsBusy && statusKind != nil
+            let statusBtn = BadgeView(
+                text: statusText, tone: statusTone, dot: statusDot, symbolName: statusSym,
+                accountId: account.id, currentValue: statusKind,
+                target: statusEnabled ? actionTarget : nil,
+                action: statusEnabled ? statusAction : nil,
+                enabled: statusEnabled,
+                busy: mutation == .status || mutation == .reauth,
+                compact: compact
+            )
+            topViews.append(statusBtn)
+        }
 
         let topRow = NSStackView(views: topViews)
-        topRow.orientation = .horizontal; topRow.alignment = .centerY; topRow.spacing = 6
-        topRow.setCustomSpacing(8, after: icon)
+        topRow.orientation = .horizontal; topRow.alignment = .centerY; topRow.spacing = compact ? 5 : 6
+        topRow.setCustomSpacing(compact ? 6 : 8, after: icon)
         topRow.setCustomSpacing(0, after: topSpacer)
         topRow.translatesAutoresizingMaskIntoConstraints = false
         addSubview(topRow)
 
+        let blocked = blockedQuotaWindows(accountQuota?.windows ?? [])
+        // A window that cannot be used before it resets fades out, so its color no longer reads as headroom.
+        func dimIfBlocked(_ view: NSView, label: String) {
+            guard let blocked, blocked.labels.contains(label) else { return }
+            view.alphaValue = 0.35
+            let freesUp = blocked.cap.reset.map { " · frees up in \(shortDuration($0.timeIntervalSinceNow))" } ?? ""
+            view.toolTip = [view.toolTip, "\(blocked.cap.label) limit used up\(freesUp)"].compactMap { $0 }.joined(separator: "\n")
+        }
+
+        // One header line ("5h · 4h 27m ... 90%") over a thin bar. The value sits at the right edge so it
+        // lines up from card to card; the full reset and pace text is in the tooltip.
+        func compactColumn(_ name: String, value text: String, percent: Double?, reset: Date?, pace: (expected: Double, text: String)?, note: String?) -> NSView {
+            let nameLabel = makeLabel(name == "Fable / Mythos" ? "Fable" : name, size: 10.5, weight: .medium, color: VisualStyle.textSecondary)
+            nameLabel.setContentHuggingPriority(.required, for: .horizontal)
+            let detail = compactQuotaDetail(reset: reset, note: note, paceText: pace?.text)
+            let detailLabel = makeLabel(detail.map { "· \($0.text)" } ?? "", size: 10, color: detail?.warning == true ? VisualStyle.amber : VisualStyle.textMuted)
+            detailLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let val = makeLabel(text, size: 11, weight: .semibold, color: percent.map(quotaColor) ?? VisualStyle.textPrimary)
+            val.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+            val.setContentHuggingPriority(.required, for: .horizontal)
+            val.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let header = NSStackView(views: [nameLabel, detailLabel, val])
+            header.orientation = .horizontal; header.alignment = .firstBaseline; header.distribution = .fill; header.spacing = 4
+            header.translatesAutoresizingMaskIntoConstraints = false
+            let track = QuotaTrack(percent: percent, expected: pace?.expected)
+            let col = NSStackView(views: [header, track])
+            col.orientation = .vertical; col.alignment = .leading; col.spacing = 3
+            col.translatesAutoresizingMaskIntoConstraints = false
+            let resetText = reset.map { $0 > Date() ? "Resets in \(shortDuration($0.timeIntervalSinceNow))" : "Reset due" }
+            let tip = [name == "Fable / Mythos" ? name : nil, resetText, pace?.text].compactMap { $0 }.joined(separator: " · ")
+            if !tip.isEmpty { col.toolTip = tip }
+            dimIfBlocked(col, label: name)
+            NSLayoutConstraint.activate([
+                header.widthAnchor.constraint(equalTo: col.widthAnchor),
+                track.widthAnchor.constraint(equalTo: col.widthAnchor),
+                track.heightAnchor.constraint(equalToConstant: 4),
+            ])
+            return col
+        }
+
         func column(_ name: String, value text: String, percent: Double?, reset: Date?, pace: (expected: Double, text: String)?, note: String? = nil) -> NSView {
+            if compact { return compactColumn(name, value: text, percent: percent, reset: reset, pace: pace, note: note) }
             let val = makeLabel(text, size: 12, weight: .semibold, color: percent.map(quotaColor) ?? VisualStyle.textPrimary)
             val.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
             let header = NSStackView(views: [makeLabel(name, size: 12, weight: .medium, color: VisualStyle.textSecondary), NSView.spacer(), val])
@@ -1195,6 +1337,7 @@ private final class PoolAccountCardView: NSView {
             col.orientation = .vertical; col.alignment = .leading; col.spacing = 2
             col.translatesAutoresizingMaskIntoConstraints = false
             if let paceText = pace?.text { col.toolTip = paceText }
+            dimIfBlocked(col, label: name)
             NSLayoutConstraint.activate([
                 header.widthAnchor.constraint(equalTo: col.widthAnchor),
                 track.widthAnchor.constraint(equalTo: col.widthAnchor),
@@ -1214,14 +1357,25 @@ private final class PoolAccountCardView: NSView {
                 columns.append(column("Quota", value: "—", percent: nil, reset: nil, pace: nil, note: account.disabled ? "Paused" : "Unavailable"))
             }
         }
+        if compact && columns.count == 1 { columns.append(NSView()) }
         let quotaStack = NSStackView(views: columns)
         quotaStack.orientation = .horizontal; quotaStack.alignment = .top
-        quotaStack.distribution = .fillEqually; quotaStack.spacing = 16
+        quotaStack.distribution = .fillEqually; quotaStack.spacing = compact ? 14 : 16
         quotaStack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(quotaStack)
 
         var fullRows: [NSView] = []
-        for rowWindow in fullRowWindows {
+        if compact, !fullRowWindows.isEmpty {
+            let cells = fullRowWindows.map { w in
+                compactColumn(w.label, value: w.remaining.map { "\(Int($0.rounded()))%" } ?? "—", percent: w.remaining, reset: w.reset, pace: w.pace(), note: nil)
+            }
+            let row = NSStackView(views: cells + (cells.count == 1 ? [NSView()] : []))
+            row.orientation = .horizontal; row.alignment = .top; row.distribution = .fillEqually; row.spacing = 14
+            row.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(row)
+            fullRows.append(row)
+        }
+        for rowWindow in fullRowWindows where !compact {
             let pct = rowWindow.remaining.map { "\(Int($0.rounded()))%" } ?? "—"
             let val = makeLabel(pct, size: 11.5, weight: .semibold, color: rowWindow.remaining.map(quotaColor) ?? VisualStyle.textPrimary)
             val.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
@@ -1243,8 +1397,39 @@ private final class PoolAccountCardView: NSView {
                 track.widthAnchor.constraint(equalTo: stack.widthAnchor),
                 track.heightAnchor.constraint(equalToConstant: 6),
             ])
+            dimIfBlocked(stack, label: rowWindow.label)
             addSubview(stack)
             fullRows.append(stack)
+        }
+
+        if compact {
+            let padX: CGFloat = 10
+            var constraints: [NSLayoutConstraint] = [
+                widthAnchor.constraint(equalToConstant: VisualStyle.contentWidth),
+                heightAnchor.constraint(equalToConstant: cardHeight),
+                topRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: padX),
+                topRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -padX),
+                topRow.topAnchor.constraint(equalTo: topAnchor, constant: 7),
+                topRow.heightAnchor.constraint(equalToConstant: 18),
+                quotaStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: padX),
+                quotaStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -padX),
+                quotaStack.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 5),
+            ]
+            for (index, row) in fullRows.enumerated() {
+                constraints += [
+                    row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: padX),
+                    row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -padX),
+                    index == 0
+                        ? row.topAnchor.constraint(equalTo: quotaStack.bottomAnchor, constant: 5)
+                        : row.topAnchor.constraint(equalTo: fullRows[index - 1].topAnchor, constant: VisualStyle.compactExtraRowHeight),
+                ]
+            }
+            NSLayoutConstraint.activate(constraints)
+            // The subtitle, source and usage that compact cards leave out.
+            let details = [account.displayName, account.detailSubtitle, sourceLabel, requestInfo, accountQuota?.balance]
+                .compactMap { $0 }.filter { !$0.isEmpty }
+            toolTip = details.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }.joined(separator: "\n")
+            return
         }
 
         let divider = NSView()
@@ -1252,37 +1437,10 @@ private final class PoolAccountCardView: NSView {
         divider.wantsLayer = true; divider.layer?.backgroundColor = VisualStyle.border.resolvedCG
         addSubview(divider)
 
-        let requestInfo = accountUsage.map { "\(compactNumber($0.requests)) req · \(compactNumber($0.tokens)) tokens" }
-        let rightLabelText: String = {
-            if quotaStale { return "Stale quota" }
-            let sourceText = account.sourceKind == .direct ? "Direct" : account.sourceName
-            if let method = account.authMethod, !method.isEmpty {
-                return "\(method) · \(sourceText)"
-            }
-            return sourceText
-        }()
-
         var footerViews: [NSView] = []
         let footerLeadingOffset: CGFloat
         if !resetOptions.isEmpty {
-            let canReset = !sourceOffline && !controlsBusy && !isRefreshing
-            for option in resetOptions {
-                let btn = ResetCreditButton(
-                    option: option, accountId: account.id,
-                    target: canReset ? actionTarget : nil,
-                    action: canReset ? resetAction : nil,
-                    enabled: canReset, busy: mutation == .resetCredit
-                )
-                var tips = [option.shortTitle, option.detailText]
-                if let exp = option.expiresAt {
-                    tips.append("Expires \(DateFormatter.localizedString(from: exp, dateStyle: .medium, timeStyle: .short))")
-                } else if case .codexLBCredit = option.kind {
-                    tips.append(codexLBUnknownExpiryHint)
-                }
-                if let requestInfo { tips.append(requestInfo) }
-                btn.toolTip = tips.joined(separator: " · ")
-                footerViews.append(btn)
-            }
+            footerViews += resetButtons(compact: false)
             footerLeadingOffset = -5
         } else {
             let leftText = [requestInfo, accountQuota?.balance].compactMap { $0 }.joined(separator: " · ")
@@ -1458,20 +1616,53 @@ private final class PoolUsagePanelView: NSView {
         fetchedAt: Date,
         isLocalCLI: Bool = false,
         periodTarget: AnyObject? = nil,
-        periodAction: Selector? = nil
+        periodAction: Selector? = nil,
+        compact: Bool = false
     ) {
-        super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: 156))
+        super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: compact ? VisualStyle.compactUsagePanelHeight : VisualStyle.usagePanelHeight))
         translatesAutoresizingMaskIntoConstraints = false
 
         let titleView = makeLabel(isLocalCLI ? "Usage · Local CLI" : "Usage", size: 13, weight: .semibold)
         let periodView: NSView
         if let periodTarget, let periodAction {
-            let chip = HeaderChipButton(title: period.rawValue, symbolName: "calendar", active: false, target: periodTarget, action: periodAction)
-            chip.toolTip = "Click to switch between 24h, 7d, and 30d"
+            let chip = HeaderChipButton(title: compact ? period.shortLabel : period.rawValue, symbolName: "calendar", active: false, target: periodTarget, action: periodAction)
+            chip.toolTip = compact ? "\(period.rawValue) · Click to switch between 24h, 7d, and 30d" : "Click to switch between 24h, 7d, and 30d"
             periodView = chip
         } else {
-            periodView = makeLabel(period.rawValue, size: 11, color: VisualStyle.textMuted)
+            periodView = makeLabel(compact ? period.shortLabel : period.rawValue, size: 11, color: VisualStyle.textMuted)
         }
+
+        let errorRate = overview.reportsOutcomes ? String(format: "%.1f%%", overview.errorRate) : nil
+        if compact {
+            // One line instead of the metric grid and chart.
+            let summary = makeLabel([
+                overview.estimatedCost.map(currencyText),
+                "\(compactNumber(overview.totalTokens)) tok",
+                "\(compactNumber(overview.totalRequests)) req",
+                errorRate.map { "\($0) err" },
+            ].compactMap { $0 }.joined(separator: " · "), size: 11, color: VisualStyle.textSecondary)
+            summary.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            summary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            summary.toolTip = [
+                "Est. cost \(overview.estimatedCost.map(currencyText) ?? "—")",
+                "Tokens \(compactNumber(overview.totalTokens))",
+                "Requests \(compactNumber(overview.totalRequests))",
+                "Error rate \(errorRate ?? "—")",
+            ].joined(separator: " · ")
+            let row = NSStackView(views: [titleView, NSView.spacer(), summary, periodView])
+            row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 6
+            row.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(row)
+            NSLayoutConstraint.activate([
+                widthAnchor.constraint(equalToConstant: VisualStyle.menuWidth),
+                heightAnchor.constraint(equalToConstant: VisualStyle.compactUsagePanelHeight),
+                row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: VisualStyle.horizontalInset),
+                row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -VisualStyle.horizontalInset),
+                row.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ])
+            return
+        }
+
         let header = NSStackView(views: [titleView, NSView.spacer(), periodView])
         header.orientation = .horizontal; header.alignment = .centerY; header.translatesAutoresizingMaskIntoConstraints = false
         addSubview(header)
@@ -1496,7 +1687,7 @@ private final class PoolUsagePanelView: NSView {
             metric("Est. cost", overview.estimatedCost.map(currencyText) ?? "—"),
             metric("Tokens", compactNumber(overview.totalTokens)),
             metric("Requests", compactNumber(overview.totalRequests)),
-            metric("Error rate", overview.reportsOutcomes ? String(format: "%.1f%%", overview.errorRate) : "—"),
+            metric("Error rate", errorRate ?? "—"),
         ])
         metrics.orientation = .horizontal; metrics.distribution = .fillEqually
         metrics.translatesAutoresizingMaskIntoConstraints = false
@@ -1520,7 +1711,7 @@ private final class PoolUsagePanelView: NSView {
         let pad = VisualStyle.horizontalInset
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: VisualStyle.menuWidth),
-            heightAnchor.constraint(equalToConstant: overview.timeline.isEmpty ? 100 : 156),
+            heightAnchor.constraint(equalToConstant: overview.timeline.isEmpty ? 100 : VisualStyle.usagePanelHeight),
             header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
             header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
             header.topAnchor.constraint(equalTo: topAnchor, constant: 6),
@@ -1573,19 +1764,24 @@ private final class PoolAccountsPanelView: NSView {
         quickClaudeAction: Selector? = nil,
         quickCodexAction: Selector? = nil,
         openSettingsAction: Selector? = nil,
-        maxVisibleHeight: CGFloat? = nil
+        maxVisibleHeight: CGFloat? = nil,
+        density: CardDensity = .comfortable,
+        compactListBudget: CGFloat = VisualStyle.accountListBudget
     ) {
-        let gap: CGFloat = 8
+        let compact = density == .compact
+        let gap: CGFloat = compact ? VisualStyle.compactCardGap : 8
         let showFilterNotice = attentionOnly && hiddenByFilterCount > 0
         let filterNoticeHeight: CGFloat = showFilterNotice ? 28 : 0
         let chrome: CGFloat = 38 + filterNoticeHeight
         let showOnboarding = cards.isEmpty && total == 0 && gatewaySummary == nil && autoDetectAction != nil
         let emptyHeight: CGFloat = showOnboarding ? 124 : 64
         let listHeight = cards.isEmpty ? emptyHeight : cards.reduce(CGFloat(0)) { $0 + $1.cardHeight } + CGFloat(max(0, cards.count - 1)) * gap
-        let firstFour = cards.prefix(4)
-        let fourHeight = firstFour.isEmpty ? emptyHeight : firstFour.reduce(CGFloat(0)) { $0 + $1.cardHeight } + CGFloat(max(0, firstFour.count - 1)) * gap
-        let capHeight = maxVisibleHeight.map { min(fourHeight, max(240, $0)) } ?? fourHeight
-        let visibleHeight = min(listHeight, capHeight)
+        let screenCap = maxVisibleHeight.map { max(240, $0) } ?? .greatestFiniteMagnitude
+        // Comfortable cards keep the four-card window; compact cards fill a fixed height with whole cards.
+        let fittedHeight = compact
+            ? visibleCardListHeight(cards.map(\.cardHeight), gap: gap, maxCards: .max, budget: min(compactListBudget, screenCap))
+            : visibleCardListHeight(cards.map(\.cardHeight), gap: gap, maxCards: 4, budget: .greatestFiniteMagnitude)
+        let visibleHeight = cards.isEmpty ? emptyHeight : min(listHeight, fittedHeight, screenCap)
         super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: chrome + visibleHeight))
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -2561,7 +2757,9 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         let activeIncidents = store.providerIncidents.values.sorted { $0.provider.displayName < $1.provider.displayName }
         let screenVisibleH = (statusItem.button?.window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 800
         let incidentsH: CGFloat = activeIncidents.isEmpty ? 0 : (CGFloat(activeIncidents.count) * 32 + 12)
-        let usageH: CGFloat = (prefs.showUsage && store.overview != nil) ? 168 : 0
+        let compactCards = prefs.cardDensity == .compact
+        let showsUsage = prefs.showUsage && store.overview != nil
+        let usageH: CGFloat = showsUsage ? (compactCards ? VisualStyle.compactUsagePanelHeight + 6 : 168) : 0
         let menuOverhead: CGFloat = 175 + incidentsH + usageH + (gatewaySummary == nil ? 0 : 24)
         let dynamicMaxAccountsH = max(240, screenVisibleH - menuOverhead)
 
@@ -2590,7 +2788,11 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             quickClaudeAction: #selector(quickAddClaudeAction),
             quickCodexAction: #selector(quickAddCodexAction),
             openSettingsAction: #selector(openSettings),
-            maxVisibleHeight: dynamicMaxAccountsH
+            maxVisibleHeight: dynamicMaxAccountsH,
+            density: prefs.cardDensity,
+            // The one-line usage summary hands the chart's height to the account list.
+            compactListBudget: VisualStyle.accountListBudget
+                + (showsUsage ? VisualStyle.usagePanelHeight - VisualStyle.compactUsagePanelHeight : 0)
         )
 
         var panels: [NSView] = []
@@ -2606,7 +2808,8 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 fetchedAt: store.fetchedAt,
                 isLocalCLI: store.overviewIsLocalCLI,
                 periodTarget: self,
-                periodAction: #selector(cycleUsagePeriodAction)
+                periodAction: #selector(cycleUsagePeriodAction),
+                compact: compactCards
             ))
         }
         return StackedPanelView(panels: panels)
@@ -2722,6 +2925,22 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         if account.capabilities.canEditNote {
             m.addItem(menuAction(account.sourceKind == .codexLB ? "Edit Alias…" : "Edit Note…", "pencil",
                                  #selector(editNoteAction(_:)), payload: account, enabled: !busy))
+        }
+        if account.capabilities.canCycleRouting, account.sourceKind == .codexLB {
+            let current = (account.routingPolicy ?? "normal").lowercased().replacingOccurrences(of: "-", with: "_")
+            let routing = NSMenu()
+            for choice in codexLBRoutingPolicies {
+                let item = NSMenuItem(title: choice.title, action: busy ? nil : #selector(setRoutingPolicyAction(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = (account, choice.policy)
+                item.state = choice.policy == current ? .on : .off
+                item.isEnabled = !busy
+                routing.addItem(item)
+            }
+            let routingItem = NSMenuItem(title: "Routing", action: nil, keyEquivalent: "")
+            routingItem.image = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: nil)
+            routingItem.submenu = routing
+            m.addItem(routingItem)
         }
         if account.capabilities.canEditPriority {
             m.addItem(menuAction("Set Routing Priority…", "arrow.up.arrow.down", #selector(editPriorityAction(_:)), payload: account, enabled: !busy))
@@ -2874,6 +3093,14 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         guard let id = sender.accountId, let acct = store.accounts.first(where: { $0.id == id }) else { return }
         Task {
             do { try await store.cycleRouting(acct) }
+            catch { showMessage("Routing update failed", error.localizedDescription) }
+        }
+    }
+
+    @objc private func setRoutingPolicyAction(_ sender: NSMenuItem) {
+        guard let (acct, policy) = sender.representedObject as? (PoolAccount, String) else { return }
+        Task {
+            do { try await store.setRoutingPolicy(acct, policy: policy) }
             catch { showMessage("Routing update failed", error.localizedDescription) }
         }
     }

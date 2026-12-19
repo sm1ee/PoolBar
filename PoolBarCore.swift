@@ -1914,6 +1914,48 @@ func routingPriorityPresentation(_ priority: Int?) -> RoutingPriorityPresentatio
     return RoutingPriorityPresentation(label: "Normal", tone: .neutral, symbolName: nil)
 }
 
+let codexLBRoutingPolicies: [(policy: String, title: String)] = [("normal", "Normal"), ("burn_first", "Burn first"), ("preserve", "Preserve")]
+
+// MARK: - Account Card Layout
+
+/// Height of the leading cards that fit in `budget`, capped at `maxCards`. The first card always
+/// counts, and the list never ends on a half-visible card.
+func visibleCardListHeight(_ heights: [CGFloat], gap: CGFloat, maxCards: Int, budget: CGFloat) -> CGFloat {
+    var total: CGFloat = 0
+    for (index, height) in heights.prefix(maxCards).enumerated() {
+        let next = total + (index > 0 ? gap : 0) + height
+        if index > 0, next > budget { break }
+        total = next
+    }
+    return total
+}
+
+/// Windows that still show room but cannot be used before they reset. A spent daily, weekly, or
+/// monthly cap blocks the account until it frees up, so a window that resets by then only looks
+/// usable. Spent caps stay prominent, and so does Extra usage, which keeps working past plan limits.
+func blockedQuotaWindows(_ windows: [QuotaWindow], now: Date = Date()) -> (labels: Set<String>, cap: QuotaWindow)? {
+    let spent = windows.filter { w in
+        ["Daily", "Weekly", "Monthly"].contains(w.label) && (w.remaining.map { $0 < 0.5 } ?? false) && (w.reset.map { $0 > now } ?? true)
+    }
+    guard let cap = spent.max(by: { ($0.reset ?? .distantFuture) < ($1.reset ?? .distantFuture) }) else { return nil }
+    let freedAt = cap.reset?.addingTimeInterval(60) ?? .distantFuture
+    let labels = windows.filter { w in
+        w.label != "Extra usage" && !spent.contains(w) && (w.reset.map { $0 <= freedAt } ?? true)
+    }.map(\.label)
+    return labels.isEmpty ? nil : (Set(labels), cap)
+}
+
+/// Detail text beside the window name in a compact quota column. A run-out warning takes
+/// the place of the reset countdown.
+func compactQuotaDetail(reset: Date?, note: String?, paceText: String?, now: Date = Date()) -> (text: String, warning: Bool)? {
+    if let paceText, paceText.hasPrefix("Runs out in ") {
+        return ("Out " + paceText.dropFirst("Runs out in ".count), true)
+    }
+    if let reset { return (reset > now ? shortDuration(reset.timeIntervalSince(now)) : "Reset due", false) }
+    guard let note, !note.isEmpty else { return nil }
+    return (note, false)
+}
+
 func normalizeServerURL(_ raw: String) -> String? {
     var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }

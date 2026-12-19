@@ -501,6 +501,50 @@ struct PoolBarTests {
         assert(nextRoutingPriority(after: 1) == -1)
         assert(nextCodexLBRoutingPolicy(after: "normal") == "burn_first")
         assert(nextCodexLBRoutingPolicy(after: "burn_first") == "preserve")
+        let routingCycle = codexLBRoutingPolicies.map(\.policy)
+        assert(routingCycle == ["normal", "burn_first", "preserve"])
+        assert(zip(routingCycle, routingCycle.dropFirst() + routingCycle.prefix(1)).allSatisfy { nextCodexLBRoutingPolicy(after: $0) == $1 })
+
+        // Card density: older settings decode as comfortable, and compact cards fill the list with whole cards.
+        let legacyPrefs = try! JSONDecoder().decode(PoolPreferences.self, from: Data(#"{"themeRaw":"Dark"}"#.utf8))
+        assert(legacyPrefs.cardDensity == .comfortable && legacyPrefs.theme == .dark)
+        assert(try! JSONDecoder().decode(PoolPreferences.self, from: Data(#"{"cardDensityRaw":"Huge"}"#.utf8)).cardDensity == .comfortable)
+        var compactPrefs = PoolPreferences()
+        compactPrefs.cardDensityRaw = CardDensity.compact.rawValue
+        assert(try! JSONDecoder().decode(PoolPreferences.self, from: JSONEncoder().encode(compactPrefs)).cardDensity == .compact)
+        assert(visibleCardListHeight(Array(repeating: 138, count: 15), gap: 8, maxCards: 4, budget: .greatestFiniteMagnitude) == 576)
+        assert(visibleCardListHeight([138, 174, 138, 138, 138], gap: 8, maxCards: 4, budget: .greatestFiniteMagnitude) == 612)
+        assert(visibleCardListHeight(Array(repeating: 58, count: 15), gap: 6, maxCards: .max, budget: 576) == 9 * 58 + 8 * 6)
+        assert(visibleCardListHeight(Array(repeating: 58, count: 15), gap: 6, maxCards: .max, budget: 706) == 11 * 58 + 10 * 6)
+        assert(visibleCardListHeight([58, 84, 58], gap: 6, maxCards: .max, budget: 576) == 212)
+        assert(visibleCardListHeight([700, 58], gap: 6, maxCards: .max, budget: 576) == 700)
+        assert(visibleCardListHeight([], gap: 6, maxCards: .max, budget: 576) == 0)
+
+        let detailNow = Date(timeIntervalSince1970: 1_800_000_000)
+        let resetSoon = compactQuotaDetail(reset: detailNow.addingTimeInterval(4 * 3600 + 27 * 60), note: nil, paceText: "On pace", now: detailNow)
+        assert(resetSoon?.text == "4h 27m" && resetSoon?.warning == false)
+        let runsOut = compactQuotaDetail(reset: detailNow.addingTimeInterval(5 * 86_400), note: nil, paceText: "Runs out in 3d 17h", now: detailNow)
+        assert(runsOut?.text == "Out 3d 17h" && runsOut?.warning == true)
+        assert(compactQuotaDetail(reset: detailNow.addingTimeInterval(-60), note: nil, paceText: nil, now: detailNow)?.text == "Reset due")
+        assert(compactQuotaDetail(reset: nil, note: "Last 7 days", paceText: nil, now: detailNow)?.text == "Last 7 days")
+        assert(compactQuotaDetail(reset: nil, note: "", paceText: nil, now: detailNow) == nil)
+
+        // A spent weekly or monthly cap fades the windows that reset before it frees up.
+        func window(_ label: String, _ remaining: Double?, resetIn: TimeInterval?) -> QuotaWindow {
+            QuotaWindow(label: label, remaining: remaining, reset: resetIn.map { detailNow.addingTimeInterval($0) }, duration: nil)
+        }
+        let spentWeek = blockedQuotaWindows([window("5h", 100, resetIn: 4 * 3600), window("Weekly", 0, resetIn: 3 * 86_400),
+                                             window("Fable / Mythos", 29, resetIn: 3 * 86_400), window("Extra usage", 80, resetIn: 9 * 86_400)], now: detailNow)
+        assert(spentWeek?.labels == ["5h", "Fable / Mythos"] && spentWeek?.cap.label == "Weekly")
+        assert(blockedQuotaWindows([window("5h", 90, resetIn: 3600), window("Weekly", 0.2, resetIn: 86_400), window("Fable / Mythos", 40, resetIn: 5 * 86_400)], now: detailNow)?.labels == ["5h"])
+        assert(blockedQuotaWindows([window("5h", 0, resetIn: 2 * 3600), window("Weekly", 70, resetIn: 3 * 86_400)], now: detailNow) == nil)
+        assert(blockedQuotaWindows([window("5h", 100, resetIn: 3600), window("Weekly", 0, resetIn: -60)], now: detailNow) == nil)
+        assert(blockedQuotaWindows([window("5h", 100, resetIn: 3600), window("Weekly", nil, resetIn: 86_400)], now: detailNow) == nil)
+        assert(blockedQuotaWindows([window("Weekly", 0, resetIn: 86_400), window("Fable / Mythos", 0, resetIn: 86_400)], now: detailNow)?.labels == ["Fable / Mythos"])
+        let spentMonth = blockedQuotaWindows([window("5h", 90, resetIn: 3600), window("Weekly", 0, resetIn: 2 * 86_400),
+                                              window("Monthly", 0, resetIn: 20 * 86_400)], now: detailNow)
+        assert(spentMonth?.labels == ["5h"] && spentMonth?.cap.label == "Monthly")
+        assert(blockedQuotaWindows([window("5h", 90, resetIn: 3600), window("Weekly", 40, resetIn: 3 * 86_400), window("Monthly", 0, resetIn: nil)], now: detailNow)?.labels == ["5h", "Weekly"])
         assert(normalizeServerURL("127.0.0.1:9317/") == "http://127.0.0.1:9317")
         let pkce = generatePKCEPair()
         assert(pkce.verifier.count == 128 && pkceChallenge(for: pkce.verifier) == pkce.challenge)

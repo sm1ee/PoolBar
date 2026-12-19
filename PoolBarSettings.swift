@@ -807,6 +807,7 @@ struct PoolBarSettingsView: View {
                 Button("Reset") { store.preferences.brightness = 1 }
                     .disabled(store.preferences.colors == .mono)
             }
+            row("Cards:") { picker(CardDensity.allCases, $store.preferences.cardDensityRaw) }
             row("Menu:") {
                 Toggle("Show usage summary", isOn: $store.preferences.showUsage)
                 Toggle("Needs attention only", isOn: $store.preferences.attentionOnly)

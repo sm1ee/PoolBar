@@ -65,6 +65,11 @@ enum MeterColors: String, CaseIterable, Identifiable, Codable {
     var id: Self { self }
 }
 
+enum CardDensity: String, CaseIterable, Identifiable, Codable {
+    case comfortable = "Comfortable", compact = "Compact"
+    var id: Self { self }
+}
+
 enum AccountMutationKind: Equatable {
     case status
     case routing
@@ -83,6 +88,7 @@ struct PoolPreferences: Codable, Equatable {
     var periodRaw = UsagePeriod.week.rawValue
     var meterRaw = MeterStyle.named.rawValue
     var colorsRaw = MeterColors.full.rawValue
+    var cardDensityRaw = CardDensity.comfortable.rawValue
     var showUsage = true
     var showMeter = true
     var showSparkline = false
@@ -104,6 +110,7 @@ struct PoolPreferences: Codable, Equatable {
     var period: UsagePeriod { UsagePeriod(rawValue: periodRaw) ?? .week }
     var meter: MeterStyle { MeterStyle(rawValue: meterRaw) ?? .named }
     var colors: MeterColors { MeterColors(rawValue: colorsRaw) ?? .full }
+    var cardDensity: CardDensity { CardDensity(rawValue: cardDensityRaw) ?? .comfortable }
 
     init() {}
 
@@ -116,6 +123,7 @@ struct PoolPreferences: Codable, Equatable {
         periodRaw = try c.decodeIfPresent(String.self, forKey: .periodRaw) ?? UsagePeriod.week.rawValue
         meterRaw = try c.decodeIfPresent(String.self, forKey: .meterRaw) ?? MeterStyle.named.rawValue
         colorsRaw = try c.decodeIfPresent(String.self, forKey: .colorsRaw) ?? MeterColors.full.rawValue
+        cardDensityRaw = try c.decodeIfPresent(String.self, forKey: .cardDensityRaw) ?? CardDensity.comfortable.rawValue
         showUsage = try c.decodeIfPresent(Bool.self, forKey: .showUsage) ?? true
         showMeter = try c.decodeIfPresent(Bool.self, forKey: .showMeter) ?? true
         showSparkline = try c.decodeIfPresent(Bool.self, forKey: .showSparkline) ?? false
@@ -381,12 +389,14 @@ final class PoolBarStore: ObservableObject {
         case .minimal:
             preferences.meterRaw = MeterStyle.compact.rawValue
             preferences.colorsRaw = MeterColors.warnings.rawValue
+            preferences.cardDensityRaw = CardDensity.compact.rawValue
             preferences.showMeter = true
             preferences.showSparkline = false
             preferences.showUsage = true
         case .balanced:
             preferences.meterRaw = MeterStyle.named.rawValue
             preferences.colorsRaw = MeterColors.full.rawValue
+            preferences.cardDensityRaw = CardDensity.comfortable.rawValue
             preferences.showMeter = true
             preferences.showSparkline = false
             preferences.showUsage = true
@@ -1282,28 +1292,26 @@ final class PoolBarStore: ObservableObject {
     }
 
     func cycleRouting(_ account: PoolAccount) async throws {
-        guard mutatingAccounts[account.id] == nil else { return }
+        switch account.sourceKind {
+        case .easyCLIProxyAPI:
+            try await setPriority(account, priority: nextRoutingPriority(after: account.priority))
+        case .codexLB:
+            try await setRoutingPolicy(account, policy: nextCodexLBRoutingPolicy(after: account.routingPolicy))
+        case .direct, .sub2api, .ccSwitch, .nineRouter, .omniRoute, .liteLLM, .openCodex:
+            break
+        }
+    }
+
+    func setRoutingPolicy(_ account: PoolAccount, policy: String) async throws {
+        guard account.sourceKind == .codexLB, mutatingAccounts[account.id] == nil else { return }
         mutatingAccounts[account.id] = .routing
         defer { mutatingAccounts.removeValue(forKey: account.id) }
-
         let previousAccount = accounts.first(where: { $0.id == account.id })
+        applyOptimisticUpdate(accountID: account.id) { $0.updating(routingPolicy: .some(policy)) }
         do {
-            switch account.sourceKind {
-            case .easyCLIProxyAPI:
-                let next = nextRoutingPriority(after: account.priority)
-                applyOptimisticUpdate(accountID: account.id) { $0.updating(priority: .some(next)) }
-                let client = try cpaClient(forID: account.sourceID)
-                try await client.modifyCredential(for: account, path: "/credentials/fields", fields: ["priority": next])
-                await refresh(forceQuotas: false)
-            case .codexLB:
-                let next = nextCodexLBRoutingPolicy(after: account.routingPolicy)
-                applyOptimisticUpdate(accountID: account.id) { $0.updating(routingPolicy: .some(next)) }
-                let client = try codexLBClient(forID: account.sourceID)
-                try await client.updateRoutingPolicy(account, policy: next)
-                await refresh(forceQuotas: false)
-            case .direct, .sub2api, .ccSwitch, .nineRouter, .omniRoute, .liteLLM, .openCodex:
-                break
-            }
+            let client = try codexLBClient(forID: account.sourceID)
+            try await client.updateRoutingPolicy(account, policy: policy)
+            await refresh(forceQuotas: false)
         } catch {
             restoreAccount(previousAccount)
             throw error
