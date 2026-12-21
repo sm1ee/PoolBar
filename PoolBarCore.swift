@@ -1945,15 +1945,16 @@ func blockedQuotaWindows(_ windows: [QuotaWindow], now: Date = Date()) -> (label
     return labels.isEmpty ? nil : (Set(labels), cap)
 }
 
-/// Detail text beside the window name in a compact quota column. A run-out warning takes
-/// the place of the reset countdown.
-func compactQuotaDetail(reset: Date?, note: String?, paceText: String?, now: Date = Date()) -> (text: String, warning: Bool)? {
-    if let paceText, paceText.hasPrefix("Runs out in ") {
-        return ("Out " + paceText.dropFirst("Runs out in ".count), true)
+/// Detail beside the window name in a compact quota column: the reset countdown, plus a run-out
+/// time when the current pace empties the window first. The run-out time is an estimate, so its
+/// largest unit is enough ("Runs out in 3d 23h" becomes "Out 3d") and both fit in a narrow column.
+func compactQuotaDetail(reset: Date?, note: String?, paceText: String?, now: Date = Date()) -> (text: String, runsOut: String?)? {
+    let runsOut = paceText.flatMap { pace -> String? in
+        guard pace.hasPrefix("Runs out in "), let unit = pace.dropFirst("Runs out in ".count).split(separator: " ").first else { return nil }
+        return "Out \(unit)"
     }
-    if let reset { return (reset > now ? shortDuration(reset.timeIntervalSince(now)) : "Reset due", false) }
-    guard let note, !note.isEmpty else { return nil }
-    return (note, false)
+    let text = reset.map { $0 > now ? shortDuration($0.timeIntervalSince(now)) : "Reset due" } ?? note ?? ""
+    return text.isEmpty && runsOut == nil ? nil : (text, runsOut)
 }
 
 func normalizeServerURL(_ raw: String) -> String? {

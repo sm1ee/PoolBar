@@ -522,9 +522,10 @@ struct PoolBarTests {
 
         let detailNow = Date(timeIntervalSince1970: 1_800_000_000)
         let resetSoon = compactQuotaDetail(reset: detailNow.addingTimeInterval(4 * 3600 + 27 * 60), note: nil, paceText: "On pace", now: detailNow)
-        assert(resetSoon?.text == "4h 27m" && resetSoon?.warning == false)
-        let runsOut = compactQuotaDetail(reset: detailNow.addingTimeInterval(5 * 86_400), note: nil, paceText: "Runs out in 3d 17h", now: detailNow)
-        assert(runsOut?.text == "Out 3d 17h" && runsOut?.warning == true)
+        assert(resetSoon?.text == "4h 27m" && resetSoon?.runsOut == nil)
+        let runsOut = compactQuotaDetail(reset: detailNow.addingTimeInterval(5 * 86_400 + 3 * 3600), note: nil, paceText: "Runs out in 3d 17h", now: detailNow)
+        assert(runsOut?.text == "5d 3h" && runsOut?.runsOut == "Out 3d")
+        assert(compactQuotaDetail(reset: detailNow.addingTimeInterval(3600), note: nil, paceText: "Runs out in 42m", now: detailNow)?.runsOut == "Out 42m")
         assert(compactQuotaDetail(reset: detailNow.addingTimeInterval(-60), note: nil, paceText: nil, now: detailNow)?.text == "Reset due")
         assert(compactQuotaDetail(reset: nil, note: "Last 7 days", paceText: nil, now: detailNow)?.text == "Last 7 days")
         assert(compactQuotaDetail(reset: nil, note: "", paceText: nil, now: detailNow) == nil)

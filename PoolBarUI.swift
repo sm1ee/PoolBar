@@ -1292,8 +1292,18 @@ private final class PoolAccountCardView: NSView {
         func compactColumn(_ name: String, value text: String, percent: Double?, reset: Date?, pace: (expected: Double, text: String)?, note: String?) -> NSView {
             let nameLabel = makeLabel(name == "Fable / Mythos" ? "Fable" : name, size: 10.5, weight: .medium, color: VisualStyle.textSecondary)
             nameLabel.setContentHuggingPriority(.required, for: .horizontal)
-            let detail = compactQuotaDetail(reset: reset, note: note, paceText: pace?.text)
-            let detailLabel = makeLabel(detail.map { "· \($0.text)" } ?? "", size: 10, color: detail?.warning == true ? VisualStyle.amber : VisualStyle.textMuted)
+            let detailLabel = makeLabel("", size: 10, color: VisualStyle.textMuted)
+            if let detail = compactQuotaDetail(reset: reset, note: note, paceText: pace?.text) {
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.lineBreakMode = .byTruncatingTail
+                func part(_ text: String, _ color: NSColor) -> NSAttributedString {
+                    NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: color, .paragraphStyle: paragraph])
+                }
+                let line = NSMutableAttributedString()
+                if !detail.text.isEmpty { line.append(part("· \(detail.text)", VisualStyle.textMuted)) }
+                if let out = detail.runsOut { line.append(part(line.length > 0 ? " · \(out)" : "· \(out)", VisualStyle.amber)) }
+                detailLabel.attributedStringValue = line
+            }
             detailLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
             detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             let val = makeLabel(text, size: 11, weight: .semibold, color: percent.map(quotaColor) ?? VisualStyle.textPrimary)
