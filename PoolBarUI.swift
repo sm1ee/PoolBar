@@ -1767,6 +1767,7 @@ private final class PoolAccountsPanelView: NSView {
         refresh: Selector,
         sortAction: Selector,
         filterAction: Selector,
+        densityAction: Selector,
         providerFilterAction: Selector?,
         sourceFilterAction: Selector?,
         gatewaySummary: String? = nil,
@@ -1828,10 +1829,17 @@ private final class PoolAccountsPanelView: NSView {
         }
         headerViews.append(HeaderChipButton(title: sort.shortLabel, symbolName: "arrow.up.arrow.down", active: sort != .lowest, target: target, action: sortAction))
         headerViews.append(HeaderChipButton(title: nil, symbolName: "line.3.horizontal.decrease.circle", active: attentionOnly, target: target, action: filterAction))
+        let densityButton = HeaderChipButton(title: nil, symbolName: compact ? "rectangle.grid.1x2" : "list.bullet", active: false, target: target, action: densityAction)
+        densityButton.toolTip = compact ? "Switch to comfortable cards" : "Switch to compact cards"
+        densityButton.setAccessibilityLabel(densityButton.toolTip)
+        headerViews.append(densityButton)
 
         let header = NSStackView(views: headerViews)
         header.orientation = .horizontal; header.alignment = .centerY; header.spacing = 3
         header.translatesAutoresizingMaskIntoConstraints = false
+        // A crowded header keeps the refresh time readable; the account count stays in the tooltip.
+        meta.toolTip = meta.stringValue
+        if header.fittingSize.width > VisualStyle.contentWidth { meta.stringValue = timeText }
         addSubview(header)
 
         let pad = VisualStyle.horizontalInset
@@ -2009,25 +2017,59 @@ private final class StackedPanelView: NSView {
 
 private final class MenuContentContainerView: NSView {
     private var currentContent: NSView
+    private var resizeTimer: Timer?
 
     init(content: NSView) {
         self.currentContent = content
         super.init(frame: content.frame)
+        clipsToBounds = true
         attach(content)
     }
 
     func replaceContent(with newContent: NSView) {
         let savedScrollY = Self.findScrollView(in: currentContent)?.contentView.bounds.origin.y
-        currentContent.removeFromSuperview()
+        let oldContent = currentContent
+        // An update can land mid-animation: drop the content that was still fading out.
+        resizeTimer?.invalidate()
+        for view in subviews where view !== oldContent { view.removeFromSuperview() }
         currentContent = newContent
-        frame.size = newContent.frame.size
         attach(newContent)
+        if newContent.frame.height != frame.height, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            animateResize(from: oldContent, to: newContent)
+        } else {
+            oldContent.removeFromSuperview()
+            frame.size = newContent.frame.size
+        }
         if let savedScrollY, let nextScroll = Self.findScrollView(in: newContent),
            let docHeight = nextScroll.documentView?.frame.height {
             let maxY = max(0, docHeight - nextScroll.contentView.bounds.height)
             nextScroll.contentView.scroll(to: NSPoint(x: 0, y: min(maxY, max(0, savedScrollY))))
             nextScroll.reflectScrolledClipView(nextScroll.contentView)
         }
+    }
+
+    /// The menu window jumps straight to the final size under AppKit's own animator, so step the height by hand.
+    private func animateResize(from oldContent: NSView, to newContent: NSView) {
+        let startHeight = frame.height, endHeight = newContent.frame.height
+        let startAlpha = oldContent.alphaValue, startTime = CACurrentMediaTime()
+        newContent.alphaValue = 0
+        let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { return timer.invalidate() }
+                let t = min(1, (CACurrentMediaTime() - startTime) / 0.22)
+                let eased = t * t * (3 - 2 * t), fade = min(1, t * 2)
+                let height = t == 1 ? endHeight : (startHeight + (endHeight - startHeight) * eased).rounded()
+                self.setFrameSize(NSSize(width: self.frame.width, height: height))
+                // Otherwise the menu places its rows one frame late and the header shakes.
+                self.window?.layoutIfNeeded()
+                // Cross-fade in the first half only; both stay mostly opaque midway so the header they share does not blink.
+                oldContent.alphaValue = startAlpha * (1 - fade * fade)
+                newContent.alphaValue = 1 - (1 - fade) * (1 - fade)
+                if t == 1 { oldContent.removeFromSuperview(); timer.invalidate() }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        resizeTimer = timer
     }
 
     private static func findScrollView(in view: NSView) -> NSScrollView? {
@@ -2045,7 +2087,8 @@ private final class MenuContentContainerView: NSView {
             view.leadingAnchor.constraint(equalTo: leadingAnchor),
             view.trailingAnchor.constraint(equalTo: trailingAnchor),
             view.topAnchor.constraint(equalTo: topAnchor),
-            view.bottomAnchor.constraint(equalTo: bottomAnchor),
+            // Its own height, not the container's, so the layout holds still while the container resizes.
+            view.heightAnchor.constraint(equalToConstant: view.frame.height),
         ])
         layoutSubtreeIfNeeded()
     }
@@ -2791,6 +2834,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             refresh: #selector(refreshNow),
             sortAction: #selector(cycleSort),
             filterAction: #selector(toggleAttentionOnly),
+            densityAction: #selector(toggleCardDensity),
             providerFilterAction: distinctProviders.count > 1 ? #selector(cycleProviderFilter) : nil,
             sourceFilterAction: distinctSources.count > 1 ? #selector(cycleSourceFilter) : nil,
             gatewaySummary: gatewaySummary,
@@ -3006,6 +3050,9 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
     @objc private func toggleAttentionOnly() {
         store.preferences.attentionOnly.toggle()
+    }
+    @objc private func toggleCardDensity() {
+        store.preferences.cardDensityRaw = (store.preferences.cardDensity == .compact ? CardDensity.comfortable : .compact).rawValue
     }
     @objc private func cycleUsagePeriodAction() { store.cycleUsagePeriod() }
 
