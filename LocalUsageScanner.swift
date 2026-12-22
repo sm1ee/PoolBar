@@ -11,6 +11,8 @@ struct LocalTokenRecord: Equatable {
     let outputTokens: Int
     let cacheReadTokens: Int
     let cacheWriteTokens: Int
+    /// The part of `cacheWriteTokens` that Claude keeps for an hour, at twice the input price.
+    let hourCacheWriteTokens: Int
     let explicitCostUSD: Double?
     let dedupKey: String?
 
@@ -21,6 +23,7 @@ struct LocalTokenRecord: Equatable {
         outputTokens: Int,
         cacheReadTokens: Int,
         cacheWriteTokens: Int,
+        hourCacheWriteTokens: Int = 0,
         explicitCostUSD: Double? = nil,
         dedupKey: String? = nil
     ) {
@@ -33,6 +36,7 @@ struct LocalTokenRecord: Equatable {
         self.outputTokens = outputTokens
         self.cacheReadTokens = cacheReadTokens
         self.cacheWriteTokens = cacheWriteTokens
+        self.hourCacheWriteTokens = min(max(0, hourCacheWriteTokens), cacheWriteTokens)
         self.explicitCostUSD = explicitCostUSD
         self.dedupKey = dedupKey
     }
@@ -47,36 +51,57 @@ struct LocalTokenRecord: Equatable {
         return (Double(inputTokens) * inPerM
             + Double(outputTokens) * outPerM
             + Double(cacheReadTokens) * cacheReadPerM
-            + Double(cacheWriteTokens) * cacheWritePerM) / 1_000_000.0
+            + Double(cacheWriteTokens - hourCacheWriteTokens) * cacheWritePerM
+            + Double(hourCacheWriteTokens) * inPerM * 2) / 1_000_000.0
     }
 
+    /// USD per 1M tokens for input, output, cache read and cache write, from the given model version up.
+    /// Checked on 2026-12-22 against platform.claude.com/docs/en/about-claude/pricing and developers.openai.com/api/docs/pricing.
+    /// The first match counts, so a version after this list gets the newest known price of its family.
+    /// shortcut: fast mode and the surcharge for very long prompts are not counted, add them when they matter.
+    private static let prices: [(family: String, from: (Int, Int), price: (Double, Double, Double, Double))] = [
+        ("opus", (5, 5), (4, 20, 0.2, 5)),
+        ("opus", (4, 5), (5, 25, 0.5, 6.25)),
+        ("opus", (0, 0), (15, 75, 1.5, 18.75)),
+        ("fable", (5, 2), (8, 40, 0.2, 10)),
+        ("fable", (5, 1), (10, 50, 0.25, 12.5)),
+        ("fable", (0, 0), (10, 50, 1, 12.5)),
+        ("mythos", (5, 2), (8, 40, 0.2, 10)),
+        ("mythos", (5, 1), (10, 50, 0.25, 12.5)),
+        ("mythos", (0, 0), (10, 50, 1, 12.5)),
+        ("haiku", (5, 0), (0.1, 0.5, 0.01, 0.125)),
+        ("haiku", (0, 0), (1, 5, 0.1, 1.25)),
+        ("sonnet", (5, 5), (2, 10, 0.1, 2.5)),
+        ("sonnet", (5, 0), (2, 10, 0.2, 2.5)),
+        ("sonnet", (0, 0), (3, 15, 0.3, 3.75)),
+        ("claude", (0, 0), (3, 15, 0.3, 3.75)),
+        ("-astra", (6, 2), (8, 40, 0.4, 10)),
+        ("-astra", (0, 0), (10, 50, 1, 12.5)),
+        ("-sol", (6, 1), (2, 10, 0.1, 2.5)),
+        ("-sol", (6, 0), (2, 10, 0.2, 2.5)),
+        ("-sol", (0, 0), (5, 30, 0.5, 6.25)),
+        ("-terra", (6, 0), (1, 5, 0.05, 1.25)),
+        ("-terra", (0, 0), (2, 12, 0.2, 2.5)),
+        ("-luna", (6, 0), (0.1, 0.5, 0.01, 0.125)),
+        ("-luna", (0, 0), (0.2, 1.2, 0.02, 0.25)),
+        ("codex-mini", (0, 0), (1.1, 4.4, 0.275, 1.1)),
+        ("-mini", (5, 4), (0.75, 4.5, 0.075, 0.75)),
+        ("-mini", (0, 0), (1.1, 4.4, 0.275, 1.1)),
+        ("gpt-5", (5, 5), (5, 30, 0.5, 5)),
+        ("gpt-5", (5, 4), (2.5, 15, 0.25, 2.5)),
+        ("gpt-5", (5, 2), (1.75, 14, 0.175, 1.75)),
+        ("gpt-5", (0, 0), (1.25, 10, 0.125, 1.25)),
+        ("codex", (0, 0), (1.25, 10, 0.125, 1.25)),
+        ("o3", (0, 0), (2, 8, 0.5, 2)),
+    ]
+
     static func pricePerMillion(model: String) -> (Double, Double, Double, Double) {
-        let m = model.lowercased()
-        // Per-1M token pricing estimates (standard API equivalents)
-        if m.contains("opus-4-5") || m.contains("opus-4.5")
-            || m.contains("opus-4-6") || m.contains("opus-4.6")
-            || m.contains("opus-4-7") || m.contains("opus-4.7") {
-            return (5.0, 25.0, 0.5, 6.25)
-        }
-        if m.contains("opus") || m.contains("mythos") || m.contains("fable") {
-            return (15.0, 75.0, 1.5, 18.75)
-        }
-        if m.contains("haiku") {
-            return (0.8, 4.0, 0.08, 1.0)
-        }
-        if m.contains("claude") || m.contains("sonnet") {
-            return (3.0, 15.0, 0.3, 3.75)
-        }
-        if m.contains("o4-mini") || m.contains("mini") {
-            return (1.1, 4.4, 0.275, 1.1)
-        }
-        if m.contains("gpt-5") || m.contains("codex") {
-            return (1.25, 10.0, 0.125, 1.25)
-        }
-        if m.contains("o3") {
-            return (2.0, 8.0, 0.5, 2.0)
-        }
-        return (2.5, 10.0, 0.25, 2.5)
+        let id = model.lowercased()
+        // The version follows the name: claude-opus-4-20250514, claude-3-5-sonnet, gpt-5.2-codex, o3-mini. A date, a region or "[1m]" is not part of it.
+        let named = id.range(of: #"(claude|gpt|opus|sonnet|haiku|fable|mythos|\bo)-?\d{1,2}([-.]\d{1,2})?(?!\d)"#, options: .regularExpression)
+        let numbers = (named.map { id[$0] } ?? "").split { !$0.isNumber }.compactMap { Int($0) }
+        let version = (numbers.first ?? .max, numbers.dropFirst().first ?? 0)
+        return prices.first { id.contains($0.family) && version >= $0.from }?.price ?? (2.5, 10, 0.25, 2.5)
     }
 }
 
@@ -110,6 +135,7 @@ enum LocalUsageScanner {
         let output = quotaInt(usage["output_tokens"]) ?? 0
         let cacheRead = quotaInt(usage["cache_read_input_tokens"]) ?? 0
         let cacheWrite = quotaInt(usage["cache_creation_input_tokens"]) ?? 0
+        let hourWrite = quotaInt((usage["cache_creation"] as? [String: Any])?["ephemeral_1h_input_tokens"]) ?? 0
         let primaryID = (message?["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let fallbackID = (obj["requestId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let messageID = primaryID ?? fallbackID
@@ -120,6 +146,7 @@ enum LocalUsageScanner {
             outputTokens: output,
             cacheReadTokens: cacheRead,
             cacheWriteTokens: cacheWrite,
+            hourCacheWriteTokens: hourWrite,
             dedupKey: messageID.map { "claude:\($0)" }
         )
     }
@@ -171,11 +198,12 @@ enum LocalUsageScanner {
             if let lastUsage = info["last_token_usage"] as? [String: Any] {
                 let rawIn = quotaInt(lastUsage["input_tokens"]) ?? 0
                 let cached = quotaInt(lastUsage["cached_input_tokens"]) ?? 0
+                let written = quotaInt(lastUsage["cache_write_input_tokens"]) ?? 0
                 let out = quotaInt(lastUsage["output_tokens"]) ?? 0
-                if rawIn >= 0, cached >= 0, out >= 0,
+                if rawIn >= 0, cached >= 0, written >= 0, out >= 0,
                    let record = LocalTokenRecord(
-                       timestamp: timestamp, model: activeModel, inputTokens: max(0, rawIn - cached),
-                       outputTokens: out, cacheReadTokens: cached, cacheWriteTokens: 0, dedupKey: dedupKey
+                       timestamp: timestamp, model: activeModel, inputTokens: max(0, rawIn - cached - written),
+                       outputTokens: out, cacheReadTokens: cached, cacheWriteTokens: written, dedupKey: dedupKey
                    ) {
                     if let total { lastTotal = total }
                     return record
@@ -229,7 +257,7 @@ enum LocalUsageScanner {
         timeline.sort { $0.date < $1.date }
         return UsageOverview(
             totalRequests: records.count,
-            successCount: records.count,
+            successCount: 0,
             failureCount: 0,
             canceledCount: 0,
             totalTokens: totalTokens,
@@ -377,6 +405,11 @@ private struct ClaudeUsagePayload: Decodable {
     let output_tokens: LooseInt?
     let cache_read_input_tokens: LooseInt?
     let cache_creation_input_tokens: LooseInt?
+    let cache_creation: ClaudeCacheCreationPayload?
+}
+
+private struct ClaudeCacheCreationPayload: Decodable {
+    let ephemeral_1h_input_tokens: LooseInt?
 }
 
 private struct ClaudeMessagePayload: Decodable {
@@ -398,6 +431,7 @@ private struct ClaudeLinePayload: Decodable {
         let output = usage.output_tokens?.value ?? 0
         let cacheRead = usage.cache_read_input_tokens?.value ?? 0
         let cacheWrite = usage.cache_creation_input_tokens?.value ?? 0
+        let hourWrite = usage.cache_creation?.ephemeral_1h_input_tokens?.value ?? 0
         let primaryID = message?.id.flatMap { $0.isEmpty ? nil : $0 }
         let fallbackID = requestId.flatMap { $0.isEmpty ? nil : $0 }
         let messageID = primaryID ?? fallbackID
@@ -408,6 +442,7 @@ private struct ClaudeLinePayload: Decodable {
             outputTokens: output,
             cacheReadTokens: cacheRead,
             cacheWriteTokens: cacheWrite,
+            hourCacheWriteTokens: hourWrite,
             dedupKey: messageID.map { "claude:\($0)" }
         )
     }
@@ -448,7 +483,7 @@ struct LocalUsageRoots: Equatable {
         let codexHomes = configured("CODEX_HOME") + children(of: home, prefix: ".codex")
         return LocalUsageRoots(
             claudeProjects: existingDirectories(claudeHomes.map { $0.appendingPathComponent("projects") }),
-            codexSessions: existingDirectories(codexHomes.map { $0.appendingPathComponent("sessions") }),
+            codexSessions: existingDirectories(codexHomes.flatMap { home in ["sessions", "archived_sessions"].map { home.appendingPathComponent($0) } }),
             ompHome: home
         )
     }
@@ -469,6 +504,7 @@ final class LocalUsageIndex: @unchecked Sendable {
         let output: Int
         let cacheRead: Int
         let cacheWrite: Int
+        let hourCacheWrite: Int
         let model: Int
 
         var total: Int { input + output + cacheRead + cacheWrite }
@@ -568,7 +604,8 @@ final class LocalUsageIndex: @unchecked Sendable {
             }
             totalTokens += rec.total
             totalCost += (Double(rec.input) * price.0 + Double(rec.output) * price.1
-                + Double(rec.cacheRead) * price.2 + Double(rec.cacheWrite) * price.3) / 1_000_000.0
+                + Double(rec.cacheRead) * price.2 + Double(rec.cacheWrite - rec.hourCacheWrite) * price.3
+                + Double(rec.hourCacheWrite) * price.0 * 2) / 1_000_000.0
             perMinute[Int(rec.time / 60), default: 0] += Double(rec.total)
         }
         for rec in extra {
@@ -583,7 +620,7 @@ final class LocalUsageIndex: @unchecked Sendable {
         }
         return UsageOverview(
             totalRequests: count,
-            successCount: count,
+            successCount: 0, // The logs hold answered requests only, so outcomes are not reported.
             failureCount: 0,
             canceledCount: 0,
             totalTokens: totalTokens,
@@ -638,6 +675,7 @@ final class LocalUsageIndex: @unchecked Sendable {
                 output: rec.outputTokens,
                 cacheRead: rec.cacheReadTokens,
                 cacheWrite: rec.cacheWriteTokens,
+                hourCacheWrite: rec.hourCacheWriteTokens,
                 model: modelID(rec.model)
             )
             if let key = rec.dedupKey.map(Self.fingerprint) {
@@ -672,7 +710,7 @@ final class LocalUsageIndex: @unchecked Sendable {
 
     private static func jsonlPaths(under root: URL) -> [String] {
         guard let enumerator = FileManager.default.enumerator(
-            at: root,
+            at: root.resolvingSymlinksInPath(),
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         ) else { return [] }

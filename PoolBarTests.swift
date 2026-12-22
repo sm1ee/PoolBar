@@ -39,6 +39,73 @@ private final class SlowUsageProtocol: URLProtocol {
     override func stopLoading() { pending?.cancel() }
 }
 
+private let grokBilling = #"{"config":{"creditUsagePercent":5,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY"},"monthlyLimit":{"val":100},"used":{"val":20}}}"#
+
+/// A Claude account whose last proxied request (80% left) is older than its direct quota answer (5% left).
+private final class OldTrafficProtocol: URLProtocol {
+    nonisolated(unsafe) static var indexes = ["1"]
+    /// The account whose direct quota request is answered with HTTP 429.
+    nonisolated(unsafe) static var limited = ""
+    nonisolated(unsafe) static var provider = "claude"
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let url = request.url!
+        let stream = request.httpBodyStream
+        stream?.open()
+        let body = stream.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+        let call = body?["request"] as? [String: Any]
+        let reset = Int(Date().timeIntervalSince1970) + 3600
+        let data: [String: Any]
+        switch (url.lastPathComponent, call?["path"] as? String) {
+        case ("get_cpa_connection", _): data = ["revision": 1]
+        case ("management_request", "/credentials"):
+            data = ["files": Self.indexes.map { ["name": "\($0).json", "auth_index": $0, "provider": Self.provider, "status": "active", "quota": [
+                "observed_at": ISO8601DateFormatter().string(from: Date().addingTimeInterval(-7200)),
+                "signals": ["anthropic-ratelimit-unified-5h-utilization": "0.2", "anthropic-ratelimit-unified-5h-reset": "\(reset)"],
+            ]] as [String: Any] }]
+        case ("management_request", "/requests/api-call"):
+            let index = (call?["body"] as? [String: Any])?["authIndex"] as? String
+            data = ["status_code": index == Self.limited ? 429 : 200, "body": Self.provider == "xai" ? grokBilling : #"{"five_hour":{"utilization":95,"resets_at":\#(reset)}}"#]
+        default: data = [:]
+        }
+        let reply: [String: Any] = url.lastPathComponent == "status" ? ["authRequired": false] : ["ok": true, "data": data]
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: reply))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+/// Answers every direct request with one HTTP status, or fails it as a network error.
+private final class DirectFailureProtocol: URLProtocol {
+    nonisolated(unsafe) static var offline = false
+    nonisolated(unsafe) static var status = 429
+    nonisolated(unsafe) static var downHost = ""
+    nonisolated(unsafe) static var requests = 0
+    nonisolated(unsafe) static var body = ""
+    nonisolated(unsafe) static var timeout: TimeInterval = 0
+    nonisolated(unsafe) static var queries: Set<String> = []
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        Self.requests += 1
+        Self.timeout = request.timeoutInterval
+        Self.queries.insert(request.url?.query ?? "")
+        guard !Self.offline else {
+            Self.offline = Self.body.isEmpty
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: request.url?.host == Self.downHost ? 503 : Self.status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(Self.body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
 private final class GatewayProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -90,6 +157,12 @@ private final class GatewayProtocol: URLProtocol {
               {"provider":"openai-codex","accountRef":"e","state":"exhausted","windows":[{"kind":"weekly","label":"Week","exhausted":true}]}
             ]}]}
             """#
+        case "/lb/api/dashboard-auth/session":
+            status = 200
+            json = #"{"authenticated":false,"passwordRequired":true}"#
+        case let page where page.hasSuffix("/api/auth/status") || page.hasSuffix("/api/dashboard-auth/session"):
+            status = 200
+            json = "<html>"
         case "/partial/api/quota-pool", "/partial/api/usage/timeline", "/empty/api/v1/me/usage",
              "/invalid/api/usage/chart", "/pool/api/usage", "/pool/api/usage/timeline":
             status = 404
@@ -219,6 +292,17 @@ struct PoolBarTests {
         // Menu bar split windows
         let ultraBar = selectMenuBarWindows(from: ultra.windows, showFiveHours: true, showWeekly: true, showFable: true)
         assert(ultraBar.count == 2 && ultraBar[0].tag == "W" && ultraBar[1].tag == "F" && ultraBar[1].remaining == 0.0)
+
+        // Codex windows are named by their length: a Free plan has one 30-day window and an empty second one
+        func codexLabels(_ primary: Int, _ secondary: Int) -> [String] {
+            AccountQuota(provider: "codex", json: ["rate_limit": [
+                "primary_window": ["limit_window_seconds": primary, "used_percent": 25.0],
+                "secondary_window": ["limit_window_seconds": secondary, "used_percent": 0.0],
+            ]], now: now).windows.map(\.label)
+        }
+        assert(codexLabels(2_592_000, 0) == ["Monthly"])
+        assert(codexLabels(17_940, 604_800) == ["5h", "Weekly"])
+        assert(codexLabels(86_400, 9_000_000) == ["Daily", "Secondary"])
 
         // Codex reset credits
         let codex = AccountQuota(provider: "codex", json: [
@@ -365,6 +449,29 @@ struct PoolBarTests {
         assert(kimi.windows[0].label == "5h" && kimi.windows[0].remaining == 75.0)
         assert(kimi.windows[1].label == "Code Monthly" && abs((kimi.windows[1].remaining ?? 0) - 60.0) < 0.01)
 
+        // The Kimi CLI reads `usage` as the weekly limit, next to the 5h window in `limits`
+        let kimiWeekly = AccountQuota(provider: "kimi", json: [
+            "usage": ["limit": "100", "used": "80", "remaining": "20", "resetTime": "2026-12-12T00:00:00Z"],
+            "limits": [
+                ["window": ["duration": 300, "timeUnit": "TIME_UNIT_MINUTE"], "detail": ["limit": "100", "remaining": "90", "resetTime": "2026-12-06T03:00:00Z"]],
+            ],
+            "usages": ["limit_month_total": ["used_ratio": 0.4]],
+        ], now: now)
+        assert(kimiWeekly.windows.map(\.label) == ["5h", "Weekly", "Monthly"] && kimiWeekly.windows.map(\.remaining) == [90, 20, 60])
+        assert(AccountQuota(provider: "kimi", json: ["usage": ["limit": "100"]], now: now).windows.first?.remaining == 100) // zero use is left out
+
+        // Copilot reports its reset as a plain date
+        let copilot = AccountQuota(provider: "copilot", json: [
+            "quota_reset_date": "2027-01-01",
+            "quota_snapshots": ["premium_interactions": ["percent_remaining": 42.5]],
+        ], now: now)
+        assert(copilot.windows.first?.reset == ISO8601DateFormatter().date(from: "2027-01-01T00:00:00Z"))
+        let copilotTimed = AccountQuota(provider: "copilot", json: [
+            "quota_reset_date": "2027-01-15", "quota_reset_date_utc": "2027-01-15T14:30:00.000Z",
+            "quota_snapshots": ["premium_interactions": ["percent_remaining": 42.5]],
+        ], now: now)
+        assert(copilotTimed.windows.first?.reset == ISO8601DateFormatter().date(from: "2027-01-15T14:30:00Z"))
+
         // Grok / xAI quota parsing
         let grok = AccountQuota(provider: "grok", json: [
             "weekly": ["used_percent": 30.0, "reset_at": "2026-12-12T00:00:00Z"],
@@ -373,6 +480,21 @@ struct PoolBarTests {
         assert(grok.windows.count == 2)
         assert(grok.windows[0].label == "Weekly" && grok.windows[0].remaining == 70.0)
         assert(grok.windows[1].label == "Monthly" && grok.windows[1].remaining == 80.0)
+        // xAI answers in two views: credits for the current period, and a monthly amount that only some plans have
+        let grokReset = ISO8601DateFormatter().date(from: "2026-12-12T00:00:00Z")
+        let grokPeriod: [String: Any] = ["currentPeriod": ["type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-12-05T00:00:00Z", "end": "2026-12-12T00:00:00Z"]]
+        let grokCredits = grokPeriod.merging(["creditUsagePercent": 12.5]) { $1 }
+        func grokRows(_ config: [String: Any], monthlyLimit: Int) -> [QuotaWindow] {
+            let month: [String: Any] = ["monthlyLimit": ["val": monthlyLimit], "used": ["val": monthlyLimit / 5], "billingPeriodEnd": "2026-12-12T00:00:00Z"]
+            return AccountQuota(provider: "xai", json: ["config": config, "monthly_billing": ["config": month]], now: now).windows
+        }
+        let grokWeekly = QuotaWindow(label: "Weekly", remaining: 87.5, reset: grokReset, duration: 604_800)
+        let grokMonthly = QuotaWindow(label: "Monthly", remaining: 80, reset: grokReset, duration: 2_592_000)
+        assert(grokRows(grokCredits, monthlyLimit: 0) == [grokWeekly])
+        assert(grokRows(grokCredits, monthlyLimit: 15_000) == [grokWeekly, grokMonthly])
+        // The percentage is missing when only the monthly amount counts, but also when it is zero or not known
+        assert(grokRows(grokPeriod, monthlyLimit: 15_000) == [grokMonthly])
+        assert(grokRows(grokPeriod, monthlyLimit: 0) == [QuotaWindow(label: "Weekly", remaining: nil, reset: grokReset, duration: 604_800)])
 
         // Antigravity / Gemini quota parsing
         let gemini = AccountQuota(provider: "gemini", json: [
@@ -440,6 +562,22 @@ struct PoolBarTests {
         assert(deduplicatePoolAccounts([directDup, lbAccount], enabled: true).count == 1)
         assert(deduplicatePoolAccounts([directDup, lbAccount], enabled: true).first?.sourceKind == .codexLB)
         assert(deduplicatePoolAccounts([directDup, lbAccount], enabled: false).count == 2)
+        func seat(_ kind: PoolSourceKind, _ name: String) -> PoolAccount {
+            PoolAccount(
+                id: "\(kind):\(name)", sourceID: "s1", sourceKind: kind, sourceName: "Test",
+                rawAccountID: name, authIndex: nil, accountID: "workspace-1", providerKind: .codex,
+                displayName: name, detailSubtitle: "Test", note: nil,
+                disabled: false, requiresLogin: false, inCooldown: false, cooldownCount: 0,
+                state: .available, plan: "Team", priority: nil, routingPolicy: nil,
+                securityWorkAuthorized: false, limitWarmupEnabled: nil, quotaPlugin: nil,
+                runtimeRequests: nil, capabilities: PoolAccountCapabilities()
+            )
+        }
+        // CLIProxyAPI shows the file name of an account without an email
+        for (server, shown) in [("ops@example.com", 2), ("dev@example.com", 1), ("Alias", 1),
+                                ("codex-1a2b-ops@example.com-team.json", 2), ("codex-1a2b-dev@example.com-team.json", 1)] {
+            assert(deduplicatePoolAccounts([seat(.direct, "dev@example.com"), seat(.easyCLIProxyAPI, server)], enabled: true).count == shown)
+        }
 
         let mutated = lbAccount.updating(disabled: true, state: .paused, routingPolicy: .some("burn_first"))
         assert(mutated.disabled == true && mutated.state == .paused && mutated.routingPolicy == "burn_first")
@@ -546,7 +684,12 @@ struct PoolBarTests {
                                               window("Monthly", 0, resetIn: 20 * 86_400)], now: detailNow)
         assert(spentMonth?.labels == ["5h"] && spentMonth?.cap.label == "Monthly")
         assert(blockedQuotaWindows([window("5h", 90, resetIn: 3600), window("Weekly", 40, resetIn: 3 * 86_400), window("Monthly", 0, resetIn: nil)], now: detailNow)?.labels == ["5h", "Weekly"])
+        // A 30-day limit next to a monthly spend limit: the spent one must stay prominent
+        assert(blockedQuotaWindows([window("Monthly", 90, resetIn: 86_400), window("Monthly", 0, resetIn: 5 * 86_400)], now: detailNow) == nil)
         assert(normalizeServerURL("127.0.0.1:9317/") == "http://127.0.0.1:9317")
+        // A port above 65535 cannot be reached, and probing it for Local Network access crashed the app at every launch
+        assert(normalizeServerURL("10.0.0.5:83170") == nil && normalizeServerURL("10.0.0.5:0") == nil)
+        assert(normalizeServerURL("10.0.0.5:65535") == "http://10.0.0.5:65535")
         let pkce = generatePKCEPair()
         assert(pkce.verifier.count == 128 && pkceChallenge(for: pkce.verifier) == pkce.challenge)
         assert(generateOAuthState().count == 43)
@@ -710,6 +853,22 @@ struct PoolBarTests {
         try? fm.removeItem(at: rollout)
         let scan6 = await index.overview(period: .week, now: now, roots: roots)
         assert(scan6?.totalRequests == 2 && scan6?.totalTokens == 180)
+        // A 1-hour cache write costs twice the input price
+        let hourWrite = #"{"timestamp":"2026-12-05T22:00:00Z","message":{"id":"m","model":"claude-opus-5-6","usage":{"cache_creation_input_tokens":3000000,"cache_creation":{"ephemeral_5m_input_tokens":1000000,"ephemeral_1h_input_tokens":2000000}}}}"#
+        assert(LocalUsageScanner.claudeRecord(fromLine: Data(hourWrite.utf8), decoder: JSONDecoder())?.estimatedCostUSD == 5 + 2 * 8)
+        appendText(hourWrite + "\n", to: claudeFile)
+        let scan7 = await index.overview(period: .week, now: now, roots: roots)
+        assert(abs((scan7?.estimatedCost ?? 0) - (scan6?.estimatedCost ?? 0) - 21) < 0.0001)
+        // The log folder can be a symlink, and Codex moves archived threads to a folder of their own
+        let movedHome = tmpHome.appendingPathComponent("moved")
+        let archive = movedHome.appendingPathComponent(".codex/archived_sessions")
+        for dir in [archive, movedHome.appendingPathComponent(".claude")] { try? fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+        appendText(codexRepeat + "\n", to: archive.appendingPathComponent("rollout-1.jsonl"))
+        let archivedOnly = await index.overview(period: .week, now: now, roots: .discover(home: movedHome, environment: [:]))
+        assert(archivedOnly?.totalRequests == 2)
+        try? fm.createSymbolicLink(at: movedHome.appendingPathComponent(".claude/projects"), withDestinationURL: tmpHome.appendingPathComponent(".claude/projects"))
+        let linked = await index.overview(period: .week, now: now, roots: .discover(home: movedHome, environment: [:]))
+        assert(linked?.totalRequests == 4)
 
         // Keep the inode while replacing the log between scans. Both equal-size and
         // longer rewrites must discard the old cursor, records and Codex totals.
@@ -736,6 +895,8 @@ struct PoolBarTests {
             try replaceRollout([100, 150], tick: 3)
             let longer = await rewritten.overview(period: .day, now: now, roots: isolated)
             assert(longer?.totalTokens == 150 && longer?.totalRequests == 2)
+            // The logs only hold answered requests, so they cannot give an error rate
+            assert(longer?.reportsOutcomes == false)
             let early = await rewritten.overview(period: .day, now: now.addingTimeInterval(-7200), roots: isolated)
             assert(early == nil)
             let current = await rewritten.overview(period: .day, now: now, roots: isolated)
@@ -771,6 +932,13 @@ struct PoolBarTests {
         let team = DirectAccountRecord(provider: .codex, email: "dev@example.com", accountID: "acct-team")
         assert(!directAccountMatches(existing: personal, incoming: team))
         assert(directAccountMatches(existing: personal, incoming: DirectAccountRecord(provider: .codex, email: "renamed@example.com", accountID: "acct-personal")))
+        // Members of one ChatGPT workspace share its account ID
+        let member = DirectAccountRecord(provider: .codex, email: "dev@example.com", accountID: "acct-team", cachedPlan: "Team")
+        assert(!directAccountMatches(existing: member, incoming: DirectAccountRecord(provider: .codex, email: "ops@example.com", accountID: "acct-team", cachedPlan: "Team")))
+        assert(directAccountMatches(existing: member, incoming: DirectAccountRecord(provider: .codex, email: "Dev@example.com", accountID: "acct-team", cachedPlan: "Team")))
+        assert(directAccountMatches(existing: member, incoming: DirectAccountRecord(provider: .codex, email: "codex-local", accountID: "acct-team")))
+        assert(directAccountMatches(existing: DirectAccountRecord(provider: .codex, email: "dev@example.com", accountID: "acct-plus", cachedPlan: "Plus"),
+                                    incoming: DirectAccountRecord(provider: .codex, email: "renamed@example.com", accountID: "acct-plus", cachedPlan: "Plus")))
         let ompOld = DirectAccountRecord(provider: .claude, email: "claude · 1a2b", accountID: "key:1a2b3c4d", importSource: "omp:7")
         let ompRotated = DirectAccountRecord(provider: .claude, email: "claude · 9f8e", accountID: "key:9f8e7d6c", importSource: "omp:7")
         assert(directAccountMatches(existing: ompOld, incoming: ompRotated))
@@ -890,6 +1058,36 @@ struct PoolBarTests {
         assert(LocalTokenRecord.pricePerMillion(model: "codex-mini-latest").0 == 1.1)
         assert(LocalTokenRecord.pricePerMillion(model: "o3-mini").0 == 1.1)
         assert(LocalTokenRecord.pricePerMillion(model: "claude-opus-4-7").0 == 5.0)
+        // Input, output, cache read and cache write from the official price lists of 2026-12-22
+        let prices: [(String, (Double, Double, Double, Double))] = [
+            ("claude-fable-5-2", (8, 40, 0.2, 10)), ("claude-mythos-5-1", (10, 50, 0.25, 12.5)), ("claude-fable-5", (10, 50, 1, 12.5)),
+            ("claude-opus-5-6", (4, 20, 0.2, 5)), ("claude-opus-5.5", (4, 20, 0.2, 5)), ("claude-opus-5", (5, 25, 0.5, 6.25)),
+            ("claude-opus-4-8", (5, 25, 0.5, 6.25)), ("claude-opus-4-5-20251101", (5, 25, 0.5, 6.25)),
+            ("claude-opus-4-1-20250805", (15, 75, 1.5, 18.75)), ("claude-opus-4-20250514", (15, 75, 1.5, 18.75)),
+            ("claude-sonnet-5-6", (2, 10, 0.1, 2.5)), ("claude-sonnet-5", (2, 10, 0.2, 2.5)), ("claude-sonnet-4-6", (3, 15, 0.3, 3.75)),
+            ("claude-haiku-5-5", (0.1, 0.5, 0.01, 0.125)), ("claude-haiku-4-5-20251001", (1, 5, 0.1, 1.25)),
+            ("gpt-6.3-astra", (8, 40, 0.4, 10)), ("gpt-6-astra", (10, 50, 1, 12.5)),
+            ("gpt-6.2-sol", (2, 10, 0.1, 2.5)), ("gpt-6-sol", (2, 10, 0.2, 2.5)), ("gpt-5.6-sol", (5, 30, 0.5, 6.25)),
+            ("gpt-6.1-terra", (1, 5, 0.05, 1.25)), ("gpt-5.6-terra", (2, 12, 0.2, 2.5)),
+            ("gpt-6-luna", (0.1, 0.5, 0.01, 0.125)), ("gpt-5.6-luna", (0.2, 1.2, 0.02, 0.25)),
+            ("gpt-5.5", (5, 30, 0.5, 5)), ("gpt-5.4", (2.5, 15, 0.25, 2.5)), ("gpt-5.4-mini", (0.75, 4.5, 0.075, 0.75)),
+            ("gpt-5.3-codex", (1.75, 14, 0.175, 1.75)), ("gpt-5.1", (1.25, 10, 0.125, 1.25)), ("gpt-5-codex", (1.25, 10, 0.125, 1.25)),
+            // A version after the list gets the newest known price of its family
+            ("claude-opus-6", (4, 20, 0.2, 5)), ("gpt-7-sol", (2, 10, 0.1, 2.5)),
+            // A date, a region or "[1m]" is not part of the version
+            ("gpt-5-2025-08-07", (1.25, 10, 0.125, 1.25)), ("gpt-5-mini-2025-08-07", (1.1, 4.4, 0.275, 1.1)),
+            ("gpt-6-astra-2026-08-11", (10, 50, 1, 12.5)), ("claude-fable-5[1m]", (10, 50, 1, 12.5)),
+            ("claude-3-5-sonnet-20241022", (3, 15, 0.3, 3.75)), ("claude-4.5-opus", (5, 25, 0.5, 6.25)),
+            ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-4-5-20251101-v1:0", (5, 25, 0.5, 6.25)),
+        ]
+        for (model, price) in prices { assert(LocalTokenRecord.pricePerMillion(model: model) == price, model) }
+        // Codex counts cache writes as input tokens
+        var codexWrite = LocalUsageScanner.CodexParseState()
+        codexWrite.activeModel = "gpt-6.2-sol"
+        let written = codexWrite.consume(["timestamp": "2026-12-05T22:10:00Z", "type": "event_msg", "payload": ["type": "token_count", "info": [
+            "last_token_usage": ["input_tokens": 1_000_000, "cached_input_tokens": 400_000, "cache_write_input_tokens": 600_000, "output_tokens": 0],
+        ]]])
+        assert(written?.totalTokens == 1_000_000 && written?.cacheWriteTokens == 600_000)
 
         // 4. LocalUsageScanner empty message.id falls back to requestId + Codex non-increasing total ignored
         let claudeEmptyMsgID: [String: Any] = [
@@ -1001,6 +1199,10 @@ struct PoolBarTests {
         assert(embedded?.windows[0].remaining == 100) // past 5h reset -> refreshed
         assert(abs((embedded?.windows[1].remaining ?? 0) - 36.0) < 0.01) // newer 0.64 beats older 0.33
         assert(embedded?.windows[2].remaining == 0) // 7d_oi at 1.0 -> 0%
+        let overLimit = parseEasyCPAEmbeddedQuota(from: ["quota": ["signals": [
+            "anthropic-ratelimit-unified-5h-utilization": "1.02", "anthropic-ratelimit-unified-5h-reset": "\(futureResetSec)",
+        ]]], plan: nil, now: now)
+        assert(overLimit?.windows.first?.remaining == 0) // 102% used, not 1.02%
         let prevWithReset = AccountQuota(
             windows: [],
             plan: "Ultra",
@@ -1010,6 +1212,18 @@ struct PoolBarTests {
         )
         let mergedEmbedded = embedded!.mergingMetadata(from: prevWithReset)
         assert(mergedEmbedded.resetOptions.count == 1 && mergedEmbedded.resetCredits == 1 && mergedEmbedded.windows.count == 3)
+        // Traffic headers carry a few windows and no balance, so the rest of the last direct answer stays
+        let liveAnswer = AccountQuota(windows: [
+            QuotaWindow(label: "Weekly", remaining: 40, reset: nil, duration: 604_800),
+            QuotaWindow(label: "Opus", remaining: 70, reset: nil, duration: 604_800),
+        ], plan: "Ultra", balance: "$12.34 / $50.00 credits")
+        let withHeaders = embedded!.mergingMetadata(from: liveAnswer, partial: true)
+        assert(withHeaders.windows.map(\.label) == ["Weekly", "Opus", "5h", "Fable / Mythos"])
+        assert(abs(withHeaders.windows[0].remaining! - 36) < 0.01 && withHeaders.windows[1].remaining == 70)
+        assert(withHeaders.balance == liveAnswer.balance)
+        // A direct answer without a balance means the credits were turned off
+        let creditsOff = AccountQuota(windows: liveAnswer.windows, plan: nil, balance: nil).mergingMetadata(from: liveAnswer)
+        assert(creditsOff.balance == nil && creditsOff.plan == "Ultra")
         let encodedQuota = try! JSONEncoder().encode(["k": mergedEmbedded])
         let decodedQuota = try! JSONDecoder().decode([String: AccountQuota].self, from: encodedQuota)
         assert(decodedQuota["k"] == mergedEmbedded)
@@ -1174,6 +1388,33 @@ struct PoolBarTests {
             do { try AgentSkillInstaller.install(targets: [hermes], home: home, bundled: bundled) } catch { blocked = true }
             assert(blocked)
             assert(AgentSkillInstaller.report(home: home, bundled: bundled).targets.first { $0.id == "hermes" }?.state == .foreign)
+
+            // The same when the folder is a symlink to that other skill.
+            let gooseLink = AgentSkillInstaller.linkLocation(for: goose, home: home)
+            try? fm.removeItem(at: gooseLink)
+            try fm.createSymbolicLink(at: gooseLink, withDestinationURL: hermesLocation)
+            blocked = false
+            do { try AgentSkillInstaller.install(targets: [goose], home: home, bundled: bundled) } catch { blocked = true }
+            assert(blocked)
+
+            // ~/.claude can be a symlink into a dotfiles folder: the link must work from its real place.
+            let dotfilesHome = root.appendingPathComponent("dotfiles-home", isDirectory: true)
+            try fm.createDirectory(at: dotfilesHome.appendingPathComponent("dotfiles/claude"), withIntermediateDirectories: true)
+            try fm.createSymbolicLink(atPath: dotfilesHome.appendingPathComponent(".claude").path, withDestinationPath: "dotfiles/claude")
+            try AgentSkillInstaller.install(targets: [claude], home: dotfilesHome, bundled: bundled)
+            assert(AgentSkillInstaller.skillText(in: AgentSkillInstaller.linkLocation(for: claude, home: dotfilesHome)) != nil)
+            assert(AgentSkillInstaller.report(home: dotfilesHome, bundled: bundled).targets.first { $0.id == "claude-code" }?.state == .installed)
+            assert(AgentSkillInstaller.removeLink(for: claude, home: dotfilesHome))
+
+            // ~/.claude/skills can be ~/.agents/skills itself: the universal copy must stay.
+            let sharedHome = root.appendingPathComponent("shared-home", isDirectory: true)
+            let sharedCopy = AgentSkillInstaller.canonicalDirectory(home: sharedHome)
+            try fm.createDirectory(at: sharedCopy.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createDirectory(at: sharedHome.appendingPathComponent(".claude"), withIntermediateDirectories: true)
+            try fm.createSymbolicLink(atPath: sharedHome.appendingPathComponent(".claude/skills").path, withDestinationPath: "../.agents/skills")
+            try AgentSkillInstaller.install(targets: [claude], home: sharedHome, bundled: bundled)
+            assert(AgentSkillInstaller.skillText(in: sharedCopy) != nil)
+            assert(!AgentSkillInstaller.removeLink(for: claude, home: sharedHome) && AgentSkillInstaller.skillText(in: sharedCopy) != nil)
 
             AgentSkillInstaller.uninstall(home: home)
             assert(!fm.fileExists(atPath: canonical.path))
@@ -1422,50 +1663,70 @@ struct PoolBarTests {
             exit(await PoolBarCLI.run(arguments: Array(CommandLine.arguments.dropFirst().filter { $0 != "--gateway-cache" })))
         }
 
-        let account = PoolAccount(
-            id: "cpa:fixture:1", sourceID: server.id, sourceKind: server.kind, sourceName: server.name,
-            rawAccountID: "1", authIndex: "1", accountID: nil, providerKind: .codex,
-            displayName: "Test", detailSubtitle: "", note: nil,
-            disabled: false, requiresLogin: false, inCooldown: false, cooldownCount: 0,
-            state: .quotaExceeded, plan: nil, priority: nil, routingPolicy: nil,
-            securityWorkAuthorized: false, limitWarmupEnabled: nil, quotaPlugin: nil,
-            runtimeRequests: nil, capabilities: PoolAccountCapabilities()
-        )
+        func cachedAccount(_ index: String, _ state: PoolAccountState) -> PoolAccount {
+            PoolAccount(
+                id: "cpa:fixture:\(index)", sourceID: server.id, sourceKind: server.kind, sourceName: server.name,
+                rawAccountID: index, authIndex: index, accountID: nil, providerKind: .codex,
+                displayName: "Test \(index)", detailSubtitle: "", note: nil,
+                disabled: false, requiresLogin: false, inCooldown: false, cooldownCount: 0,
+                state: state, plan: nil, priority: nil, routingPolicy: nil,
+                securityWorkAuthorized: false, limitWarmupEnabled: nil, quotaPlugin: nil,
+                runtimeRequests: nil, capabilities: PoolAccountCapabilities()
+            )
+        }
+        let account = cachedAccount("1", .quotaExceeded)
+        // Plan limits are fine and only the paid overflow is spent, so this one needs no attention.
+        let overflow = cachedAccount("2", .available)
+        let overflowQuota = AccountQuota(windows: [
+            QuotaWindow(label: "Weekly", remaining: 80, reset: nil, duration: 604_800),
+            QuotaWindow(label: "Extra usage", remaining: 0, reset: nil, duration: nil),
+        ])
+        let hour = Date(timeIntervalSince1970: 1_800_000_000)
         let overview = UsageOverview(totalRequests: 3, successCount: 3, failureCount: 0, canceledCount: 0,
-                                     totalTokens: 50301, estimatedCost: 1.59, pricedRequests: 3, timeline: [])
+                                     totalTokens: 50301, estimatedCost: 1.59, pricedRequests: 3,
+                                     timeline: [(hour, 100), (hour.addingTimeInterval(1_800), 200), (hour.addingTimeInterval(3_600), 50001)])
         let usage = AccountUsage(requests: 3, failures: 0, tokens: overview.totalTokens)
         let cache = PoolBarRuntimeCache(
-            fetchedAt: Date(), usagePeriodRaw: UsagePeriod.day.rawValue, accounts: [account],
-            quotas: [:], quotaErrors: [], accountUsage: [account.id: usage],
+            fetchedAt: Date(), usagePeriodRaw: UsagePeriod.day.rawValue, accounts: [account, overflow],
+            quotas: [overflow.id: overflowQuota], quotaErrors: [], accountUsage: [account.id: usage],
             overview: overview, overviewIsLocalCLI: false, sourceHealth: [:], providerIncidents: [:]
         )
         let url = support.appendingPathComponent("PoolBar/runtime-cache.json")
         let original = try encoder.encode(cache)
         assert(writeUserOnlyAtomically(original, to: url))
 
-        func cli(_ arguments: String...) throws -> [String: Any] {
+        func output(_ arguments: [String]) throws -> Data {
             let child = Process()
             child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-            child.arguments = ["--runtime-cache"] + arguments + ["--json", "--cached"]
+            child.arguments = ["--runtime-cache"] + arguments
             let output = Pipe()
             child.standardOutput = output
             try child.run()
             let data = output.fileHandleForReading.readDataToEndOfFile()
             child.waitUntilExit()
             assert(child.terminationStatus == 0)
-            return try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            return data
+        }
+        func cli(_ arguments: String..., live: Bool = false) throws -> [String: Any] {
+            try JSONSerialization.jsonObject(with: output(arguments + ["--json"] + (live ? [] : ["--cached"]))) as! [String: Any]
         }
         let day = try cli("usage", "--days", "1")
         assert(day["period_mismatch"] as? Bool == false)
         assert(day["overview_is_local_cli"] as? Bool == false)
         assert((day["overview"] as? [String: Any])?["total_tokens"] as? Int == overview.totalTokens)
+        // One point an hour: a point a minute made a week of usage 350 KB of JSON
+        let points = (day["overview"] as? [String: Any])?["timeline"] as? [[String: Any]]
+        assert(points?.map { $0["tokens"] as? Int } == [300, 50001] && points?.first?["date"] as? String == "2027-01-15T08:00:00Z")
+        // The totals cover every provider, so they are no answer for one
+        let codexOnly = try cli("usage", "--days", "1", "--provider", "codex")
+        assert(codexOnly["overview"] == nil && (codexOnly["account_usage"] as? [[String: Any]])?.count == 1)
         assert((day["account_usage"] as? [[String: Any]])?.first?["tokens"] as? Int == usage.tokens)
         let week = try cli("usage", "--days", "7")
         assert(week["period_mismatch"] as? Bool == true && week["overview"] == nil)
         assert((week["account_usage"] as? [[String: Any]])?.isEmpty == true)
         let status = try cli("status")
         let summary = status["summary"] as! [String: Any]
-        assert(summary["active_accounts"] as? Int == 0 && summary["attention_accounts"] as? Int == 1)
+        assert(summary["active_accounts"] as? Int == 1 && summary["attention_accounts"] as? Int == 1)
         assert(summary["low_quota_accounts"] as? Int == 1)
         assert((try? Data(contentsOf: url)) == original)
 
@@ -1477,7 +1738,7 @@ struct PoolBarTests {
         edited.serverSources[0].enabled = false
         assert(edited.accounts.isEmpty && edited.accountUsage.isEmpty && edited.overview == nil)
         let watch = PoolBarStore(mode: .watch)
-        assert(!watch.watchSettingsChanged && watch.accounts == [account])
+        assert(!watch.watchSettingsChanged && watch.accounts == [account, overflow])
         var defaults = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
         defaults["poolbar.serverSources.v1"] = try encoder.encode([PoolServerSourceConfig]())
         UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain)
@@ -1490,6 +1751,11 @@ struct PoolBarTests {
         assert(!reloadedWatch.watchSettingsChanged && reloadedWatch.accounts.isEmpty)
         await store.refresh(usagePeriod: .day)
         assert(store.sourceHealth[server.id]?.ok == false && store.accountUsage[account.id] == usage)
+        // The refresh is new but the quotas are not
+        let offline = try cli("status")
+        assert((offline["accounts"] as? [[String: Any]])?.map { $0["quota_error"] as? Bool } == [true, true])
+        let offlineText = try String(decoding: output(["status", "--cached"]), as: UTF8.self)
+        assert(offlineText.components(separatedBy: "(not updated)").count == 3)
         await store.refresh(usagePeriod: .month)
         assert(store.runtimeUsagePeriod == .month && store.accountUsage.isEmpty && store.overview == nil)
         let saved = try JSONDecoder().decode(PoolBarRuntimeCache.self, from: Data(contentsOf: url))
@@ -1500,6 +1766,29 @@ struct PoolBarTests {
         assert(afterLateWrite == saved)
         assert(saved.save(to: url, supplement: true))
 
+        // Without --cached, `health` checks the sources again when the cache is old
+        let oldHealth = SourceHealth(sourceID: server.id, name: server.name, kind: server.kind, ok: true, summary: "", error: nil)
+        let oldCache = PoolBarRuntimeCache(
+            fetchedAt: Date().addingTimeInterval(-3_600), usagePeriodRaw: UsagePeriod.day.rawValue, accounts: [], quotas: [:], quotaErrors: [],
+            accountUsage: [:], overview: nil, overviewIsLocalCLI: false, sourceHealth: [server.id: oldHealth], providerIncidents: [:]
+        )
+        let oldData = try encoder.encode(oldCache)
+        assert(writeUserOnlyAtomically(oldData, to: url))
+        let health = try cli("health", live: true)
+        assert((health["sources"] as? [[String: Any]])?.first?["ok"] as? Bool == false)
+
+        // `skill uninstall --agent` takes the skill from that agent only
+        let skillHome = AgentSkillInstaller.defaultHome
+        guard skillHome.resolvingSymlinksInPath().path == URL(fileURLWithPath: home).resolvingSymlinksInPath().path
+        else { fatalError("Expected an isolated home") }
+        let skillCopy = AgentSkillInstaller.canonicalDirectory(home: skillHome)
+        let skillLink = AgentSkillInstaller.linkLocation(for: AgentSkillInstaller.target(id: "claude")!, home: skillHome)
+        for folder in [skillCopy, skillLink.deletingLastPathComponent()] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+        try "---\nname: poolbar\n---\n".write(to: skillCopy.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(at: skillLink, withDestinationURL: skillCopy)
+        _ = try output(["skill", "uninstall", "--agent", "claude"])
+        assert(!fm.fileExists(atPath: skillLink.path) && fm.fileExists(atPath: skillCopy.path))
+
         var slow = server
         slow.baseURL = "https://poolbar.invalid"
         let config = URLSessionConfiguration.ephemeral
@@ -1509,6 +1798,67 @@ struct PoolBarTests {
         let snapshot = try await client.fetchSnapshot(period: .day, includeQuotas: false, waitForUsage: true)
         assert(snapshot.accounts.first?.state == .quotaExceeded)
         assert(snapshot.overview?.totalTokens == overview.totalTokens && snapshot.usageByAccount[account.id] == usage)
+
+        config.protocolClasses = [OldTrafficProtocol.self]
+        let proxied = try EasyCLIProxyAPIClient(config: slow, sessionConfiguration: config)
+        defer { proxied.invalidate() }
+        let beforeProbe = try await proxied.fetchSnapshot(period: .day, includeQuotas: false)
+        assert(beforeProbe.quotas.values.first?.windows.first?.remaining == 80 && beforeProbe.partialQuotaIDs.count == 1)
+        let probe = try await proxied.fetchSnapshot(period: .day, includeQuotas: true)
+        assert(probe.quotas.values.first?.windows.first?.remaining == 5 && probe.partialQuotaIDs.isEmpty)
+        // The next tick reads the same old traffic headers, which must not roll the direct answer back
+        let afterProbe = try await proxied.fetchSnapshot(period: .day, includeQuotas: false)
+        assert(afterProbe.quotas.isEmpty)
+        // One rate-limited account must not keep the accounts behind it from their direct answers
+        OldTrafficProtocol.indexes = ["1", "2", "3"]
+        OldTrafficProtocol.limited = "2"
+        let limited = try EasyCLIProxyAPIClient(config: slow, sessionConfiguration: config)
+        defer { limited.invalidate() }
+        limited.claudeBackoff = 0
+        _ = try await limited.fetchSnapshot(period: .day, includeQuotas: true)
+        let secondRound = try await limited.fetchSnapshot(period: .day, includeQuotas: true)
+        assert(secondRound.accounts.map { secondRound.quotas[$0.id]?.windows.first?.remaining } == [5, 80, 5])
+        OldTrafficProtocol.indexes = ["1"]
+        OldTrafficProtocol.provider = "xai"
+        let xai = try await proxied.fetchSnapshot(period: .day, includeQuotas: true)
+        assert(xai.quotas.values.first?.windows.map(\.label) == ["Weekly", "Monthly"])
+
+        // An address copied from the browser still has the page, query or fragment behind the server root
+        config.protocolClasses = [GatewayProtocol.self]
+        let prober = DirectProviderService(sessionConfiguration: config)
+        for page in ["", "/dashboard", "/accounts/1?tab=usage", "/#/accounts"] {
+            let found = await prober.probeServerURL("https://fixture.invalid/lb" + page)
+            assert(found?.kind == .codexLB && found?.baseURL == "https://fixture.invalid/lb", page)
+        }
+        let unknown = await prober.probeServerURL("https://fixture.invalid/other/page")
+        assert(unknown == nil)
+        // Sub2API cannot be detected, so a server above its address is another one and must not get its key
+        let probing = PoolBarStore(mode: .cli, directService: prober)
+        for (chosen, expected) in [(.sub2api, nil), (.easyCLIProxyAPI, .codexLB)] as [(PoolSourceKind, PoolSourceKind?)] {
+            let found = await probing.probeServer(rawURL: "https://fixture.invalid/lb/sub2api", kind: chosen)
+            assert(found?.kind == expected, chosen.displayName)
+        }
+
+        // A rate-limited direct account is online and waits for the next 5-minute poll. A network failure is retried on the next tick.
+        config.protocolClasses = [DirectFailureProtocol.self]
+        let service = DirectProviderService(sessionConfiguration: config)
+        let record = DirectAccountRecord(provider: .kimi, email: "a@example.com")
+        service.saveTokens(DirectOAuthTokens(accessToken: "fixture"), for: record.id)
+        defaults["poolbar.directAccounts.v1"] = try encoder.encode([record])
+        UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain)
+        for (offline, expected) in [(false, 1), (true, 2)] {
+            DirectFailureProtocol.offline = offline
+            DirectFailureProtocol.requests = 0
+            let direct = PoolBarStore(mode: .cli, directService: service)
+            await direct.refresh()
+            await direct.refresh()
+            assert(direct.quotaErrors.count == 1 && DirectFailureProtocol.requests == expected)
+            assert(direct.sourceHealth["direct"]?.ok == !offline)
+        }
+        try await directAccountStateTests(service: service, home: URL(fileURLWithPath: home))
+        defaults["poolbar.directAccounts.v1"] = try encoder.encode([DirectAccountRecord]())
+        UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain)
+
         try await gatewayTests(home: home)
         let gatewayDay = try cli("--gateway-cache", "usage", "--days", "1")
         let reports = gatewayDay["gateway_reports"] as! [[String: Any]]
@@ -1519,6 +1869,141 @@ struct PoolBarTests {
         let gatewayWeek = try cli("--gateway-cache", "usage", "--days", "7")
         assert((gatewayWeek["gateway_reports"] as? [[String: Any]])?.isEmpty == true)
         print("Runtime cache and CLI tests passed")
+    }
+
+    @MainActor
+    static func directAccountStateTests(service: DirectProviderService, home: URL) async throws {
+        DirectFailureProtocol.offline = false
+        func jwt(_ claims: [String: Any]) -> String { "h.\(base64URLEncode(try! JSONSerialization.data(withJSONObject: claims))).s" }
+        func setAccounts(_ records: [DirectAccountRecord]) {
+            var defaults = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+            defaults["poolbar.directAccounts.v1"] = try! JSONEncoder().encode(records)
+            UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain)
+        }
+        func open(_ records: [DirectAccountRecord]) -> PoolBarStore {
+            setAccounts(records)
+            return PoolBarStore(mode: .cli, directService: service)
+        }
+        defer { setAccounts([]) }
+        let past = Date().addingTimeInterval(-60)
+
+        // The provider rejects the account's own session: say so, also from the cache, until the next sign-in
+        DirectFailureProtocol.status = 400
+        let own = DirectAccountRecord(provider: .kimi, email: "own@example.com")
+        service.saveTokens(DirectOAuthTokens(accessToken: "old", refreshToken: "rejected", expiresAt: past), for: own.id)
+        let store = open([own])
+        assert(store.accounts.first?.state == .available)
+        DirectFailureProtocol.requests = 0
+        await store.refresh()
+        await store.refresh()
+        assert(store.accounts.first?.state == .reauthRequired && store.accounts.first?.requiresLogin == true)
+        assert(DirectFailureProtocol.requests == 1)
+        // The provider answered, so the source is not offline
+        assert(store.sourceHealth["direct"]?.ok == true && store.sourceHealth["direct"]?.error != nil)
+        // A refresh token works once, so give up late: a reply that nobody reads signs the account out
+        assert(DirectFailureProtocol.timeout == 25)
+        assert(open([own]).accounts.first?.state == .reauthRequired)
+        DirectFailureProtocol.status = 429
+        await store.refresh(forceQuotas: true)
+        assert(store.accounts.first?.state == .reauthRequired)
+        store.upsertDirectAccount(DirectAccountRecord(provider: .kimi, email: "own@example.com"), tokens: DirectOAuthTokens(accessToken: "new"), triggerRefresh: false)
+        await store.refresh(forceQuotas: true)
+        assert(store.accounts.first?.state == .available)
+        // A server problem says nothing about the session
+        DirectFailureProtocol.status = 500
+        await store.refresh(forceQuotas: true)
+        assert(store.accounts.first?.state == .available && store.quotaErrors.count == 1)
+        // Neither does a page that blocks the renewal on its way
+        DirectFailureProtocol.status = 403
+        let blocked = DirectAccountRecord(provider: .kimi, email: "blocked@example.com")
+        service.saveTokens(DirectOAuthTokens(accessToken: "old", refreshToken: "kept", expiresAt: past), for: blocked.id)
+        let behindProxy = open([blocked])
+        await behindProxy.refresh()
+        assert(behindProxy.accounts.first?.state == .available)
+        // A Z.ai key works at one of two addresses, so a "no" from one only counts when the other is up
+        DirectFailureProtocol.status = 401
+        let zai = DirectAccountRecord(provider: .zcode, email: "zai@example.com")
+        service.saveTokens(DirectOAuthTokens(accessToken: "key"), for: zai.id)
+        for (down, state) in [("api.z.ai", .available), ("", .reauthRequired)] as [(String, PoolAccountState)] {
+            DirectFailureProtocol.downHost = down
+            let regional = open([zai])
+            await regional.refresh()
+            assert(regional.accounts.first?.state == state)
+        }
+
+        // Gemini and Qwen accounts only come from an import, so there is no sign-in to offer
+        let offers = open([.gemini, .qwen, .claude, .openrouter].map { DirectAccountRecord(provider: $0, email: "a@example.com") })
+        assert(offers.accounts.map(\.capabilities.canReauth) == [false, false, true, true])
+
+        // Signing in to PoolBar ends the import, also after a relaunch reads the saved note
+        let imported = DirectAccountRecord(provider: .codex, email: "dev@example.com", accountID: "acct-1", note: "Imported from Codex CLI", importSource: "codex-cli")
+        let relogin = open([imported])
+        relogin.upsertDirectAccount(DirectAccountRecord(provider: .codex, email: "dev@example.com", accountID: "acct-1"), tokens: DirectOAuthTokens(accessToken: "own"), triggerRefresh: false)
+        assert(relogin.directAccounts.count == 1 && open(relogin.directAccounts).directAccounts[0].importSource == nil)
+        var named = imported
+        named.note = "Work laptop"
+        let renamed = open([named])
+        renamed.upsertDirectAccount(DirectAccountRecord(provider: .codex, email: "dev@example.com", accountID: "acct-1"), tokens: DirectOAuthTokens(accessToken: "own"), triggerRefresh: false)
+        assert(renamed.directAccounts[0].note == "Work laptop")
+
+        // The local tool renews an imported session. Asking PoolBar to do it is only an error once that session has expired.
+        unsetenv("CODEX_HOME")
+        let codexHome = home.appendingPathComponent(".codex")
+        try FileManager.default.createDirectory(at: codexHome, withIntermediateDirectories: true)
+        for (expiry, renewable) in [(Date().addingTimeInterval(5 * 86_400), true), (past, false)] {
+            let access = jwt(["exp": Int(expiry.timeIntervalSince1970), "email": "cli@example.com", "chatgpt_account_id": "acct-2"])
+            try JSONSerialization.data(withJSONObject: ["tokens": ["access_token": access, "refresh_token": "cli"]]).write(to: codexHome.appendingPathComponent("auth.json"))
+            let found = service.importLocalCLIAccounts().first { $0.record.importSource == "codex-cli" }!
+            service.saveTokens(found.tokens, for: found.record.id)
+            let shared = open([found.record])
+            var failure: Error?
+            do { try await shared.refreshToken(shared.accounts[0]) } catch { failure = error }
+            assert((failure == nil) == renewable)
+            await shared.refresh(forceQuotas: true)
+            assert(shared.accounts[0].state == .available && shared.quotaErrors.count == 1)
+        }
+
+        // One lost connection does not end a device sign-in
+        DirectFailureProtocol.offline = true
+        DirectFailureProtocol.status = 200
+        DirectFailureProtocol.body = #"{"access_token":"device"}"#
+        let device = DeviceOAuthPrompt(provider: .kimi, deviceCode: "d", userCode: "u", verificationURL: URL(string: "https://example.com")!, interval: 0, expiresIn: 5, tokenEndpoint: "https://example.com/token", clientID: "c")
+        let signedIn = try? await service.pollDeviceFlow(device)
+        assert(signedIn?.tokens.accessToken == "device")
+        DirectFailureProtocol.body = grokBilling
+        DirectFailureProtocol.queries = []
+        let grok = DirectAccountRecord(provider: .grok, email: "a@example.com")
+        service.saveTokens(DirectOAuthTokens(accessToken: "fixture"), for: grok.id)
+        let grokQuota = try await service.fetchQuota(for: grok).0
+        assert(grokQuota.windows.map(\.label) == ["Weekly", "Monthly"] && DirectFailureProtocol.queries == ["format=credits", ""])
+        DirectFailureProtocol.body = ""
+
+        // A second sign-in takes the callback port over from an abandoned one, which ends quietly
+        let abandoned = try service.beginBrowserOAuth(provider: .claude)
+        if abandoned.server != nil {
+            let waiting = Task { try await service.completeBrowserOAuth(abandoned) }
+            let second = try service.beginBrowserOAuth(provider: .claude)
+            assert(second.server != nil)
+            do { _ = try await waiting.value; assertionFailure() } catch { assert(error is CancellationError) }
+            second.server?.closeFD()
+        } else {
+            print("Sign-in port test skipped: the port is in use")
+        }
+
+        // Two members of one ChatGPT workspace share its account ID, but the same member in two tools is one account
+        func memberToken(_ name: String, seed: Int) -> String {
+            jwt(["email": "\(name)@example.com", "seed": seed,
+                 "https://api.openai.com/auth": ["chatgpt_account_id": "workspace-1", "chatgpt_user_id": "user-\(name)", "chatgpt_plan_type": "team"]])
+        }
+        let openCode = home.appendingPathComponent(".local/share/opencode")
+        try FileManager.default.createDirectory(at: openCode, withIntermediateDirectories: true)
+        for (other, count) in [("ops", 2), ("dev", 1)] {
+            try JSONSerialization.data(withJSONObject: ["tokens": ["access_token": memberToken("dev", seed: 1)]]).write(to: codexHome.appendingPathComponent("auth.json"))
+            try JSONSerialization.data(withJSONObject: ["openai-codex": ["access": memberToken(other, seed: 2)]]).write(to: openCode.appendingPathComponent("auth.json"))
+            let team = open([])
+            _ = team.importLocalCLIAccounts()
+            assert(team.directAccounts.count == count && team.directAccounts[0].importSource == "codex-cli")
+        }
     }
 
     /// Runs only in an isolated home (CFFIXED_USER_HOME) so it never touches real credentials.

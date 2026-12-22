@@ -237,15 +237,12 @@ final class AppUpdater {
                 self.progressWindow = nil
                 self.isInstalling = false
                 NSApp.terminate(nil)
-            } catch is CancellationError {
-                pw.close()
-                self.progressWindow = nil
-                self.isInstalling = false
             } catch {
                 pw.close()
                 self.progressWindow = nil
                 self.isInstalling = false
-                self.showAlert(title: "Update failed", detail: error.localizedDescription)
+                // A cancelled download throws URLError.cancelled, not CancellationError.
+                if !Task.isCancelled { self.showAlert(title: "Update failed", detail: error.localizedDescription) }
             }
         }
     }

@@ -458,7 +458,7 @@ private final class HeaderChipButton: NSButton {
         if let area { addTrackingArea(area) }
         super.updateTrackingAreas()
     }
-    override func mouseEntered(with event: NSEvent) { layer?.backgroundColor = VisualStyle.labelWash.resolvedCG }
+    override func mouseEntered(with event: NSEvent) { effectiveAppearance.performAsCurrentDrawingAppearance { layer?.backgroundColor = VisualStyle.labelWash.resolvedCG } }
     override func mouseExited(with event: NSEvent) { layer?.backgroundColor = nil }
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
 }
@@ -517,10 +517,10 @@ private final class BadgeView: NSButton {
     }
     override func mouseEntered(with event: NSEvent) {
         guard isEnabled else { return }
-        layer?.backgroundColor = tone.text.withAlphaComponent(0.24).resolvedCG
+        effectiveAppearance.performAsCurrentDrawingAppearance { layer?.backgroundColor = tone.text.withAlphaComponent(0.24).resolvedCG }
     }
     override func mouseExited(with event: NSEvent) {
-        layer?.backgroundColor = tone.bg.resolvedCG
+        effectiveAppearance.performAsCurrentDrawingAppearance { layer?.backgroundColor = tone.bg.resolvedCG }
     }
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
 }
@@ -1258,7 +1258,8 @@ private final class PoolAccountCardView: NSView {
             dot.setAccessibilityLabel("Active")
             topViews.append(dot)
         } else {
-            let statusEnabled = !sourceOffline && !controlsBusy && statusKind != nil
+            // A direct account is paused and signed in to from here, so its source does not have to be online.
+            let statusEnabled = (!sourceOffline || account.sourceKind == .direct) && !controlsBusy && statusKind != nil
             let statusBtn = BadgeView(
                 text: statusText, tone: statusTone, dot: statusDot, symbolName: statusSym,
                 accountId: account.id, currentValue: statusKind,
@@ -1629,7 +1630,9 @@ private final class PoolUsagePanelView: NSView {
         periodAction: Selector? = nil,
         compact: Bool = false
     ) {
-        super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: compact ? VisualStyle.compactUsagePanelHeight : VisualStyle.usagePanelHeight))
+        // Without a timeline, the card is only the metrics.
+        let height = compact ? VisualStyle.compactUsagePanelHeight : (overview.timeline.isEmpty ? 100 : VisualStyle.usagePanelHeight)
+        super.init(frame: NSRect(x: 0, y: 0, width: VisualStyle.menuWidth, height: height))
         translatesAutoresizingMaskIntoConstraints = false
 
         let titleView = makeLabel(isLocalCLI ? "Usage · Local CLI" : "Usage", size: 13, weight: .semibold)
@@ -1721,7 +1724,7 @@ private final class PoolUsagePanelView: NSView {
         let pad = VisualStyle.horizontalInset
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: VisualStyle.menuWidth),
-            heightAnchor.constraint(equalToConstant: overview.timeline.isEmpty ? 100 : VisualStyle.usagePanelHeight),
+            heightAnchor.constraint(equalToConstant: height),
             header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
             header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
             header.topAnchor.constraint(equalTo: topAnchor, constant: 6),
@@ -1828,7 +1831,10 @@ private final class PoolAccountsPanelView: NSView {
             headerViews.append(HeaderChipButton(title: provTitle, symbolName: "square.grid.2x2", active: providerFilterActive, target: target, action: provAction))
         }
         headerViews.append(HeaderChipButton(title: sort.shortLabel, symbolName: "arrow.up.arrow.down", active: sort != .lowest, target: target, action: sortAction))
-        headerViews.append(HeaderChipButton(title: nil, symbolName: "line.3.horizontal.decrease.circle", active: attentionOnly, target: target, action: filterAction))
+        let attentionButton = HeaderChipButton(title: nil, symbolName: "line.3.horizontal.decrease.circle", active: attentionOnly, target: target, action: filterAction)
+        attentionButton.toolTip = attentionOnly ? "Show all accounts" : "Show only accounts that need attention"
+        attentionButton.setAccessibilityLabel(attentionButton.toolTip)
+        headerViews.append(attentionButton)
         let densityButton = HeaderChipButton(title: nil, symbolName: compact ? "rectangle.grid.1x2" : "list.bullet", active: false, target: target, action: densityAction)
         densityButton.toolTip = compact ? "Switch to comfortable cards" : "Switch to compact cards"
         densityButton.setAccessibilityLabel(densityButton.toolTip)
@@ -2760,7 +2766,14 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         return lines.joined(separator: "\n")
     }
 
+    /// Layer colors are fixed while the views are built, so build under the appearance the menu will use.
     private func buildStackedPanels() -> StackedPanelView {
+        var panels: StackedPanelView!
+        (preferredAppearance() ?? NSApp.effectiveAppearance).performAsCurrentDrawingAppearance { panels = makeStackedPanels() }
+        return panels
+    }
+
+    private func makeStackedPanels() -> StackedPanelView {
         let prefs = store.preferences
         let all = store.visibleAccounts
 
@@ -3370,6 +3383,8 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                         let (record, tokens) = try await store.directService.completeBrowserOAuth(pending)
                         store.upsertDirectAccount(record, tokens: tokens)
                         showMessage("Connected \(provider.displayName)", "Signed in as \(record.email).")
+                    } catch is CancellationError {
+                        // The user started this sign-in again.
                     } catch {
                         showMessage("\(provider.displayName) sign-in failed", error.localizedDescription)
                     }

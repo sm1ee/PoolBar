@@ -154,8 +154,7 @@ enum PoolSourceKind: String, Codable, CaseIterable, Identifiable {
         guard let endpoint = normalizeServerURL(value) else { return nil }
         guard isReadOnlyGateway else { return endpoint }
         guard let url = URL(string: endpoint), let host = url.host, !host.isEmpty,
-              url.query == nil, url.fragment == nil,
-              (1...65535).contains(url.port ?? 80) else { return nil }
+              url.query == nil, url.fragment == nil else { return nil }
         if requiresGatewayKey, url.scheme?.lowercased() != "https",
            !["127.0.0.1", "localhost", "[::1]", "::1"].contains(host.lowercased()) { return nil }
         return endpoint
@@ -256,8 +255,18 @@ func importSourcesMatch(_ owned: String, _ candidate: String) -> Bool {
     owned == candidate || (!owned.contains(":") && candidate.hasPrefix(owned + ":"))
 }
 
+/// A ChatGPT account ID names the workspace, and its members share it. Only the email tells them apart.
+/// CLIProxyAPI shows the file name, such as codex-dev@example.com-team.json, when it knows no email.
+private func areDifferentWorkspaceMembers(_ provider: ProviderKind, plan: String?, _ lhs: String, _ rhs: String) -> Bool {
+    guard provider == .codex, let plan, !["Free", "Go", "Plus", "Pro", "Prolite", "Promax"].contains(plan),
+          lhs.contains("@"), rhs.contains("@") else { return false }
+    let (lhs, rhs) = (lhs.lowercased(), rhs.lowercased())
+    return lhs != rhs && !(lhs.hasSuffix(".json") && lhs.contains("-" + rhs))
+}
+
 func directAccountIdentitiesCompatible(_ lhs: DirectAccountRecord, _ rhs: DirectAccountRecord) -> Bool {
-    guard lhs.provider == rhs.provider else { return false }
+    guard lhs.provider == rhs.provider,
+          !areDifferentWorkspaceMembers(lhs.provider, plan: lhs.cachedPlan ?? rhs.cachedPlan, lhs.email, rhs.email) else { return false }
     if let a = stableAccountID(lhs), let b = stableAccountID(rhs), a != b { return false }
     if let a = lhs.organizationID?.lowercased(), let b = rhs.organizationID?.lowercased(),
        !a.isEmpty, !b.isEmpty, a != b {
@@ -921,7 +930,8 @@ struct AccountQuota: Equatable, Codable {
                 for (snake, camel, fallback) in [("primary_window", "primaryWindow", "Primary"), ("secondary_window", "secondaryWindow", "Secondary")] {
                     guard let row = (limit[snake] ?? limit[camel]) as? [String: Any] else { continue }
                     let duration = quotaNumber(row["limit_window_seconds"] ?? row["limitWindowSeconds"])
-                    let label = duration == 18_000 ? "5h" : duration == 604_800 ? "Weekly" : fallback
+                    if duration == 0 { continue }
+                    let label = codexWindowLabel(duration, fallback: fallback)
                     let reset = quotaDate(row["reset_at"] ?? row["resetAt"])
                         ?? quotaNumber(row["reset_after_seconds"] ?? row["resetAfterSeconds"]).map { now.addingTimeInterval($0) }
                     let reached = limit["limit_reached"] as? Bool == true || limit["allowed"] as? Bool == false
@@ -958,7 +968,7 @@ struct AccountQuota: Equatable, Codable {
             for (key, label) in [("premium_interactions", "Premium"), ("chat", "Chat"), ("completions", "Completions")] {
                 guard let row = snapshots[key] as? [String: Any] else { continue }
                 let left = row["unlimited"] as? Bool == true ? 100 : quotaNumber(row["percent_remaining"]).map { min(100, max(0, $0)) }
-                rows.append(QuotaWindow(label: label, remaining: left, reset: quotaDate(json["quota_reset_date"]), duration: nil))
+                rows.append(QuotaWindow(label: label, remaining: left, reset: quotaDate(json["quota_reset_date_utc"] ?? json["quota_reset_date"]), duration: nil))
             }
         } else if lowerProvider == "kimi" || lowerProvider == "moonshot" {
             for (idx, entry) in (json["limits"] as? [[String: Any]] ?? []).enumerated() {
@@ -1003,6 +1013,13 @@ struct AccountQuota: Equatable, Codable {
                     rows.append(QuotaWindow(label: label, remaining: pctLeft, reset: reset, duration: durationSeconds))
                 }
             }
+            // The Kimi CLI labels this one "Weekly limit"; `limits` holds the shorter windows.
+            if !rows.contains(where: { $0.label == "Weekly" }), let usage = json["usage"] as? [String: Any],
+               let limit = quotaNumber(usage["limit"]), limit > 0 {
+                let left = quotaNumber(usage["remaining"]) ?? limit - (quotaNumber(usage["used"]) ?? 0)
+                let reset = quotaDate(usage["reset_at"] ?? usage["resetAt"] ?? usage["reset_time"] ?? usage["resetTime"])
+                rows.append(QuotaWindow(label: "Weekly", remaining: min(100, max(0, left / limit * 100)), reset: reset, duration: 604_800))
+            }
             if let usages = json["usages"] as? [String: Any] {
                 for (key, label) in [("limit_month_code", "Code Monthly"), ("limit_month_total", "Monthly")] {
                     guard let item = usages[key] as? [String: Any],
@@ -1012,13 +1029,6 @@ struct AccountQuota: Equatable, Codable {
                     let reset = quotaDate(item["reset_at"] ?? item["resetAt"] ?? item["reset_time"] ?? item["resetTime"])
                     rows.append(QuotaWindow(label: label, remaining: left, reset: reset, duration: 2_592_000))
                 }
-            }
-            if rows.isEmpty, let usage = json["usage"] as? [String: Any],
-               let limit = quotaNumber(usage["limit"]), limit > 0 {
-                let used = quotaNumber(usage["used"]) ?? 0
-                let left = min(100, max(0, (limit - used) / limit * 100))
-                let reset = quotaDate(usage["reset_at"] ?? usage["resetAt"] ?? usage["reset_time"] ?? usage["resetTime"])
-                rows.append(QuotaWindow(label: "Quota", remaining: left, reset: reset, duration: nil))
             }
         } else if lowerProvider == "grok" || lowerProvider == "xai" {
             func parseGrokWindow(_ dict: [String: Any], label: String, duration: TimeInterval?) {
@@ -1043,6 +1053,23 @@ struct AccountQuota: Equatable, Codable {
                 if pctLeft != nil || reset != nil {
                     rows.append(QuotaWindow(label: label, remaining: pctLeft, reset: reset, duration: duration))
                 }
+            }
+            let month = (json["monthly_billing"] as? [String: Any])?["config"] as? [String: Any]
+            func amount(_ key: String) -> Double? { quotaNumber((month?[key] as? [String: Any])?["val"]) }
+            let monthlyLimit = amount("monthlyLimit") ?? 0
+            if let config = json["config"] as? [String: Any], let period = config["currentPeriod"] as? [String: Any] {
+                let left = remaining(config["creditUsagePercent"])
+                let type = period["type"] as? String ?? ""
+                let (label, duration): (String, Double?) = type.hasSuffix("WEEKLY") ? ("Weekly", 604_800)
+                    : type.hasSuffix("MONTHLY") ? ("Monthly", 2_592_000) : ("Credits", nil)
+                // Without a percentage, the monthly amount is the limit that counts.
+                if left != nil || monthlyLimit <= 0 {
+                    rows.append(QuotaWindow(label: label, remaining: left, reset: quotaDate(period["end"]), duration: duration))
+                }
+            }
+            if monthlyLimit > 0, rows.first?.label != "Monthly" {
+                rows.append(QuotaWindow(label: "Monthly", remaining: remaining(amount("used").map { $0 / monthlyLimit * 100 }),
+                                        reset: quotaDate(month?["billingPeriodEnd"]), duration: 2_592_000))
             }
             for (key, label, dur) in [
                 ("session", "5h", 18_000.0), ("five_hour", "5h", 18_000.0),
@@ -1246,15 +1273,22 @@ struct AccountQuota: Equatable, Codable {
         creditExpiry = resetOptions.compactMap(\.expiresAt).min()
     }
 
-    func mergingMetadata(from previous: AccountQuota?) -> AccountQuota {
+    /// `partial` marks a quota read from traffic headers. Those carry a few windows and no balance,
+    /// so the rest stays as last reported. A full response replaces both.
+    func mergingMetadata(from previous: AccountQuota?, partial: Bool = false) -> AccountQuota {
         guard let previous else { return self }
         // Count, expiry and actions refer to a single grant snapshot. Mixing them
         // can resurrect a button even when the newest response says zero.
         let credits = resetCredits == nil && resetOptions.isEmpty && creditExpiry == nil ? previous : self
+        var rows = windows.isEmpty ? previous.windows : windows
+        if partial {
+            rows = previous.windows.map { old in windows.first { $0.label == old.label } ?? old }
+                + windows.filter { new in !previous.windows.contains { $0.label == new.label } }
+        }
         return AccountQuota(
-            windows: windows.isEmpty ? previous.windows : windows,
+            windows: rows,
             plan: plan ?? previous.plan,
-            balance: balance ?? previous.balance,
+            balance: partial ? previous.balance : balance,
             resetCredits: credits.resetCredits,
             creditExpiry: credits.creditExpiry,
             resetOptions: credits.resetOptions
@@ -1277,7 +1311,8 @@ struct AccountQuota: Equatable, Codable {
 /// Extracts live Anthropic unified rate-limit windows (`5h`, `Weekly`, `Fable / Mythos`)
 /// embedded by EasyCLIProxyAPI in each `/credentials` file's `quota` and `model_quotas` fields.
 /// These signals are captured directly from proxied inference responses (zero extra upstream calls).
-func parseEasyCPAEmbeddedQuota(from file: [String: Any], plan: String?, now: Date = Date()) -> AccountQuota? {
+/// Signals observed before `since` are ignored.
+func parseEasyCPAEmbeddedQuota(from file: [String: Any], plan: String?, since: Date = .distantPast, now: Date = Date()) -> AccountQuota? {
     var entries: [(observedAt: Date, signals: [String: String])] = []
 
     func appendEntry(_ raw: Any?) {
@@ -1293,6 +1328,7 @@ func parseEasyCPAEmbeddedQuota(from file: [String: Any], plan: String?, now: Dat
         }
         guard !lowered.isEmpty else { return }
         let obs = quotaDate(dict["observed_at"] ?? dict["observedAt"]) ?? Date.distantPast
+        guard obs >= since else { return }
         entries.append((obs, lowered))
     }
 
@@ -1329,8 +1365,8 @@ func parseEasyCPAEmbeddedQuota(from file: [String: Any], plan: String?, now: Dat
                 // Window reset has already passed since this traffic header was observed.
                 remaining = 100
             } else if let util = rawUtil.flatMap(quotaNumber) {
-                let pctUsed = util <= 1.0 ? util * 100.0 : util
-                remaining = min(100, max(0, 100.0 - pctUsed))
+                // A fraction that passes 1.0 once the limit is exceeded.
+                remaining = min(100, max(0, 100 - util * 100))
             } else if rawStatus == "rejected" {
                 remaining = 0
             } else {
@@ -1477,7 +1513,8 @@ private let isoDateFallbackLock = NSLock()
 func quotaDate(_ value: Any?) -> Date? {
     if let raw = value as? String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let date = parseInternetDateTime(trimmed) { return date }
+        // Copilot sends a plain date, which means midnight UTC.
+        if let date = parseInternetDateTime(trimmed) ?? parseInternetDateTime(trimmed + "T00:00:00Z") { return date }
         isoDateFallbackLock.lock()
         let parsed = ISO8601DateFormatter.fractional.date(from: trimmed)
             ?? ISO8601DateFormatter.standard.date(from: trimmed)
@@ -1684,6 +1721,15 @@ func parseCodexResetOption(_ payload: [String: Any]?, now: Date = Date()) -> Quo
     )
 }
 
+/// The monthly amount that only some plans have. With `?format=credits` it answers with the current credit period instead.
+let grokBillingURL = "https://cli-chat-proxy.grok.com/v1/billing"
+
+/// Codex limits are named by their length. The Codex CLI accepts lengths that are 5 % off; 7 % also covers a 28-day month.
+func codexWindowLabel(_ seconds: Double?, fallback: String) -> String {
+    let lengths: [(Double, String)] = [(18_000, "5h"), (86_400, "Daily"), (604_800, "Weekly"), (2_592_000, "Monthly")]
+    return lengths.first { abs((seconds ?? 0) - $0.0) <= $0.0 * 0.07 }?.1 ?? fallback
+}
+
 func menuBarWindowTag(for label: String) -> String {
     switch label {
     case "5h": return "5h"
@@ -1797,7 +1843,7 @@ func deduplicatePoolAccounts(
 ) -> [PoolAccount] {
     guard enabled else { return accounts }
     var serverIdentities: Set<String> = []
-    var serverAccountIDs: Set<String> = []
+    var serverAccountNames: [String: [String]] = [:]
     for account in accounts where account.sourceKind != .direct && !account.sourceKind.isReadOnlyGateway && account.isActive(sourceHealth: sourceHealth) {
         serverIdentities.insert(canonicalAccountIdentity(account))
         let sub = account.detailSubtitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1805,7 +1851,7 @@ func deduplicatePoolAccounts(
             serverIdentities.insert("\(account.providerKind.rawIdentifier)|\(sub)")
         }
         if let aid = account.accountID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !aid.isEmpty {
-            serverAccountIDs.insert("\(account.providerKind.rawIdentifier)|\(aid)")
+            serverAccountNames["\(account.providerKind.rawIdentifier)|\(aid)", default: []].append(account.displayName)
         }
     }
     var seenOpenCodeBillingResets: Set<Int> = []
@@ -1813,7 +1859,8 @@ func deduplicatePoolAccounts(
         guard account.sourceKind == .direct else { return true }
         if serverIdentities.contains(canonicalAccountIdentity(account)) { return false }
         if let aid = account.accountID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !aid.isEmpty,
-           serverAccountIDs.contains("\(account.providerKind.rawIdentifier)|\(aid)") {
+           let names = serverAccountNames["\(account.providerKind.rawIdentifier)|\(aid)"],
+           !names.allSatisfy({ areDifferentWorkspaceMembers(account.providerKind, plan: account.plan, $0, account.displayName) }) {
             return false
         }
         // Multiple active OpenCode Go API keys belonging to the same account share the exact same Monthly billing reset timestamp.
@@ -1939,10 +1986,10 @@ func blockedQuotaWindows(_ windows: [QuotaWindow], now: Date = Date()) -> (label
     }
     guard let cap = spent.max(by: { ($0.reset ?? .distantFuture) < ($1.reset ?? .distantFuture) }) else { return nil }
     let freedAt = cap.reset?.addingTimeInterval(60) ?? .distantFuture
-    let labels = windows.filter { w in
+    let labels = Set(windows.filter { w in
         w.label != "Extra usage" && !spent.contains(w) && (w.reset.map { $0 <= freedAt } ?? true)
-    }.map(\.label)
-    return labels.isEmpty ? nil : (Set(labels), cap)
+    }.map(\.label)).subtracting(spent.map(\.label))
+    return labels.isEmpty ? nil : (labels, cap)
 }
 
 /// Detail beside the window name in a compact quota column: the reset countdown, plus a run-out
@@ -1963,7 +2010,7 @@ func normalizeServerURL(_ raw: String) -> String? {
     if !trimmed.contains("://") { trimmed = "http://" + trimmed }
     guard let url = URL(string: trimmed),
           let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
-          url.host != nil,
+          url.host != nil, (1...65_535).contains(url.port ?? 80),
           var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
     // Server passwords and API keys belong in the credential backend, not in a persisted URL.
     components.user = nil
@@ -2008,7 +2055,7 @@ func triggerLocalNetworkPermissionPrompt(servers: [String] = []) {
     // for a new code signature (the Bonjour browse alone did not).
     for raw in servers {
         guard let url = URL(string: raw), let host = url.host, isLocalNetworkHost(host),
-              let port = NWEndpoint.Port(rawValue: UInt16(url.port ?? 80)) else { continue }
+              let port = UInt16(exactly: url.port ?? 80).flatMap(NWEndpoint.Port.init(rawValue:)) else { continue }
         let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
         conn.start(queue: .global())
         DispatchQueue.global().asyncAfter(deadline: .now() + 30) { conn.cancel() }

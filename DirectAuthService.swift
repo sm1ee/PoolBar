@@ -78,7 +78,8 @@ enum PoolBarKeychain {
 
     /// Serializes read-modify-write cycles on credentials.json across processes (GUI, CLI).
     /// Callers must already hold `lock`; fcntl locks are per-process, so the in-process NSLock is
-    /// what keeps two threads from sharing (and prematurely releasing) this lock.
+    /// what keeps two threads from sharing (and prematurely releasing) this lock. macOS also looks for
+    /// deadlocks per process, so it reports EDEADLK when unrelated threads of two processes wait.
     private static func withStoreFileLockLocked<T>(_ body: () -> T) -> T {
         let dir = storeURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -91,6 +92,7 @@ enum PoolBarKeychain {
         var locked = false
         while true {
             if Darwin.fcntl(fd, F_SETLKW, &spec) == 0 { locked = true; break }
+            if errno == EDEADLK { usleep(20_000); continue }
             if errno != EINTR { break }
         }
         defer {
@@ -518,8 +520,9 @@ final class LoopbackOAuthServer: @unchecked Sendable {
                     let rawTarget = String(parts[1])
                     let fullURL = URL(string: "http://localhost:\(self.port)\(rawTarget)")
                     let matchesPath = fullURL?.path == expectedPath
+                    let heading = fullURL?.query?.contains("error=") == true ? "Sign-in was not completed" : "Signed in to PoolBar"
                     let html = matchesPath
-                        ? "<!doctype html><html><body style='font-family:-apple-system,sans-serif;text-align:center;padding:48px;background:#111418;color:#f3f4f6'><h2>Signed in to PoolBar</h2><p style='color:#9ca3af'>You can close this tab and return to PoolBar.</p></body></html>"
+                        ? "<!doctype html><html><body style='font-family:-apple-system,sans-serif;text-align:center;padding:48px;background:#111418;color:#f3f4f6'><h2>\(heading)</h2><p style='color:#9ca3af'>You can close this tab and return to PoolBar.</p></body></html>"
                         : "<!doctype html><html><body>Not found</body></html>"
                     let statusLine = matchesPath ? "HTTP/1.1 200 OK" : "HTTP/1.1 404 Not Found"
                     let response = "\(statusLine)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(html.utf8.count)\r\nConnection: close\r\n\r\n\(html)"
@@ -541,7 +544,7 @@ final class LoopbackOAuthServer: @unchecked Sendable {
         lock.withLock { closed }
     }
 
-    private func closeFD() {
+    func closeFD() {
         lock.withLock {
             closed = true
             guard listenFD >= 0 else { return }
@@ -564,6 +567,8 @@ final class LoopbackOAuthServer: @unchecked Sendable {
 enum DirectAuthError: LocalizedError {
     case missingTokens
     case authExpired(String)
+    /// The local tool that owns this session can still renew it.
+    case sharedSessionExpired(String)
     case http(Int, String)
     case invalidResponse(String)
     case cancelled
@@ -571,7 +576,7 @@ enum DirectAuthError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingTokens: return "Missing saved credentials — please sign in again."
-        case .authExpired(let msg): return msg
+        case .authExpired(let msg), .sharedSessionExpired(let msg): return msg
         case .http(let code, let msg): return "HTTP \(code): \(msg)"
         case .invalidResponse(let msg): return msg
         case .cancelled: return "Sign-in cancelled."
@@ -594,6 +599,7 @@ final class DirectProviderService: @unchecked Sendable {
     private let session: URLSession
     private let refreshLock = NSLock()
     private var refreshTasks: [String: Task<DirectOAuthTokens, Error>] = [:]
+    private var pendingCallbacks: [ProviderKind: LoopbackOAuthServer] = [:]
 
     // Official public CLI OAuth parameters (same public clients used by Claude Code, Codex CLI, Copilot CLI, Kimi CLI, Grok CLI)
     private static let claudeClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -622,8 +628,7 @@ final class DirectProviderService: @unchecked Sendable {
 
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init() {
-        let cfg = URLSessionConfiguration.ephemeral
+    init(sessionConfiguration cfg: URLSessionConfiguration = .ephemeral) {
         cfg.timeoutIntervalForRequest = 8
         cfg.timeoutIntervalForResource = 30
         cfg.urlCache = nil
@@ -663,13 +668,20 @@ final class DirectProviderService: @unchecked Sendable {
         let server: LoopbackOAuthServer?
     }
 
+    /// A new sign-in takes the port over from one that still waits for an abandoned browser tab.
+    private func callbackServer(for provider: ProviderKind, port: UInt16) -> LoopbackOAuthServer? {
+        pendingCallbacks[provider]?.closeFD()
+        pendingCallbacks[provider] = try? LoopbackOAuthServer(port: port)
+        return pendingCallbacks[provider]
+    }
+
     func beginBrowserOAuth(provider: ProviderKind) throws -> PendingBrowserOAuth {
         let pkce = generatePKCEPair()
         let state = generateOAuthState()
 
         switch provider {
         case .claude:
-            let server = try? LoopbackOAuthServer(port: Self.claudeRedirectPort)
+            let server = callbackServer(for: .claude, port: Self.claudeRedirectPort)
             let redirectURI = "http://localhost:\(Self.claudeRedirectPort)\(Self.claudeRedirectPath)"
             let query = buildPercentEncodedQuery([
                 ("client_id", Self.claudeClientID),
@@ -694,7 +706,7 @@ final class DirectProviderService: @unchecked Sendable {
                 server: server
             )
         case .codex:
-            let server = try? LoopbackOAuthServer(port: Self.codexRedirectPort)
+            let server = callbackServer(for: .codex, port: Self.codexRedirectPort)
             let redirectURI = "http://localhost:\(Self.codexRedirectPort)\(Self.codexRedirectPath)"
             let query = buildPercentEncodedQuery([
                 ("client_id", Self.codexClientID),
@@ -954,8 +966,8 @@ final class DirectProviderService: @unchecked Sendable {
                 ("device_code", prompt.deviceCode),
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
             ]).utf8)
-            let (data, _) = try await session.data(for: req)
-            guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+            guard let (data, _) = try? await session.data(for: req),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
             if let token = json["access_token"] as? String, !token.isEmpty {
                 let expiresIn = quotaNumber(json["expires_in"])
                 let tokens = DirectOAuthTokens(
@@ -1066,7 +1078,7 @@ final class DirectProviderService: @unchecked Sendable {
                 )
                 let (email, acctID, plan) = extractCodexIdentity(from: tokens)
                 let finalAcctID = acctID ?? (tokObj["account_id"] ?? tokObj["accountId"]) as? String
-                if markSeen(provider: .codex, token: access, stableID: finalAcctID) {
+                if markSeen(provider: .codex, token: access, stableID: memberID(finalAcctID, tokens)) {
                     let record = DirectAccountRecord(
                         provider: .codex,
                         email: email ?? "codex-local",
@@ -1200,7 +1212,7 @@ final class DirectProviderService: @unchecked Sendable {
                 )
                 let codexIdentity = provider == .codex ? extractCodexIdentity(from: tokens) : (nil, nil, nil)
                 let accountID = codexIdentity.1 ?? keyID
-                guard markSeen(provider: provider, token: token, stableID: codexIdentity.1) else { continue }
+                guard markSeen(provider: provider, token: token, stableID: memberID(codexIdentity.1, tokens)) else { continue }
                 let payload = decodeJWTPayload(token)
                 let isOpenCodeGo = lowerKey.contains("opencode-go") || lowerKey.contains("opencode_go")
                 let defaultLabel: String = isOpenCodeGo
@@ -1374,9 +1386,9 @@ final class DirectProviderService: @unchecked Sendable {
                     expiresAt: expires,
                     clientID: provider == .claude ? Self.claudeClientID : (provider == .codex ? Self.codexClientID : nil)
                 )
-                let stableID = (obj["accountId"] as? String)
-                    ?? (provider == .codex ? extractCodexIdentity(from: tokens).accountID : nil)
-                if let stableID, !stableID.isEmpty, !stableID.hasPrefix("key:") {
+                let (_, codexAID, codexPlan) = provider == .codex ? extractCodexIdentity(from: tokens) : (nil, nil, nil)
+                let accountIDHint = (obj["accountId"] as? String) ?? codexAID
+                if let stableID = memberID(accountIDHint, tokens), !stableID.isEmpty, !stableID.hasPrefix("key:") {
                     guard seenStableIDs.insert("\(provider.rawIdentifier):\(stableID.lowercased())").inserted else { continue }
                 }
                 guard seenKeyIDs.insert("\(provider.rawIdentifier):\(keyID)").inserted else { continue }
@@ -1390,9 +1402,9 @@ final class DirectProviderService: @unchecked Sendable {
                     if isOpenCodeGo { return "opencode-go · \(fp.prefix(4))" }
                     return "\(provider.rawIdentifier) · \(fp.prefix(4))"
                 }()
-                let accountID = stableID ?? keyID
+                let accountID = accountIDHint ?? keyID
                 let orgID = (obj["orgId"] as? String)?.lowercased()
-                let plan = isOpenCodeGo ? "Go" : nil
+                let plan = isOpenCodeGo ? "Go" : codexPlan
                 let record = DirectAccountRecord(
                     provider: provider,
                     email: label,
@@ -1493,8 +1505,8 @@ final class DirectProviderService: @unchecked Sendable {
             )
             let (codexEmail, codexAID, codexPlan) = provider == .codex ? extractCodexIdentity(from: tokens) : (nil, nil, nil)
             let stableID = accountIDHint ?? codexAID
-            if let stableID, !stableID.isEmpty, !stableID.hasPrefix("key:") {
-                guard seenStableIDs.insert("\(provider.rawIdentifier):\(stableID.lowercased())").inserted else { return }
+            if let seenID = memberID(stableID, tokens), !seenID.isEmpty, !seenID.hasPrefix("key:") {
+                guard seenStableIDs.insert("\(provider.rawIdentifier):\(seenID.lowercased())").inserted else { return }
             }
             guard seenKeyIDs.insert("\(provider.rawIdentifier):\(keyID)").inserted else { return }
 
@@ -1592,8 +1604,8 @@ final class DirectProviderService: @unchecked Sendable {
                     clientID: provider == .claude ? Self.claudeClientID : (provider == .codex ? Self.codexClientID : nil)
                 )
                 let (codexEmail, codexAID, codexPlan) = provider == .codex ? extractCodexIdentity(from: tokens) : (nil, nil, nil)
-                if let codexAID, !codexAID.isEmpty, !codexAID.hasPrefix("key:") {
-                    guard seenStableIDs.insert("\(provider.rawIdentifier):\(codexAID.lowercased())").inserted else { continue }
+                if let seenID = memberID(codexAID, tokens), !seenID.isEmpty, !seenID.hasPrefix("key:") {
+                    guard seenStableIDs.insert("\(provider.rawIdentifier):\(seenID.lowercased())").inserted else { continue }
                 }
                 guard seenKeyIDs.insert("\(provider.rawIdentifier):\(keyID)").inserted else { continue }
                 let payload = decodeJWTPayload(token)
@@ -1772,12 +1784,24 @@ final class DirectProviderService: @unchecked Sendable {
 
     /// Probes a URL to automatically detect whether it hosts EasyCLIProxyAPI or codex-lb,
     /// whether authentication is required, and a clean suggested display name.
-    func probeServerURL(_ rawURL: String, timeout: TimeInterval = 2.5) async -> DetectedServerInfo? {
+    func probeServerURL(_ rawURL: String, timeout: TimeInterval = 2.5, includingParents: Bool = true) async -> DetectedServerInfo? {
+        guard var parts = normalizeServerURL(rawURL).flatMap(URLComponents.init(string:)) else { return nil }
+        // An address copied from the browser has a page path, query or fragment behind the server root.
+        parts.query = nil
+        parts.fragment = nil
+        while true {
+            if let url = parts.string, let info = await probeServerRoot(url, timeout: timeout) { return info }
+            guard includingParents, let slash = parts.path.lastIndex(of: "/") else { return nil }
+            parts.path = String(parts.path[..<slash])
+        }
+    }
+
+    private func probeServerRoot(_ rawURL: String, timeout: TimeInterval) async -> DetectedServerInfo? {
         guard let normalized = normalizeServerURL(rawURL), let base = URL(string: normalized) else { return nil }
         let host = base.host ?? "Server"
         let isLocal = ["127.0.0.1", "localhost", "::1"].contains(host.lowercased())
 
-        let cfg = URLSessionConfiguration.ephemeral
+        let cfg = session.configuration
         cfg.timeoutIntervalForRequest = timeout
         cfg.timeoutIntervalForResource = timeout + 1
         let probeSession = URLSession(configuration: cfg)
@@ -1908,7 +1932,7 @@ final class DirectProviderService: @unchecked Sendable {
             return latest
         case .expired:
             let tool = localToolName(for: shared.source ?? record.importSource)
-            throw DirectAuthError.authExpired("\(record.provider.displayName) sign-in is shared with \(tool) and has expired. Use \(tool) once to refresh it, or sign in to PoolBar directly.")
+            throw DirectAuthError.sharedSessionExpired("\(record.provider.displayName) sign-in is shared with \(tool) and has expired. Use \(tool) once to refresh it, or sign in to PoolBar directly.")
         case .refreshSelf:
             guard let refresh = current.refreshToken, !refresh.isEmpty else {
                 if forceRefresh {
@@ -2007,6 +2031,7 @@ final class DirectProviderService: @unchecked Sendable {
         lockSpec.l_len = 0
         while Darwin.fcntl(fd, F_SETLKW, &lockSpec) != 0 {
             if errno == EINTR { continue }
+            if errno == EDEADLK { usleep(20_000); continue }
             Darwin.close(fd)
             throw DirectAuthError.invalidResponse("Could not lock the credential store for token refresh.")
         }
@@ -2043,11 +2068,27 @@ final class DirectProviderService: @unchecked Sendable {
         }
     }
 
+    /// Only 400 and 401 reject a session (RFC 6749). A rate limit, a server problem or the block page of a proxy does not.
+    private static func refreshAnswer(_ answer: (data: Data, response: URLResponse), for provider: ProviderKind) throws -> (json: [String: Any], access: String) {
+        let status = (answer.response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 400 || status == 401 {
+            throw DirectAuthError.authExpired("\(provider.displayName) session expired — sign in again.")
+        }
+        guard (200..<300).contains(status),
+              let json = (try? JSONSerialization.jsonObject(with: answer.data)) as? [String: Any],
+              let access = json["access_token"] as? String, !access.isEmpty else {
+            throw DirectAuthError.http(status, "Temporary error refreshing \(provider.displayName) token.")
+        }
+        return (json, access)
+    }
+
     private func refreshTokens(provider: ProviderKind, refreshToken: String, clientID: String?, tokenEndpoint: String?) async throws -> DirectOAuthTokens {
         switch provider {
         case .claude:
             var req = URLRequest(url: URL(string: Self.claudeTokenURL)!)
             req.httpMethod = "POST"
+            // A refresh token works once, so a reply that arrives after the timeout signs the account out.
+            req.timeoutInterval = 25
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
             req.setValue("axios/1.15.2", forHTTPHeaderField: "User-Agent")
@@ -2056,16 +2097,7 @@ final class DirectProviderService: @unchecked Sendable {
                 "refresh_token": refreshToken,
                 "client_id": clientID ?? Self.claudeClientID,
             ])
-            let (data, resp) = try await session.data(for: req)
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if status == 429 || status >= 500 {
-                throw DirectAuthError.http(status, "Temporary error refreshing Claude token.")
-            }
-            guard (200..<300).contains(status),
-                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let access = json["access_token"] as? String, !access.isEmpty else {
-                throw DirectAuthError.authExpired("Claude session expired — sign in again.")
-            }
+            let (json, access) = try Self.refreshAnswer(await session.data(for: req), for: provider)
             return DirectOAuthTokens(
                 accessToken: access,
                 refreshToken: json["refresh_token"] as? String,
@@ -2094,6 +2126,7 @@ final class DirectProviderService: @unchecked Sendable {
             }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
+            req.timeoutInterval = 25
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             if provider == .kimi {
@@ -2105,16 +2138,7 @@ final class DirectProviderService: @unchecked Sendable {
                 ("refresh_token", refreshToken),
                 ("client_id", clientID ?? defaultCID),
             ]).utf8)
-            let (data, resp) = try await session.data(for: req)
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if status == 429 || status >= 500 {
-                throw DirectAuthError.http(status, "Temporary error refreshing \(provider.displayName) token.")
-            }
-            guard (200..<300).contains(status),
-                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let access = json["access_token"] as? String, !access.isEmpty else {
-                throw DirectAuthError.authExpired("\(provider.displayName) session expired — sign in again.")
-            }
+            let (json, access) = try Self.refreshAnswer(await session.data(for: req), for: provider)
             return DirectOAuthTokens(
                 accessToken: access,
                 refreshToken: json["refresh_token"] as? String,
@@ -2138,6 +2162,13 @@ final class DirectProviderService: @unchecked Sendable {
             let refreshed = try await validTokens(for: record, forceRefresh: true)
             return try await fetchQuotaWithTokens(record: record, tokens: refreshed)
         }
+    }
+
+    /// The 401 of a provider with several addresses. It does not count while another address has a temporary problem: the key can belong to that one.
+    private static func rejection(in failures: [Error]) -> Error? {
+        func status(_ error: Error) -> Int { if case DirectAuthError.http(let code, _) = error { return code } else { return 0 } }
+        guard !failures.contains(where: { $0 is URLError || status($0) == 429 || status($0) >= 500 }) else { return nil }
+        return failures.first { status($0) == 401 }
     }
 
     private func fetchQuotaWithTokens(record: DirectAccountRecord, tokens: DirectOAuthTokens) async throws -> (AccountQuota, String?, String?) {
@@ -2218,7 +2249,10 @@ final class DirectProviderService: @unchecked Sendable {
                 "x-xai-token-auth": "xai-grok-cli",
                 "x-grok-client-version": "0.2.91",
             ]
-            let json = try await getJSON("https://cli-chat-proxy.grok.com/v1/billing", headers: headers)
+            async let creditsTask = getJSON(grokBillingURL + "?format=credits", headers: headers)
+            async let monthlyTask = try? getJSON(grokBillingURL, headers: headers)
+            var json = try await creditsTask
+            json["monthly_billing"] = await monthlyTask
             let quota = AccountQuota(provider: "grok", json: json)
             return (quota, nil, nil)
 
@@ -2247,7 +2281,7 @@ final class DirectProviderService: @unchecked Sendable {
             throw DirectAuthError.invalidResponse("Gemini / Antigravity quota unavailable")
 
         case .zcode:
-            var lastAuthError: DirectAuthError?
+            var failures: [Error] = []
             for authHeader in [tokens.accessToken, "Bearer \(tokens.accessToken)"] {
                 let headers = [
                     "Authorization": authHeader,
@@ -2264,12 +2298,10 @@ final class DirectProviderService: @unchecked Sendable {
                         if !quota.windows.isEmpty || quota.plan != nil {
                             return (quota, nil, nil)
                         }
-                    } catch let err as DirectAuthError {
-                        if case .http(401, _) = err { lastAuthError = err }
-                    } catch {}
+                    } catch { failures.append(error) }
                 }
             }
-            if let lastAuthError { throw lastAuthError }
+            if let rejection = Self.rejection(in: failures) { throw rejection }
             throw DirectAuthError.invalidResponse("Z.ai / ZCode quota unavailable — verify your Coding Plan API key.")
 
         case .devin:
@@ -2284,16 +2316,14 @@ final class DirectProviderService: @unchecked Sendable {
                 "Accept": "application/json",
                 "User-Agent": "PoolBar/0.5.8",
             ]
-            var lastAuthError: DirectAuthError?
+            var failures: [Error] = []
             do {
                 let json = try await getJSON("https://api.devin.ai/v2/analytics/consumption", headers: headers)
                 let quota = AccountQuota(provider: "devin", json: json)
                 if !quota.windows.isEmpty || quota.balance != nil {
                     return (quota, nil, nil)
                 }
-            } catch let err as DirectAuthError {
-                if case .http(401, _) = err { lastAuthError = err }
-            } catch {}
+            } catch { failures.append(error) }
             do {
                 _ = try await getJSON("https://api.devin.ai/v1/sessions?limit=1", headers: headers)
                 let quota = AccountQuota(
@@ -2302,10 +2332,8 @@ final class DirectProviderService: @unchecked Sendable {
                     balance: "Connected"
                 )
                 return (quota, nil, nil)
-            } catch let err as DirectAuthError {
-                if case .http(401, _) = err { lastAuthError = err }
-            } catch {}
-            if let lastAuthError { throw lastAuthError }
+            } catch { failures.append(error) }
+            if let rejection = Self.rejection(in: failures) { throw rejection }
             throw DirectAuthError.invalidResponse("Devin usage unavailable — connect via OMP or provide a Devin API token.")
 
         case .opencode:
@@ -2314,7 +2342,7 @@ final class DirectProviderService: @unchecked Sendable {
                 "Accept": "application/json",
                 "User-Agent": "PoolBar/0.5.8",
             ]
-            var lastAuthError: DirectAuthError?
+            var failures: [Error] = []
             for endpoint in [
                 "https://opencode.ai/zen/go/v1/usage",
                 "https://opencode.ai/zen/v1/usage",
@@ -2325,11 +2353,9 @@ final class DirectProviderService: @unchecked Sendable {
                     if !quota.windows.isEmpty || quota.balance != nil {
                         return (quota, nil, nil)
                     }
-                } catch let err as DirectAuthError {
-                    if case .http(401, _) = err { lastAuthError = err }
-                } catch {}
+                } catch { failures.append(error) }
             }
-            if let lastAuthError { throw lastAuthError }
+            if let rejection = Self.rejection(in: failures) { throw rejection }
             throw DirectAuthError.invalidResponse("OpenCode Go quota unavailable — verify your OpenCode Go API key.")
 
         case .openrouter:
@@ -2447,6 +2473,13 @@ final class DirectProviderService: @unchecked Sendable {
             "anthropic-beta": "oauth-2025-04-20",
             "User-Agent": "claude-cli/2.1.321 (external, cli)",
         ])
+    }
+
+    /// Members of one ChatGPT workspace share its account ID, so an import tells them apart by the user ID as well.
+    private func memberID(_ accountID: String?, _ tokens: DirectOAuthTokens) -> String? {
+        let auth = decodeJWTPayload(tokens.accessToken)?["https://api.openai.com/auth"] as? [String: Any]
+        guard let accountID, let user = auth?["chatgpt_user_id"] as? String else { return accountID }
+        return "\(accountID):\(user)"
     }
 
     private func extractCodexIdentity(from tokens: DirectOAuthTokens) -> (email: String?, accountID: String?, plan: String?) {

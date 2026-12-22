@@ -381,7 +381,7 @@ struct PoolBarSettingsView: View {
         let raw = newServerURL
         Task {
             defer { detectingServer = false }
-            if let info = await store.probeServer(rawURL: raw) {
+            if let info = await store.probeServer(rawURL: raw, kind: newServerKind) {
                 detectedInfo = info
                 if newServerKind != info.kind {
                     suppressKindChangeClear = true
@@ -412,7 +412,7 @@ struct PoolBarSettingsView: View {
         let raw = newServerURL
         Task {
             defer { detectingServer = false }
-            if let info = await store.probeServer(rawURL: raw) {
+            if let info = await store.probeServer(rawURL: raw, kind: newServerKind) {
                 newServerKind = info.kind
                 newServerURL = info.baseURL
                 let finalName = newServerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -625,15 +625,17 @@ struct PoolBarSettingsView: View {
         newServerTestMessage = nil
         newServerLocalNetworkBlocked = false
         formError = nil
-        let rawURL = newServerURL
         let pw = newServerPassword.isEmpty ? nil : newServerPassword
         let role = newServerRole
         Task {
             defer { testingNewServer = false }
             var kind = newServerKind
-            if !kind.isReadOnlyGateway, detectedInfo == nil, let info = await store.probeServer(rawURL: rawURL) {
+            var rawURL = newServerURL
+            if !kind.isReadOnlyGateway, detectedInfo == nil, let info = await store.probeServer(rawURL: rawURL, kind: kind) {
                 detectedInfo = info
                 kind = info.kind
+                rawURL = info.baseURL
+                newServerURL = rawURL
                 if newServerKind != info.kind {
                     suppressKindChangeClear = true
                     newServerKind = info.kind

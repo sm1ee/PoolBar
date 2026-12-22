@@ -151,11 +151,16 @@ enum AgentSkillInstaller {
         home.appendingPathComponent(skillsPath, isDirectory: true).appendingPathComponent(skillName, isDirectory: true)
     }
 
+    /// `url` with symlinked parent folders resolved: ~/.claude or ~/.claude/skills can be a symlink.
+    private static func realLocation(_ url: URL) -> URL {
+        url.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(url.lastPathComponent, isDirectory: true)
+    }
+
     /// True when `location` is a symlink that resolves to the universal copy.
     private static func linksToCanonical(_ location: URL, home: URL) -> Bool {
         guard let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: location.path) else { return false }
-        let resolved = URL(fileURLWithPath: destination, relativeTo: location.deletingLastPathComponent()).standardizedFileURL
-        return resolved.path == canonicalDirectory(home: home).standardizedFileURL.path
+        let resolved = URL(fileURLWithPath: destination, relativeTo: realLocation(location).deletingLastPathComponent()).standardizedFileURL
+        return realLocation(resolved).path == realLocation(canonicalDirectory(home: home)).path
     }
 
     /// Removes the links PoolBar made in folders it no longer uses (see `legacyLinkPaths`).
@@ -179,7 +184,7 @@ enum AgentSkillInstaller {
             AgentSkillTargetStatus(
                 target: target,
                 detected: isDetected(target, home: home),
-                state: linkState(at: linkLocation(for: target, home: home), canonical: canonical, universal: universal, shipped: shipped)
+                state: linkState(at: linkLocation(for: target, home: home), home: home, universal: universal, shipped: shipped)
             )
         }
         let installedText = skillText(in: canonical).flatMap { isPoolBarSkill($0) ? $0 : nil }
@@ -206,11 +211,10 @@ enum AgentSkillInstaller {
         return (skillVersion(installed) ?? 0) < (skillVersion(shipped) ?? 0) ? .outdated : .installed
     }
 
-    private static func linkState(at location: URL, canonical: URL, universal: AgentSkillState, shipped: String?) -> AgentSkillState {
+    private static func linkState(at location: URL, home: URL, universal: AgentSkillState, shipped: String?) -> AgentSkillState {
         guard itemExists(at: location) else { return .notInstalled }
-        if let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: location.path) {
-            let resolved = URL(fileURLWithPath: destination, relativeTo: location.deletingLastPathComponent()).standardizedFileURL
-            guard resolved.path == canonical.standardizedFileURL.path else {
+        if isSymlink(location) {
+            guard linksToCanonical(location, home: home) else {
                 return isManagedSkillDirectory(location) ? copyState(at: location, shipped: shipped) : .foreign
             }
             return universal == .foreign ? .notInstalled : universal
@@ -231,13 +235,13 @@ enum AgentSkillInstaller {
         guard let bundled else { throw AgentSkillError.bundledSkillMissing }
         let fm = FileManager.default
         let canonical = canonicalDirectory(home: home)
-        if itemExists(at: canonical), !isManagedSkillDirectory(canonical), !isSymlink(canonical) {
+        if fm.fileExists(atPath: canonical.path), !isManagedSkillDirectory(canonical) {
             throw AgentSkillError.foreignItem(displayPath(canonical, home: home))
         }
         // Preflight every link so a foreign folder stops the install before anything changes.
         for target in targets {
             let location = linkLocation(for: target, home: home)
-            if itemExists(at: location), !isSymlink(location), !isManagedSkillDirectory(location) {
+            if fm.fileExists(atPath: location.path), !isManagedSkillDirectory(location) {
                 throw AgentSkillError.foreignItem(displayPath(location, home: home))
             }
         }
@@ -252,8 +256,13 @@ enum AgentSkillInstaller {
             let location = linkLocation(for: target, home: home)
             let folder = location.deletingLastPathComponent()
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            let realFolder = folder.resolvingSymlinksInPath(), realCanonical = realLocation(canonical)
+            if realFolder.path == realCanonical.deletingLastPathComponent().path {
+                messages.append("\(target.name) reads ~/\(universalSkillsPath) directly; no link needed.")
+                continue
+            }
             if itemExists(at: location) { try fm.removeItem(at: location) }
-            try fm.createSymbolicLink(atPath: location.path, withDestinationPath: relativePath(from: folder, to: canonical))
+            try fm.createSymbolicLink(atPath: location.path, withDestinationPath: relativePath(from: realFolder, to: realCanonical))
             messages.append("Linked \(target.name): \(displayPath(location, home: home))")
         }
         return messages
@@ -299,16 +308,8 @@ enum AgentSkillInstaller {
     static func removeLink(for target: AgentSkillTarget, home: URL = defaultHome) -> Bool {
         let fm = FileManager.default
         let location = linkLocation(for: target, home: home)
-        guard itemExists(at: location) else { return false }
-        let canonical = canonicalDirectory(home: home)
-        let ours: Bool
-        if let destination = try? fm.destinationOfSymbolicLink(atPath: location.path) {
-            let resolved = URL(fileURLWithPath: destination, relativeTo: location.deletingLastPathComponent()).standardizedFileURL
-            ours = resolved.path == canonical.standardizedFileURL.path || isManagedSkillDirectory(location)
-        } else {
-            ours = isManagedSkillDirectory(location)
-        }
-        guard ours else { return false }
+        guard itemExists(at: location), realLocation(location).path != realLocation(canonicalDirectory(home: home)).path,
+              linksToCanonical(location, home: home) || isManagedSkillDirectory(location) else { return false }
         return (try? fm.removeItem(at: location)) != nil
     }
 

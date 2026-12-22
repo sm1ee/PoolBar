@@ -43,7 +43,7 @@ final class GlobalHotKey {
                   pressedID.id == hotKey.hotKeyID else {
                 return OSStatus(eventNotHandledErr)
             }
-            DispatchQueue.main.async { [weak hotKey] in
+            RunLoop.main.perform(inModes: [.common]) { [weak hotKey] in
                 MainActor.assumeIsolated {
                     hotKey?.action()
                 }

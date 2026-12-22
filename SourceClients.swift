@@ -45,6 +45,8 @@ struct ServerSourceSnapshot {
     let sourceID: String
     let accounts: [PoolAccount]
     let quotas: [String: AccountQuota]
+    /// Accounts whose quota comes only from traffic headers (a few windows, no balance).
+    var partialQuotaIDs: Set<String> = []
     let failedQuotaIDs: Set<String>
     let liveQuotasFetched: Bool
     let usageByAccount: [String: AccountUsage]
@@ -83,10 +85,13 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
     private var authEpoch: UInt64 = 0
     private var cachedVersion: String?
     private var cachedConnection: (revision: Int, remote: Bool)?
-    private var claudeRateLimitUntil: Date?
+    private var claudeRateLimit: (until: Date, accountID: String)?
+    var claudeBackoff: TimeInterval = 180
     private var claudeProfileFetchedAt: [String: Date] = [:]
     private var claudeProfileCache: [String: [String: Any]] = [:]
     private var claudeLivePlan: [String: String] = [:]
+    /// Last direct quota answer per account ID. Traffic headers older than this would roll the numbers back.
+    private var liveQuotaAt: [String: Date] = [:]
     private static let claudeProfileTTL: TimeInterval = 600
     // The usage-statistics RPCs (get_usage_analysis / get_usage_overview) can take 5-15 s on the
     // server. They run in the background and are served from this cache so they never hold up the
@@ -283,19 +288,17 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         }
 
         // Extract live rate-limit headers already captured by EasyCLIProxyAPI from proxied traffic.
-        var embeddedQuotas: [String: AccountQuota] = [:]
+        var quotas: [String: AccountQuota] = [:]
         for (acct, file) in zip(accounts, files) {
             // The plan stored on the server can be stale (e.g. Pro after an upgrade); prefer the last live-verified one.
             let knownPlan = acct.authIndex.flatMap { idx in lock.withLock { claudeLivePlan[idx] } } ?? acct.plan
-            if let embedded = parseEasyCPAEmbeddedQuota(from: file, plan: knownPlan) {
-                embeddedQuotas[acct.id] = embedded
-            }
+            let liveAt = lock.withLock { liveQuotaAt[acct.id] } ?? .distantPast
+            quotas[acct.id] = parseEasyCPAEmbeddedQuota(from: file, plan: knownPlan, since: liveAt)
         }
 
-        var quotas: [String: AccountQuota] = embeddedQuotas
         var failedQuotaIDs: Set<String> = []
         var liveAttempted = 0
-        var liveSucceeded = 0
+        var liveIDs: Set<String> = []
         if includeQuotas {
             let activeAccounts = accounts.filter { !$0.disabled && $0.authIndex != nil }
             let claudeAccounts = activeAccounts.filter { $0.providerKind == .claude }
@@ -318,8 +321,8 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
                     for await (id, q, failed) in group {
                         if let q {
                             quotas[id] = q
-                            liveSucceeded += 1
-                        } else if failed && embeddedQuotas[id] == nil {
+                            liveIDs.insert(id)
+                        } else if failed && quotas[id] == nil {
                             failedQuotaIDs.insert(id)
                         }
                     }
@@ -328,9 +331,11 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
 
             // Pace Claude /api/oauth/usage probes sequentially and back off immediately on HTTP 429
             // so we never trigger Anthropic rate-limit bursts across accounts on the same server IP.
-            let inClaudeBackoff = lock.withLock { claudeRateLimitUntil.map { Date() < $0 } ?? false }
-            if !claudeAccounts.isEmpty && !inClaudeBackoff {
-                for (index, acct) in claudeAccounts.enumerated() {
+            let rateLimit = lock.withLock { claudeRateLimit }
+            if rateLimit.map({ Date() >= $0.until }) ?? true {
+                // Start behind the account that hit the limit, or it would block the ones after it every time.
+                let start = claudeAccounts.firstIndex { $0.id == rateLimit?.accountID }.map { $0 + 1 } ?? 0
+                for (index, acct) in (claudeAccounts[start...] + claudeAccounts[..<start]).enumerated() {
                     if index > 0 {
                         try? await Task.sleep(for: .milliseconds(350))
                     }
@@ -338,23 +343,24 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
                     do {
                         if let q = try await self.fetchQuota(for: acct, revision: managementRevision) {
                             quotas[acct.id] = q
-                            liveSucceeded += 1
+                            liveIDs.insert(acct.id)
                         }
                     } catch SourceError.server(429, _) {
-                        lock.withLock { claudeRateLimitUntil = Date().addingTimeInterval(180) }
-                        if embeddedQuotas[acct.id] == nil {
+                        lock.withLock { claudeRateLimit = (Date().addingTimeInterval(claudeBackoff), acct.id) }
+                        if quotas[acct.id] == nil {
                             failedQuotaIDs.insert(acct.id)
                         }
                         break
                     } catch {
-                        if embeddedQuotas[acct.id] == nil {
+                        if quotas[acct.id] == nil {
                             failedQuotaIDs.insert(acct.id)
                         }
                     }
                 }
             }
         }
-        let liveQuotasFetched = !includeQuotas || liveAttempted == 0 || liveSucceeded > 0
+        let liveQuotasFetched = !includeQuotas || liveAttempted == 0 || !liveIDs.isEmpty
+        lock.withLock { for id in liveIDs { liveQuotaAt[id] = end } }
 
         // A one-shot usage command exits after printing. Join the bounded RPCs instead
         // of returning local log totals while the server is still computing its reply.
@@ -395,6 +401,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             sourceID: config.id,
             accounts: accounts,
             quotas: quotas,
+            partialQuotaIDs: Set(quotas.keys).subtracting(liveIDs),
             failedQuotaIDs: failedQuotaIDs,
             liveQuotasFetched: liveQuotasFetched,
             usageByAccount: usageByAccountID,
@@ -517,7 +524,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             url = "https://api.kimi.com/coding/v1/usages"
             header["X-Msh-Platform"] = "poolbar"
         case .grok:
-            url = "https://cli-chat-proxy.grok.com/v1/billing"
+            url = grokBillingURL + "?format=credits"
             header["x-xai-token-auth"] = "xai-grok-cli"
             header["x-grok-client-version"] = "0.2.91"
         case .zcode:
@@ -546,6 +553,9 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         async let codexCreditsTask: [String: Any]? = account.providerKind == .codex
             ? (try? await apiCallGET(index: index, url: "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", header: finalCreditHeaders, revision: rev))
             : nil
+        async let grokMonthlyTask: [String: Any]? = account.providerKind == .grok
+            ? (try? await apiCallGET(index: index, url: grokBillingURL, header: reqHeaders, revision: rev))
+            : nil
 
         var quotaJSON = try await usageTask
         if let profile = await claudeProfileTask {
@@ -555,6 +565,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             quotaJSON["claude_profile"] = cached
         }
         if let credits = await codexCreditsTask { quotaJSON["rate_limit_reset_credits"] = credits }
+        if let monthly = await grokMonthlyTask { quotaJSON["monthly_billing"] = monthly }
         let rawQuota = AccountQuota(provider: account.providerKind.rawIdentifier, json: quotaJSON)
         if account.providerKind == .claude, quotaJSON["claude_profile"] != nil, let livePlan = rawQuota.plan {
             lock.withLock { claudeLivePlan[index] = livePlan }
@@ -1134,14 +1145,12 @@ final class CodexLBClient: @unchecked Sendable {
             if let p = quotaNumber(usageDict?["primaryRemainingPercent"]) {
                 let mins = quotaNumber(raw["windowMinutesPrimary"])
                 let dur = mins.map { $0 * 60 } ?? 18_000
-                let label = dur == 18_000 ? "5h" : dur == 604_800 ? "Weekly" : "Primary"
-                windows.append(QuotaWindow(label: label, remaining: min(100, max(0, p)), reset: quotaDate(raw["resetAtPrimary"]), duration: dur))
+                windows.append(QuotaWindow(label: codexWindowLabel(dur, fallback: "Primary"), remaining: min(100, max(0, p)), reset: quotaDate(raw["resetAtPrimary"]), duration: dur))
             }
             if let s = quotaNumber(usageDict?["secondaryRemainingPercent"]) {
                 let mins = quotaNumber(raw["windowMinutesSecondary"])
                 let dur = mins.map { $0 * 60 } ?? 604_800
-                let label = dur == 604_800 ? "Weekly" : dur == 18_000 ? "5h" : "Secondary"
-                windows.append(QuotaWindow(label: label, remaining: min(100, max(0, s)), reset: quotaDate(raw["resetAtSecondary"]), duration: dur))
+                windows.append(QuotaWindow(label: codexWindowLabel(dur, fallback: "Secondary"), remaining: min(100, max(0, s)), reset: quotaDate(raw["resetAtSecondary"]), duration: dur))
             }
             if let m = quotaNumber(usageDict?["monthlyRemainingPercent"]) {
                 let mins = quotaNumber(raw["windowMinutesMonthly"])

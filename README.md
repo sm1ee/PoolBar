@@ -135,7 +135,7 @@ Also put the `poolbar` command on your PATH (`~/.local/bin/poolbar`) at the same
 poolbar skill install --link-command
 ```
 
-Check what is installed, or remove it:
+Check what is installed, or remove it (`--agent claude-code` removes it from that agent only):
 
 ```bash
 poolbar skill list
@@ -220,7 +220,7 @@ npx skills update -g
 
 ## Background Usage Scanner & Live Outage Monitor
 
-- **Incremental Local CLI, OMP & Hermes Usage Scanner** — runs completely off the main refresh path using file-offset cursors across Claude Code (`~/.claude/projects`, `~/.claude-*`, `~/.config/claude*`, `CLAUDE_CONFIG_DIR`), Codex CLI (`~/.codex*/sessions`, `CODEX_HOME`), OMP (`~/.omp/agent/agent.db` `client_usage`), and Hermes (`~/.hermes/state.db` + profiles `sessions`), deduplicating resumed sessions and updating in ~0.3s after initial indexing.
+- **Incremental Local CLI, OMP & Hermes Usage Scanner** — runs completely off the main refresh path using file-offset cursors across Claude Code (`~/.claude/projects`, `~/.claude-*`, `~/.config/claude*`, `CLAUDE_CONFIG_DIR`), Codex CLI (`~/.codex*/sessions` and `archived_sessions`, `CODEX_HOME`), OMP (`~/.omp/agent/agent.db` `client_usage`), and Hermes (`~/.hermes/state.db` + profiles `sessions`), deduplicating resumed sessions and updating in ~0.3s after initial indexing.
 - **Live Service Outage Monitor** — checks `status.claude.com`, `status.openai.com`, and `githubstatus.com` in the background and surfaces clickable incident banners in the popover plus native macOS notifications.
 - **Global Shortcut & Alerts** — press `⌥⌘P` from anywhere (no Accessibility permission required) to toggle PoolBar; get native notifications for low quota (`<30%` / `<10%`), expiring reset credits, and provider incidents.
 

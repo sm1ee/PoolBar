@@ -337,7 +337,15 @@ enum PoolBarCLI {
             printSkillReport(home: home)
             return 0
         case .uninstall:
-            AgentSkillInstaller.uninstall(home: home).forEach { print($0) }
+            guard !options.skillAgents.isEmpty else {
+                AgentSkillInstaller.uninstall(home: home).forEach { print($0) }
+                return 0
+            }
+            guard let targets = skillTargets(options.skillAgents) else { return 2 }
+            for target in targets {
+                let removed = AgentSkillInstaller.removeLink(for: target, home: home)
+                print(removed ? "Unlinked \(target.name)" : "\(target.name) has no link to the PoolBar skill.")
+            }
             return 0
         case .update:
             let report = AgentSkillInstaller.report(home: home)
@@ -363,18 +371,8 @@ enum PoolBarCLI {
             if options.skillAllAgents {
                 targets = AgentSkillInstaller.linkTargets
             } else if !options.skillAgents.isEmpty {
-                for id in options.skillAgents {
-                    if AgentSkillInstaller.target(id: id) == nil, AgentSkillInstaller.isUniversalAgent(id: id) {
-                        print("\(id) reads ~/.agents/skills directly; no link needed.")
-                        continue
-                    }
-                    guard let target = AgentSkillInstaller.target(id: id) else {
-                        let known = AgentSkillInstaller.linkTargets.map(\.id).joined(separator: ", ")
-                        writeStderr("poolbar: unknown agent \"\(id)\". Known agents: \(known). Agents that read ~/.agents/skills need no flag.\n")
-                        return 2
-                    }
-                    if !targets.contains(target) { targets.append(target) }
-                }
+                guard let named = skillTargets(options.skillAgents) else { return 2 }
+                targets = named
             } else if !options.skillNoAgents {
                 targets = AgentSkillInstaller.linkTargets.filter { AgentSkillInstaller.isDetected($0, home: home) }
             }
@@ -390,6 +388,24 @@ enum PoolBarCLI {
                 return 1
             }
         }
+    }
+
+    /// The agents named with `--agent`, or nil after an unknown name.
+    private static func skillTargets(_ ids: [String]) -> [AgentSkillTarget]? {
+        var targets: [AgentSkillTarget] = []
+        for id in ids {
+            if AgentSkillInstaller.target(id: id) == nil, AgentSkillInstaller.isUniversalAgent(id: id) {
+                print("\(id) reads ~/.agents/skills directly; no link needed.")
+                continue
+            }
+            guard let target = AgentSkillInstaller.target(id: id) else {
+                let known = AgentSkillInstaller.linkTargets.map(\.id).joined(separator: ", ")
+                writeStderr("poolbar: unknown agent \"\(id)\". Known agents: \(known). Agents that read ~/.agents/skills need no flag.\n")
+                return nil
+            }
+            if !targets.contains(target) { targets.append(target) }
+        }
+        return targets
     }
 
     private static func printSkillReport(home: URL) {
@@ -442,7 +458,7 @@ enum PoolBarCLI {
           poolbar skill list
           poolbar skill install [--agent claude-code,hermes] [--all|--universal-only] [--link-command]
           poolbar skill update
-          poolbar skill uninstall
+          poolbar skill uninstall [--agent claude-code]
           poolbar skill show
 
         `skill install` writes ~/.agents/skills/poolbar (read by \(AgentSkillInstaller.universalAgentNames.joined(separator: ", ")))
@@ -510,7 +526,8 @@ private final class PoolBarCLIController {
         let noRuntimeCache = store.fetchedAt == .distantPast
         let missingUsage = usagePeriod != nil && (store.runtimeUsagePeriod != usagePeriod
             || (store.overview == nil && store.accountUsage.isEmpty && store.gatewayReports.isEmpty))
-        guard options.refresh || noRuntimeCache || missingUsage else { return false }
+        let oldHealth = options.command == .health && cacheInfo(refreshed: false).stale
+        guard options.refresh || noRuntimeCache || missingUsage || oldHealth else { return false }
         await store.refresh(forceQuotas: options.refresh, usagePeriod: usagePeriod ?? store.runtimeUsagePeriod)
         await store.waitForLocalUsageScan()
         return true
@@ -555,7 +572,10 @@ private final class PoolBarCLIController {
         }
         let periodMismatch = store.runtimeUsagePeriod != options.usagePeriod
         if periodMismatch { entries.removeAll() }
-        let overview = periodMismatch ? nil : store.overview.map {
+        // The overview and the gateway reports cover every provider.
+        let hideTotals = periodMismatch || options.provider != nil
+        let bucket = options.usagePeriod.bucketSeconds
+        let overview = hideTotals ? nil : store.overview.map {
             CLIUsageOverview(
                 totalRequests: $0.totalRequests,
                 successCount: $0.reportsOutcomes ? $0.successCount : nil,
@@ -565,7 +585,9 @@ private final class PoolBarCLIController {
                 estimatedCost: $0.estimatedCost,
                 pricedRequests: $0.pricedRequests,
                 errorRatePercent: $0.reportsOutcomes ? $0.errorRate : nil,
-                timeline: $0.timeline.map { CLIUsagePoint(date: $0.date, tokens: $0.tokens) }
+                timeline: Dictionary($0.timeline.map { (($0.date.timeIntervalSince1970 / bucket).rounded(.down) * bucket, $0.tokens) }, uniquingKeysWith: +)
+                    .sorted { $0.key < $1.key }
+                    .map { CLIUsagePoint(date: Date(timeIntervalSince1970: $0.key), tokens: $0.value) }
             )
         }
         let payload = CLIUsagePayload(
@@ -577,7 +599,7 @@ private final class PoolBarCLIController {
             overview: overview,
             overviewIsLocalCLI: overview == nil ? nil : store.overviewIsLocalCLI,
             accountUsage: entries,
-            gatewayReports: periodMismatch ? [] : store.gatewayReports
+            gatewayReports: hideTotals ? [] : store.gatewayReports
         )
         if options.json {
             printJSON(payload, pretty: true)
@@ -703,7 +725,7 @@ private final class PoolBarCLIController {
                     requiresLogin: account.requiresLogin,
                     inCooldown: account.inCooldown,
                     cooldownCount: account.cooldownCount,
-                    quotaError: store.quotaErrors.contains(account.id),
+                    quotaError: store.quotaErrors.contains(account.id) || store.sourceHealth[account.sourceID]?.ok == false,
                     routingPolicy: account.routingPolicy,
                     routingLabel: account.routingPresentation?.label,
                     priority: account.priority,
@@ -803,7 +825,7 @@ private final class PoolBarCLIController {
             let quotas = account.windows.isEmpty
                 ? (account.balance ?? "-")
                 : account.windows.prefix(4).map(formatWindow).joined(separator: "  ")
-            lines.append("\(padded(providerPlan, 20)) \(padded(account.name, 30)) \(padded(account.sourceName, 16)) \(padded(account.state, 16)) \(quotas)")
+            lines.append("\(padded(providerPlan, 20)) \(padded(account.name, 30)) \(padded(account.sourceName, 16)) \(padded(account.state, 16)) \(quotas)\(account.quotaError ? "  (not updated)" : "")")
         }
         let sum = summary(for: accounts)
         let age = cacheInfo(refreshed: refreshed).ageSeconds.map { " · cache \(shortDuration($0)) old" } ?? " · no cache"
@@ -833,6 +855,7 @@ private final class PoolBarCLIController {
         } else if !payload.accountUsage.isEmpty {
             lines.append("Usage \(payload.period) · account totals only")
         } else {
+            if let provider = options.provider { return "No account usage for \(provider.displayName) in \(payload.period)." }
             return "No usage data available for \(payload.period). Connect a server or enable local usage scanning."
         }
         if !payload.accountUsage.isEmpty {
