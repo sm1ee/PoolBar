@@ -1467,6 +1467,28 @@ final class PoolBarStore: ObservableObject {
         }
     }
 
+    /// The account as its source has it now, with limits that were read for this call. The cached ones never come back from here.
+    /// codex-lb is the exception: it only has the numbers that it read last.
+    func liveQuota(for account: PoolAccount) async throws -> (account: PoolAccount, quota: AccountQuota) {
+        switch account.sourceKind {
+        case .direct:
+            guard let record = directAccounts.first(where: { $0.id == account.rawAccountID }) else { throw DirectAuthError.missingTokens }
+            let quota = try await directService.fetchQuota(for: record).quota
+            expiredDirectIDs.remove(record.id)
+            return (makeDirectPoolAccount(record), quota)
+        case .easyCLIProxyAPI:
+            return try await cpaClient(forID: account.sourceID).liveQuota(accountID: account.id)
+        case .codexLB:
+            let snapshot = try await codexLBClient(forID: account.sourceID).fetchSnapshot(period: runtimeUsagePeriod, creditsOnlyFor: account.id)
+            guard let current = snapshot.accounts.first(where: { $0.id == account.id }), let quota = snapshot.quotas[account.id] else {
+                throw SourceError.invalidResponse("The account is no longer on \(account.sourceName).")
+            }
+            return (current, quota)
+        case .sub2api, .ccSwitch, .nineRouter, .omniRoute, .liteLLM, .openCodex:
+            throw SourceError.invalidResponse("This source does not support reset credits.")
+        }
+    }
+
     func consumeQuotaReset(_ account: PoolAccount, option: QuotaResetOption, requestID: String) async throws -> String {
         guard mutatingAccounts[account.id] == nil else {
             throw SourceError.invalidResponse("Another action is already in progress.")
@@ -1474,24 +1496,40 @@ final class PoolBarStore: ObservableObject {
         mutatingAccounts[account.id] = .resetCredit
         defer { mutatingAccounts.removeValue(forKey: account.id) }
 
-        let result: String
-        switch account.sourceKind {
-        case .direct:
-            guard let rec = directAccounts.first(where: { $0.id == account.rawAccountID }) else {
-                throw DirectAuthError.missingTokens
-            }
-            result = try await directService.consumeResetCredit(for: rec, option: option, requestID: requestID)
-        case .easyCLIProxyAPI:
-            let client = try cpaClient(forID: account.sourceID)
-            result = try await client.consumeQuotaReset(for: account, option: option, requestID: requestID)
-        case .codexLB:
-            let client = try codexLBClient(forID: account.sourceID)
-            result = try await client.consumeResetCredit(account, redeemRequestID: requestID)
-        case .sub2api, .ccSwitch, .nineRouter, .omniRoute, .liteLLM, .openCodex:
-            throw SourceError.invalidResponse("This source does not support reset credits.")
+        do {
+            let result = try await sendQuotaReset(account, option: option, requestID: requestID)
+            await refresh(forceQuotas: true)
+            return result
+        } catch let error as ResetCreditNotUsed {
+            // The credit was offered from old numbers.
+            await refresh(forceQuotas: true)
+            throw error
         }
-        await refresh(forceQuotas: true)
-        return result
+    }
+
+    /// Sends the request once and leaves the refresh to the caller. Throws `ResetCreditNotUsed` only when no credit was used for sure.
+    func sendQuotaReset(_ account: PoolAccount, option: QuotaResetOption, requestID: String) async throws -> String {
+        // With these answers a request was turned down. After 408 and 409 an earlier one can still be at work.
+        func turnedDown(_ status: Int) -> Bool { (400..<500).contains(status) && status != 408 && status != 409 }
+        do {
+            switch account.sourceKind {
+            case .direct:
+                guard let rec = directAccounts.first(where: { $0.id == account.rawAccountID }) else {
+                    throw DirectAuthError.missingTokens
+                }
+                return try await directService.consumeResetCredit(for: rec, option: option, requestID: requestID)
+            case .easyCLIProxyAPI:
+                let client = try cpaClient(forID: account.sourceID)
+                return try await client.consumeQuotaReset(for: account, option: option, requestID: requestID)
+            case .codexLB:
+                let client = try codexLBClient(forID: account.sourceID)
+                return try await client.consumeResetCredit(account, redeemRequestID: requestID)
+            case .sub2api, .ccSwitch, .nineRouter, .omniRoute, .liteLLM, .openCodex:
+                throw SourceError.invalidResponse("This source does not support reset credits.")
+            }
+        } catch DirectAuthError.http(let status, let message) where turnedDown(status), SourceError.server(let status, let message) where turnedDown(status) {
+            throw ResetCreditNotUsed(errorDescription: "This request used no credit. HTTP \(status): \(message)")
+        }
     }
 
     // MARK: - Client Cache

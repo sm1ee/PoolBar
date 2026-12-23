@@ -3396,6 +3396,9 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         do {
             let msg = try await store.consumeQuotaReset(account, option: option, requestID: requestID)
             showMessage("\(option.shortTitle) complete", "\(account.displayName)\n\(msg)")
+        } catch let error as ResetCreditNotUsed {
+            // After Retry, the first request did it.
+            showMessage("\(option.shortTitle) \(error.alreadyUsed ? "complete" : "not applied")", "\(account.displayName)\n\(error.localizedDescription)")
         } catch {
             if confirmAction(title: "\(option.shortTitle) failed", detail: "\(error.localizedDescription)\n\nRetry safely with the same request ID?", confirmTitle: "Retry") {
                 await redeemReset(account: account, option: option, requestID: requestID)

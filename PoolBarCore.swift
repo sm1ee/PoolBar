@@ -762,6 +762,8 @@ struct QuotaWindow: Equatable, Codable {
     let remaining: Double?
     let reset: Date?
     let duration: TimeInterval?
+    /// The provider gave no number, only that a limit is reached.
+    var assumed: Bool?
 
     func pace(now: Date = Date()) -> (expected: Double, text: String)? {
         guard let rawRemaining = remaining, let reset, let duration, duration > 0 else { return nil }
@@ -942,8 +944,9 @@ struct AccountQuota: Equatable, Codable {
                     let reset = quotaDate(row["reset_at"] ?? row["resetAt"])
                         ?? quotaNumber(row["reset_after_seconds"] ?? row["resetAfterSeconds"]).map { now.addingTimeInterval($0) }
                     let reached = limit["limit_reached"] as? Bool == true || limit["allowed"] as? Bool == false
-                    let left = remaining(row["used_percent"] ?? row["usedPercent"]) ?? (reached && reset != nil ? 0 : nil)
-                    rows.append(QuotaWindow(label: prefix + label, remaining: left, reset: reset, duration: duration))
+                    let left = remaining(row["used_percent"] ?? row["usedPercent"])
+                    let assumed = left == nil && reached && reset != nil
+                    rows.append(QuotaWindow(label: prefix + label, remaining: assumed ? 0 : left, reset: reset, duration: duration, assumed: assumed ? true : nil))
                 }
             }
             addLimits(json["rate_limit"] ?? json["rateLimit"])
@@ -1726,6 +1729,42 @@ func parseCodexResetOption(_ payload: [String: Any]?, now: Date = Date()) -> Quo
         expiresAt: earliest?.expiry,
         kind: .codexCredit(creditID: earliest?.id)
     )
+}
+
+/// The provider answered, and this request used no credit.
+struct ResetCreditNotUsed: LocalizedError {
+    let errorDescription: String?
+    /// An earlier request used the credit, for example the one before a retry.
+    var alreadyUsed = false
+}
+
+/// What a Codex reset request did. Codex answers HTTP 200 also when it used no credit.
+func codexResetMessage(_ json: [String: Any]?) throws -> String {
+    let code = (json?["code"] as? String)?.lowercased()
+    switch code {
+    case "reset":
+        let count = quotaInt(json?["windows_reset"] ?? json?["windowsReset"])
+        return count.map { $0 == 1 ? "Reset 1 quota window." : "Reset \($0) quota windows." } ?? "Reset credit redeemed."
+    case "already_redeemed": throw ResetCreditNotUsed(errorDescription: "This reset credit was already redeemed.", alreadyUsed: true)
+    case "nothing_to_reset": throw ResetCreditNotUsed(errorDescription: "There is nothing to reset now. This request used no credit.")
+    case "no_credit": throw ResetCreditNotUsed(errorDescription: "This account has no reset credit left.")
+    default: throw SourceError.invalidResponse("Reset returned: \(code ?? "unknown")")
+    }
+}
+
+/// A used credit cannot be returned, so `poolbar reset` needs a limit that is at least this much used.
+let resetCreditMinimumUsed = 99.0
+
+/// The limit that decides whether `poolbar reset` may use a credit: the longest one that the credit clears.
+/// A shorter limit comes back soon by itself.
+func resetCreditLimit(for option: QuotaResetOption, in windows: [QuotaWindow]) -> QuotaWindow? {
+    let label: String?
+    switch option.kind {
+    case .claudeGrant(_, _, let clears, _):
+        label = [("seven_day", "Weekly"), ("seven_day_overage_included", "Fable / Mythos"), ("five_hour", "5h")].first { clears.contains($0.0) }?.1
+    case .codexCredit, .codexLBCredit: label = "Weekly"
+    }
+    return windows.first { $0.label == label }
 }
 
 /// The monthly amount that only some plans have. With `?format=credits` it answers with the current credit period instead.

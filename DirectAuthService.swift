@@ -2428,11 +2428,11 @@ final class DirectProviderService: @unchecked Sendable {
             let result = (json?["result"] as? String ?? "").lowercased()
             switch result {
             case "reset": return "\(option.shortTitle) applied (\(option.detailText))."
-            case "already_used": return "This reset grant was already redeemed."
+            case "already_used": throw ResetCreditNotUsed(errorDescription: "This reset grant was already redeemed.", alreadyUsed: true)
             default: throw DirectAuthError.invalidResponse("Reset returned: \(result.isEmpty ? "unknown" : result)")
             }
 
-        case .codexCredit(let cachedCreditID):
+        case .codexCredit(let creditID):
             var headers = [
                 "Authorization": "Bearer \(tokens.accessToken)",
                 "Accept": "application/json",
@@ -2444,11 +2444,6 @@ final class DirectProviderService: @unchecked Sendable {
             if let accountID = stableAccountID(record) {
                 headers["ChatGPT-Account-Id"] = accountID
             }
-            var creditID = cachedCreditID
-            if let latest = try? await getJSON("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", headers: headers),
-               let parsed = parseCodexResetOption(latest), case .codexCredit(let freshID) = parsed.kind, freshID != nil {
-                creditID = freshID
-            }
             var payload: [String: Any] = ["redeem_request_id": requestID]
             if let creditID, !creditID.isEmpty { payload["credit_id"] = creditID }
             let body = try JSONSerialization.data(withJSONObject: payload)
@@ -2456,10 +2451,7 @@ final class DirectProviderService: @unchecked Sendable {
             guard (200..<300).contains(status) else {
                 throw DirectAuthError.http(status, "Codex reset credit failed")
             }
-            if let n = (json?["windows_reset"] ?? json?["windowsReset"]) as? Int {
-                return n == 1 ? "Reset 1 quota window." : "Reset \(n) quota windows."
-            }
-            return "Codex reset credit redeemed."
+            return try codexResetMessage(json)
 
         case .codexLBCredit:
             throw DirectAuthError.invalidResponse("Unsupported reset kind for direct account.")

@@ -273,16 +273,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         startModelCountRefreshIfNeeded(revision: managementRevision)
         async let coreTask = try? rpcObject("get_core_status")
 
-        let credResp = try await credTask
-        let files = (credResp["files"] as? [[String: Any]] ?? []).filter { file in
-            let name = (file["name"] as? String ?? "").lowercased()
-            let source = (file["source"] as? String ?? "").lowercased()
-            let kinds = ["account_type", "auth_kind", "authKind"].compactMap { file[$0] as? String }
-            return name.hasSuffix(".json") && (source.isEmpty || source == "file")
-                && file["runtime_only"] as? Bool != true && file["runtimeOnly"] as? Bool != true
-                && !kinds.contains { $0.lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "") == "apikey" }
-        }
-
+        let files = Self.accountFiles(in: try await credTask)
         let accounts: [PoolAccount] = files.enumerated().map { idx, file in
             parseAccount(from: file, position: idx)
         }
@@ -411,6 +402,32 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         )
     }
 
+    private static func accountFiles(in credentials: [String: Any]) -> [[String: Any]] {
+        (credentials["files"] as? [[String: Any]] ?? []).filter { file in
+            let name = (file["name"] as? String ?? "").lowercased()
+            let source = (file["source"] as? String ?? "").lowercased()
+            let kinds = ["account_type", "auth_kind", "authKind"].compactMap { file[$0] as? String }
+            return name.hasSuffix(".json") && (source.isEmpty || source == "file")
+                && file["runtime_only"] as? Bool != true && file["runtimeOnly"] as? Bool != true
+                && !kinds.contains { $0.lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "") == "apikey" }
+        }
+    }
+
+    /// One account as the server has it now, with its limits read from the provider for this call.
+    func liveQuota(accountID: String) async throws -> (account: PoolAccount, quota: AccountQuota) {
+        _ = try await ensureAuthenticated(waitForLogin: true)
+        let target = try await connection(forceRefresh: true)
+        let revision = target.remote ? target.revision : nil
+        let files = Self.accountFiles(in: try await management("/credentials", revision: revision))
+        guard let account = files.enumerated().lazy.map({ self.parseAccount(from: $1, position: $0) }).first(where: { $0.id == accountID }) else {
+            throw SourceError.invalidResponse("The account is no longer on \(config.name).")
+        }
+        guard let quota = try await fetchQuota(for: account, revision: revision) else {
+            throw SourceError.invalidResponse("\(config.name) got no limits for this account.")
+        }
+        return (account, quota)
+    }
+
     /// Called when a background statistics fetch lands for a key that had no cached numbers yet
     /// (first load or a new usage period), so the owner can redraw without waiting for its timer.
     func setUsageStatsUpdatedHandler(_ handler: @escaping @Sendable () -> Void) {
@@ -477,6 +494,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         }
     }
 
+    /// Nil when PoolBar cannot ask for the limits of this account.
     func fetchQuota(for account: PoolAccount, revision: Int? = nil) async throws -> AccountQuota? {
         guard !account.disabled, let index = account.authIndex else { return nil }
         let rev: Int?
@@ -631,11 +649,11 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             let result = (json?["result"] as? String ?? "").lowercased()
             switch result {
             case "reset": summary = "\(option.shortTitle) applied (\(option.detailText))."
-            case "already_used": summary = "This reset grant was already redeemed."
+            case "already_used": throw ResetCreditNotUsed(errorDescription: "This reset grant was already redeemed.", alreadyUsed: true)
             default: throw SourceError.invalidResponse("Reset returned: \(result.isEmpty ? "unknown" : result)")
             }
 
-        case .codexCredit(let cachedCreditID):
+        case .codexCredit(let creditID):
             var headers = [
                 "Authorization": "Bearer $TOKEN$",
                 "Accept": "application/json",
@@ -646,11 +664,6 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             ]
             if let accountID = account.accountID, !accountID.isEmpty {
                 headers["ChatGPT-Account-Id"] = accountID
-            }
-            var creditID = cachedCreditID
-            if let latest = try? await apiCallGET(index: index, url: "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", header: headers, revision: rev),
-               let parsed = parseCodexResetOption(latest), case .codexCredit(let freshID) = parsed.kind, freshID != nil {
-                creditID = freshID
             }
             var payload: [String: Any] = ["redeem_request_id": requestID]
             if let creditID, !creditID.isEmpty { payload["credit_id"] = creditID }
@@ -664,11 +677,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
                 timeoutMs: 25_000
             )
             guard (200..<300).contains(code) else { throw SourceError.server(code, "Codex reset credit failed") }
-            if let n = (json?["windows_reset"] ?? json?["windowsReset"]) as? Int {
-                summary = n == 1 ? "Reset 1 quota window." : "Reset \(n) quota windows."
-            } else {
-                summary = "Codex reset credit redeemed."
-            }
+            summary = try codexResetMessage(json)
 
         case .codexLBCredit:
             throw SourceError.invalidResponse("Unsupported reset kind.")
@@ -1017,7 +1026,7 @@ final class CodexLBClient: @unchecked Sendable {
         self.baseURL = url
         let cfg = sessionConfiguration
         cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 30
+        cfg.timeoutIntervalForResource = 90
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieAcceptPolicy = .always
@@ -1120,7 +1129,8 @@ final class CodexLBClient: @unchecked Sendable {
         return (max(0, count), expiry)
     }
 
-    func fetchSnapshot(period: UsagePeriod) async throws -> ServerSourceSnapshot {
+    /// `creditsOnlyFor` limits the extra requests for reset credits to one account.
+    func fetchSnapshot(period: UsagePeriod, creditsOnlyFor accountID: String? = nil) async throws -> ServerSourceSnapshot {
         let overview = try await authorizedJSON(path: "/api/dashboard/overview?timeframe=\(period.codexLBTimeframe)", method: "GET")
         let canWrite = lock.withLock { isAdmin }
         let rawAccounts = overview["accounts"] as? [[String: Any]] ?? []
@@ -1234,7 +1244,7 @@ final class CodexLBClient: @unchecked Sendable {
         let now = Date()
         var probeCandidates: [PoolAccount] = []
         for acct in accounts {
-            guard !acct.disabled && !acct.requiresLogin else { continue }
+            guard !acct.disabled && !acct.requiresLogin, accountID == nil || acct.id == accountID else { continue }
             let overviewCount = quotas[acct.id]?.resetCredits ?? 0
             let overviewExpiry = quotas[acct.id]?.creditExpiry
             // Probe when the overview has no credits (cold snapshot) or has credits but no expiry time.
@@ -1364,16 +1374,19 @@ final class CodexLBClient: @unchecked Sendable {
 
     func consumeResetCredit(_ account: PoolAccount, redeemRequestID: String) async throws -> String {
         let encoded = percentEncodeQueryComponent(account.rawAccountID)
-        let res = try await authorizedJSON(
-            path: "/api/accounts/\(encoded)/rate-limit-reset-credits/consume",
-            method: "POST",
-            body: ["redeemRequestId": redeemRequestID]
-        )
-        lock.withLock { _ = probedCredits.removeValue(forKey: account.rawAccountID) }
-        if let n = quotaInt(res["windowsReset"] ?? res["windows_reset"]) {
-            return n == 1 ? "Reset 1 quota window." : "Reset \(n) quota windows."
+        defer { lock.withLock { _ = probedCredits.removeValue(forKey: account.rawAccountID) } }
+        do {
+            // The server asks Codex several times before it answers.
+            let res = try await authorizedJSON(
+                path: "/api/accounts/\(encoded)/rate-limit-reset-credits/consume",
+                method: "POST",
+                body: ["redeemRequestId": redeemRequestID],
+                timeout: 60
+            )
+            return try codexResetMessage(res)
+        } catch SourceError.server(409, let message) where message.hasPrefix("No available reset credit") {
+            throw ResetCreditNotUsed(errorDescription: "\(config.name) has no reset credit for this account now.")
         }
-        return "Reset credit redeemed."
     }
 
     func startOAuth(account: PoolAccount, method: String = "browser") async throws -> ServerOAuthSession {
@@ -1434,21 +1447,22 @@ final class CodexLBClient: @unchecked Sendable {
         .invalidResponse((res["errorMessage"] ?? res["error"]) as? String ?? "codex-lb OAuth failed.")
     }
 
-    private func authorizedJSON(path: String, method: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+    private func authorizedJSON(path: String, method: String, body: [String: Any]? = nil, timeout: TimeInterval? = nil) async throws -> [String: Any] {
         try await ensureAuthenticated()
         do {
-            return try await requestJSON(path: path, method: method, body: body)
+            return try await requestJSON(path: path, method: method, body: body, timeout: timeout)
         } catch SourceError.loginRequired {
             try await ensureAuthenticated()
-            return try await requestJSON(path: path, method: method, body: body)
+            return try await requestJSON(path: path, method: method, body: body, timeout: timeout)
         }
     }
 
-    private func requestJSON(path: String, method: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+    private func requestJSON(path: String, method: String, body: [String: Any]? = nil, timeout: TimeInterval? = nil) async throws -> [String: Any] {
         guard let url = joinServerURL(baseURL, path) else { throw SourceError.invalidURL }
         let requestEpoch = lock.withLock { authEpoch }
         var req = URLRequest(url: url)
         req.httpMethod = method
+        if let timeout { req.timeoutInterval = timeout }
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if let body {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)

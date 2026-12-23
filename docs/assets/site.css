@@ -51,6 +51,7 @@ tr:last-child td{border-bottom:0}td:first-child{font-weight:500;white-space:nowr
 .tag{display:inline-block;font-size:12px;line-height:16px;padding:2px 8px;border-radius:4px;border:1px solid;white-space:nowrap}
 .tag.ok{color:var(--green);border-color:rgba(52,199,89,.45)}.tag.exp{color:var(--gold2);border-color:rgba(212,160,23,.55)}
 .warn{background:rgba(212,160,23,.08);border:1px solid rgba(212,160,23,.35);border-radius:12px;padding:16px 20px;font-size:14px;color:#e9d9a8;margin-top:24px}
+#agents .code{margin-bottom:24px}
 #install .code{max-width:520px;margin:16px 0}
 #install .sub{margin-bottom:0}
 #privacy .grid3{margin-top:24px}

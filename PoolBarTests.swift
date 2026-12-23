@@ -50,6 +50,12 @@ private final class OldTrafficProtocol: URLProtocol {
     /// Fields that CLIProxyAPI adds to each account, and the headers of the last direct quota request.
     nonisolated(unsafe) static var fields: [String: Any] = [:]
     nonisolated(unsafe) static var header: [String: String] = [:]
+    /// The body of every direct answer, instead of a quota.
+    nonisolated(unsafe) static var answer: String?
+    /// The accounts of all direct requests.
+    nonisolated(unsafe) static var asked: Set<String> = []
+    /// The time of the last proxied request.
+    nonisolated(unsafe) static var observedAt = Date().addingTimeInterval(-7200)
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -66,7 +72,7 @@ private final class OldTrafficProtocol: URLProtocol {
         case ("get_cpa_connection", _): data = ["revision": 1]
         case ("management_request", "/credentials"):
             data = ["files": Self.indexes.map { ["name": "\($0).json", "auth_index": $0, "provider": Self.provider, "status": "active", "quota": [
-                "observed_at": ISO8601DateFormatter().string(from: Date().addingTimeInterval(-7200)),
+                "observed_at": Self.observedAt.timeIntervalSince1970,
                 "signals": ["anthropic-ratelimit-unified-5h-utilization": "0.2", "anthropic-ratelimit-unified-5h-reset": "\(reset)"],
             ]].merging(Self.fields) { $1 } }]
         case ("management_request", "/plugins/sample/quota"):
@@ -74,7 +80,8 @@ private final class OldTrafficProtocol: URLProtocol {
         case ("management_request", "/requests/api-call"):
             let index = (call?["body"] as? [String: Any])?["authIndex"] as? String
             Self.header = (call?["body"] as? [String: Any])?["header"] as? [String: String] ?? [:]
-            data = ["status_code": index == Self.limited ? 429 : 200, "body": Self.provider == "xai" ? grokBilling : #"{"five_hour":{"utilization":95,"resets_at":\#(reset)}}"#]
+            Self.asked.insert(index ?? "")
+            data = ["status_code": index == Self.limited ? 429 : 200, "body": Self.answer ?? (Self.provider == "xai" ? grokBilling : #"{"five_hour":{"utilization":95,"resets_at":\#(reset)}}"#)]
         default: data = [:]
         }
         let reply: [String: Any] = url.lastPathComponent == "status" ? ["authRequired": false] : ["ok": true, "data": data]
@@ -88,23 +95,34 @@ private final class OldTrafficProtocol: URLProtocol {
 private final class CodexLBProtocol: URLProtocol {
     nonisolated(unsafe) static var metrics = #""errorRate":0.25"#
     nonisolated(unsafe) static var role = ""
+    nonisolated(unsafe) static var accounts = "[]"
+    /// The accounts whose reset credits were asked for.
+    nonisolated(unsafe) static var probed: [String] = []
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
 
     override func startLoading() {
         let url = request.url!
+        var status = 200
         let json: String
         switch url.path {
         case "/api/dashboard-auth/session": json = #"{"authenticated":true,"passwordRequired":false\#(Self.role)}"#
-        case "/api/dashboard/overview": json = #"{"accounts":[],"summary":{"metrics":{"requests":200,"tokens":9,\#(Self.metrics)}}}"#
+        case "/api/dashboard/overview": json = #"{"accounts":\#(Self.accounts),"summary":{"metrics":{"requests":200,"tokens":9,\#(Self.metrics)}}}"#
         case "/api/oauth/start":
             json = #"{"flowId":"f","method":"device","authorizationUrl":null,"verificationUrl":"https://example.com/device","userCode":"AB-12","deviceAuthId":"d"}"#
         case "/api/oauth/complete": json = #"{"status":"pending"}"#
+        case "/api/accounts/1/rate-limit-reset-credits/consume": json = #"{"status":"ok","code":"no_credit","windowsReset":0}"#
+        case "/api/accounts/2/rate-limit-reset-credits/consume":
+            status = 409
+            json = #"{"error":{"code":"no_available_reset_credit","message":"No available reset credit"}}"#
+        case "/api/accounts/1/usage-reset-credits", "/api/accounts/2/usage-reset-credits":
+            Self.probed.append(url.pathComponents[3])
+            json = #"{"rateLimitResetCredits":{"availableCount":3}}"#
         case "/api/oauth/status", "/api/oauth/manual-callback": json = #"{"status":"error","errorMessage":"Another account"}"#
         default: fatalError("Unexpected fixture request \(url.path)")
         }
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(json.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
@@ -135,6 +153,93 @@ private final class DirectFailureProtocol: URLProtocol {
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: request.url?.host == Self.downHost ? 503 : Self.status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(Self.body.utf8))
         client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+/// A Claude and a Codex account with reset credits. Records every request that would use one.
+private final class ResetCreditProtocol: URLProtocol {
+    nonisolated(unsafe) static var used: [String: Double] = [:]
+    nonisolated(unsafe) static var limitReached = false
+    nonisolated(unsafe) static var weekEnd: Int? = 1_830_000_000
+    nonisolated(unsafe) static var code = "reset"
+    /// The HTTP status of the answer to a request for a credit, and of all other answers.
+    nonisolated(unsafe) static var consumeStatus = 200
+    nonisolated(unsafe) static var status = 200
+    nonisolated(unsafe) static var offline = false
+    /// The credits in the list of Codex. Without them the list fails.
+    nonisolated(unsafe) static var credits: [String]? = ["credit-1", "credit-2"]
+    nonisolated(unsafe) static var requests: [(id: String, credit: String?)] = []
+    nonisolated(unsafe) static var paths: Set<String> = []
+    /// The next answer about the limits is ready, but it arrives only when `held` is false again.
+    nonisolated(unsafe) static var holdsNext = false
+    nonisolated(unsafe) static var held = false
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard !Self.offline else {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        let url = request.url!
+        Self.paths.insert(url.path)
+        func window(_ label: String) -> [String: Any] {
+            var row: [String: Any] = [:]
+            row["resets_at"] = Self.weekEnd
+            row["utilization"] = Self.used[label]
+            return row
+        }
+        func codexWindow(_ label: String, _ seconds: Int) -> [String: Any] {
+            var row: [String: Any] = ["limit_window_seconds": seconds]
+            row["reset_at"] = Self.weekEnd
+            row["used_percent"] = Self.used[label]
+            return row
+        }
+        func grant(_ id: String, _ clears: [String]) -> [String: Any] {
+            ["id": id, "label": id, "resets_left": 1, "clears": clears, "usable_now": true, "use_requires_limit": false]
+        }
+        var status = Self.status
+        var json: [String: Any] = [:]
+        switch url.path {
+        case "/api/oauth/usage":
+            json = ["five_hour": window("5h"), "seven_day": window("Weekly"), "iguana_necktie": window("Fable / Mythos"),
+                    "cedar_ember": ["eligible": true, "grants": [
+                        grant("grant-full", ["five_hour", "seven_day", "seven_day_overage_included"]), grant("grant-fable", ["seven_day_overage_included"]),
+                    ]]]
+        case "/api/oauth/profile":
+            json = ["organization": ["uuid": "org-1"]]
+        case "/backend-api/wham/usage":
+            json = ["rate_limit": ["limit_reached": Self.limitReached, "primary_window": codexWindow("5h", 18_000), "secondary_window": codexWindow("Weekly", 604_800)]]
+        case "/backend-api/wham/rate-limit-reset-credits":
+            if let credits = Self.credits {
+                json = ["available_count": credits.count, "credits": credits.map { ["id": $0, "expires_at": "2027-12-01T00:00:00Z"] }]
+            } else { status = 500 }
+        case "/backend-api/wham/rate-limit-reset-credits/consume", "/api/organizations/org-1/reset_rate_limits":
+            let stream = request.httpBodyStream
+            stream?.open()
+            let body = stream.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            Self.requests.append(((body?["redeem_request_id"] ?? body?["request_id"]) as! String, (body?["credit_id"] ?? body?["grant_id"]) as? String))
+            json = url.path.hasPrefix("/api") ? ["result": Self.code] : ["code": Self.code, "windows_reset": Self.code == "reset" ? 2 : 0]
+            status = Self.consumeStatus
+        default: fatalError("Unexpected fixture request \(url.path)")
+        }
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        let data = try! JSONSerialization.data(withJSONObject: json)
+        @Sendable func send() {
+            guard !Self.held else { return DispatchQueue.global().asyncAfter(deadline: .now() + 0.02, execute: send) }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+        if Self.holdsNext && url.path == "/backend-api/wham/usage" {
+            (Self.holdsNext, Self.held) = (false, true)
+            DispatchQueue.global().async(execute: send)
+        } else {
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        }
     }
 }
 
@@ -370,6 +475,27 @@ struct PoolBarTests {
         let partiallyExpired = ultra.currentCredits(at: now.addingTimeInterval(8 * 86_400))
         assert(partiallyExpired.resetCredits == 1 && partiallyExpired.resetOptions.first?.buttonTitle == "1 fable")
         assert(partiallyExpired.creditExpiry == ultra.resetOptions.last?.expiresAt)
+
+        // From the command line, the longest limit that a credit clears decides: a used-up 5h limit comes back by itself, a used credit does not
+        let (full, fable) = (ultra.resetOptions[0], ultra.resetOptions[1])
+        assert(resetCreditLimit(for: full, in: ultra.windows) == ultra.windows[0])
+        assert(resetCreditLimit(for: fable, in: ultra.windows) == ultra.windows[1])
+        // Without the weekly limit in the answer, nothing is known about it
+        assert(resetCreditLimit(for: full, in: [ultra.windows[1]]) == nil)
+        // Codex: only the weekly limit. "5h" and "Daily" come back soon, and "Monthly" can be the spending limit of the workspace, which a credit does not clear
+        let codexRows = ["5h", "Daily", "Monthly", "Review Weekly"].map { QuotaWindow(label: $0, remaining: 0, reset: nil, duration: nil) }
+        assert(resetCreditLimit(for: codex.resetOptions[0], in: codexRows) == nil)
+        assert(resetCreditLimit(for: codex.resetOptions[0], in: codexRows + [ultra.windows[0]]) == ultra.windows[0])
+
+        // Codex answers HTTP 200 also when it used no credit
+        assert((try? codexResetMessage(["code": "reset", "windows_reset": 2])) == "Reset 2 quota windows.")
+        assert((try? codexResetMessage(["code": "reset", "windowsReset": 1])) == "Reset 1 quota window.")
+        for (code, alreadyUsed) in [("nothing_to_reset", false), ("no_credit", false), ("already_redeemed", true), ("something_new", nil), (nil, nil)] as [(String?, Bool?)] {
+            do {
+                _ = try codexResetMessage(code.map { ["code": $0, "windows_reset": 0] })
+                assertionFailure("\(code ?? "no answer") passed as a reset")
+            } catch { assert((error as? ResetCreditNotUsed)?.alreadyUsed == alreadyUsed, code ?? "no answer") }
+        }
 
         // Codex workspace monthly credit limit (spend_control) with no 5h/weekly windows
         let codexMonthly = AccountQuota(provider: "codex", json: [
@@ -1499,7 +1625,7 @@ struct PoolBarTests {
             let text = String(decoding: data, as: UTF8.self)
             let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             let pinned: [Int: String] = [
-                2: "df7c4c41297e04bfdbc4d08f3a5bb6b78fb66deade025e3ef844f40709750e2a",
+                3: "37b171e8f0cc7b8108b68d80f526f54d37b545ab5cb29ad9771f5ad349338274",
             ]
             let version = AgentSkillInstaller.skillVersion(text)
             assert(AgentSkillInstaller.isPoolBarSkill(text))
@@ -1897,6 +2023,28 @@ struct PoolBarTests {
         let codex = try await proxied.fetchSnapshot(period: .day, includeQuotas: true).accounts[0]
         assert(codex.accountID == "workspace-1" && codex.plan == "Team" && codex.state == .reauthRequired)
         assert(OldTrafficProtocol.header["ChatGPT-Account-Id"] == "workspace-1")
+        // A server passes on what Codex says about a reset credit: HTTP 200 also means "no credit used"
+        func reset(_ kind: QuotaResetKind) -> QuotaResetOption {
+            QuotaResetOption(id: "", buttonTitle: "", shortTitle: "", detailText: "", remainingCount: 1, expiresAt: nil, kind: kind)
+        }
+        func assertNotUsed(_ request: () async throws -> String) async {
+            do {
+                let message = try await request()
+                assertionFailure(message)
+            } catch { assert(error is ResetCreditNotUsed, error.localizedDescription) }
+        }
+        OldTrafficProtocol.answer = #"{"code":"nothing_to_reset","windows_reset":0}"#
+        await assertNotUsed { try await proxied.consumeQuotaReset(for: codex, option: reset(.codexCredit(creditID: "c")), requestID: "r") }
+        // Before that, `poolbar reset` reads this account alone. A rate limit of another one does not matter
+        OldTrafficProtocol.indexes = ["1", "2"]
+        OldTrafficProtocol.limited = "1"
+        OldTrafficProtocol.asked = []
+        OldTrafficProtocol.answer = #"{"rate_limit":{"secondary_window":{"used_percent":99.5,"limit_window_seconds":604800,"reset_at":1830000000}}}"#
+        let live = try await proxied.liveQuota(accountID: "cpa:fixture:2")
+        assert(live.account.authIndex == "2" && live.quota.windows.map(\.remaining) == [0.5] && OldTrafficProtocol.asked == ["2"])
+        let gone = try? await proxied.liveQuota(accountID: "cpa:fixture:3")
+        assert(gone == nil)
+        (OldTrafficProtocol.indexes, OldTrafficProtocol.limited, OldTrafficProtocol.answer) = (["1"], "", nil)
         // A quota plugin answers for a provider that PoolBar cannot ask itself
         OldTrafficProtocol.provider = "sample"
         let plugin = try await proxied.fetchSnapshot(period: .day, includeQuotas: true)
@@ -1911,6 +2059,12 @@ struct PoolBarTests {
             let total = try await lb.fetchSnapshot(period: .day).overview
             assert(total.map { [$0.successCount, $0.failureCount, $0.canceledCount] } == expected)
         }
+        // codex-lb looks for a credit before it asks Codex, and says so with HTTP 409
+        for id in ["1", "2"] { await assertNotUsed { try await lb.consumeResetCredit(cachedAccount(id, .available), redeemRequestID: "r") } }
+        CodexLBProtocol.accounts = #"[{"accountId":"1","status":"active"},{"accountId":"2","status":"active"}]"#
+        let one = try await lb.fetchSnapshot(period: .day, creditsOnlyFor: "codexlb:lb:2")
+        assert(one.quotas["codexlb:lb:2"]?.resetCredits == 3 && CodexLBProtocol.probed == ["2"])
+        CodexLBProtocol.accounts = "[]"
         // Without a dashboard password there is nothing to sign in to, and Test must not ask for one
         for (role, expected) in [("", "(admin)"), (#","role":"guest""#, "(guest)")] {
             CodexLBProtocol.role = role
@@ -1960,6 +2114,7 @@ struct PoolBarTests {
             assert(direct.sourceHealth["direct"]?.ok == !offline)
         }
         try await directAccountStateTests(service: service, home: URL(fileURLWithPath: home))
+        try await resetCommandTests(home: URL(fileURLWithPath: home))
         defaults["poolbar.directAccounts.v1"] = try encoder.encode([DirectAccountRecord]())
         UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain)
 
@@ -1973,6 +2128,207 @@ struct PoolBarTests {
         let gatewayWeek = try cli("--gateway-cache", "usage", "--days", "7")
         assert((gatewayWeek["gateway_reports"] as? [[String: Any]])?.isEmpty == true)
         print("Runtime cache and CLI tests passed")
+    }
+
+    /// `poolbar reset` uses one credit, only for a yes to what it showed, and only when the limit is at least 99 % used at this moment.
+    @MainActor
+    static func resetCommandTests(home: URL) async throws {
+        typealias Provider = ResetCreditProtocol
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Provider.self]
+        let service = DirectProviderService(sessionConfiguration: config)
+        let claude = DirectAccountRecord(provider: .claude, email: "dev@example.com")
+        let codex = DirectAccountRecord(provider: .codex, email: "Dev@example.com")
+        for record in [claude, codex] { service.saveTokens(DirectOAuthTokens(accessToken: "fixture"), for: record.id) }
+        func setAccounts(_ records: [DirectAccountRecord]) throws {
+            var defaults = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+            defaults["poolbar.directAccounts.v1"] = try JSONEncoder().encode(records)
+            UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain)
+        }
+        defer { try? setAccounts([]) }
+
+        /// The exit code, the JSON answer, and how many requests asked for a credit.
+        func reset(_ arguments: String...) async throws -> (code: Int32, json: [String: Any], requests: Int) {
+            let before = Provider.requests.count
+            let file = home.appendingPathComponent("reset-output")
+            fflush(stdout)
+            let screen = [dup(STDOUT_FILENO), dup(STDERR_FILENO)]
+            let output = open(file.path, O_CREAT | O_TRUNC | O_WRONLY, 0o600), errors = open("/dev/null", O_WRONLY)
+            dup2(output, STDOUT_FILENO)
+            dup2(errors, STDERR_FILENO)
+            let code = await PoolBarCLI.run(arguments: ["poolbar", "reset", "--json"] + arguments, store: PoolBarStore(mode: .cli, directService: service))
+            fflush(stdout)
+            dup2(screen[0], STDOUT_FILENO)
+            dup2(screen[1], STDERR_FILENO)
+            for descriptor in screen + [output, errors] { close(descriptor) }
+            let json = (try? JSONSerialization.jsonObject(with: Data(contentsOf: file))) as? [String: Any] ?? [:]
+            assert(json.isEmpty == (code == 2), "\(arguments)")
+            return (code, json, Provider.requests.count - before)
+        }
+        func assertRefused(_ answer: (code: Int32, json: [String: Any], requests: Int), _ reason: String, line: UInt = #line) {
+            let message = answer.json["message"] as? String ?? ""
+            assert(answer.code == 1 && answer.requests == 0 && answer.json["result"] as? String == "refused" && message.contains(reason), message, line: line)
+        }
+        let requestLog = home.appendingPathComponent("Library/Application Support/PoolBar/reset-requests")
+        func anHourLater() throws {
+            for file in try FileManager.default.contentsOfDirectory(at: requestLog, includingPropertiesForKeys: nil) {
+                try "\(Date().timeIntervalSince1970 - 3_601)".write(to: file, atomically: false, encoding: .utf8)
+            }
+        }
+        let codexID = "direct:\(codex.id)", claudeID = "direct:\(claude.id)"
+        try setAccounts([claude, codex])
+
+        // A full 5h limit is no reason, and 98.9 % is not 99 %
+        Provider.used = ["5h": 100, "Weekly": 98.9, "Fable / Mythos": 100]
+        assertRefused(try await reset("--account", codexID, "--credit", "quota", "--yes"), "Weekly is 98.9% used")
+        assertRefused(try await reset("--account", claudeID, "--credit", "full", "--yes"), "Weekly is 98.9% used")
+        // The menu shows a limit without a number as full when Codex says that a limit is reached. Here only a number counts
+        Provider.used = ["5h": 100]
+        Provider.limitReached = true
+        assertRefused(try await reset("--account", codexID, "--credit", "quota", "--yes"), "how much")
+        Provider.limitReached = false
+        Provider.used = ["5h": 3, "Weekly": 99, "Fable / Mythos": 40]
+        // codex-lb keeps the last numbers when it cannot ask Codex, also after the limit has reset by itself
+        let weekEnd = Provider.weekEnd
+        for (end, reason) in [(Int(Date().timeIntervalSince1970) - 60, "has reset by itself"), (nil, "when Weekly resets")] {
+            Provider.weekEnd = end
+            assertRefused(try await reset("--account", codexID, "--credit", "quota", "--yes"), reason)
+        }
+        Provider.weekEnd = weekEnd
+
+        // At 99 % it only shows what would happen, and it asks only the provider of this account
+        Provider.paths = []
+        let preview = try await reset("--account", "dev@example.com", "--provider", "codex")
+        assert(preview.code == 0 && preview.requests == 0 && preview.json["result"] as? String == "preview")
+        assert((preview.json["message"] as? String)?.contains("poolbar reset --account \(codexID) --credit quota --yes") == true)
+        assert((preview.json["reset_option"] as? [String: Any])?["remaining_count"] as? Int == 2 && (preview.json["limit"] as? [String: Any])?["label"] as? String == "Weekly")
+        assert(Provider.paths == ["/backend-api/wham/usage", "/backend-api/wham/rate-limit-reset-credits"])
+        // A yes counts only for the account and the credit that were shown
+        assertRefused(try await reset("--account", codexID, "--yes"), "--credit")
+        assertRefused(try await reset("--account", "dev@example.com", "--provider", "codex", "--credit", "quota", "--yes"), "--credit")
+        let spent = try await reset("--account", codexID, "--credit", "quota", "--yes")
+        assert(spent.code == 0 && spent.requests == 1 && spent.json["result"] as? String == "used")
+        assert(spent.json["message"] as? String == "Reset 2 quota windows." && (spent.json["account"] as? [String: Any])?["id"] as? String == codexID)
+        assert(Provider.requests.last?.credit == "credit-1" && Provider.requests.last.flatMap { UUID(uuidString: $0.id) } != nil)
+        // The numbers from before the request must not look like the result
+        assert(spent.json["reset_option"] == nil && spent.json["limit"] == nil)
+        // The provider can show old numbers for a while, so the same account waits an hour
+        assertRefused(try await reset("--account", codexID, "--credit", "quota", "--yes"), "once an hour")
+        assertRefused(try await reset("--account", codexID), "once an hour")
+
+        // The same address at two providers, and two kinds of credit: never pick one
+        assertRefused(try await reset("--account", "dev@example.com"), claudeID)
+        assertRefused(try await reset("--account", claudeID), "full, fable")
+        assertRefused(try await reset("--account", claudeID, "--credit", "weekly", "--yes"), "full, fable")
+        assertRefused(try await reset("--account", claudeID, "--credit", "fable", "--yes"), "Fable / Mythos is 40% used")
+        assertRefused(try await reset("--account", "nobody@example.com"), "nobody@example.com")
+        let full = try await reset("--account", claudeID, "--credit", "full", "--yes")
+        assert(full.code == 0 && full.requests == 1 && full.json["result"] as? String == "used" && Provider.requests.last?.credit == "grant-full")
+
+        // A refusal by the provider uses no credit. After any other answer nobody knows, and a second request could use a second credit
+        for (code, status, result) in [("nothing_to_reset", 200, "not_used"), ("already_redeemed", 200, "not_used"), ("reset", 429, "not_used"),
+                                       ("something_new", 200, "unknown"), ("reset", 500, "unknown")] {
+            try anHourLater()
+            (Provider.code, Provider.consumeStatus) = (code, status)
+            let answer = try await reset("--account", codexID, "--credit", "quota", "--yes")
+            assert(answer.code == 1 && answer.requests == 1 && answer.json["result"] as? String == result, "\(code) \(status)")
+            let next = try await reset("--account", codexID)
+            assert(next.code == (result == "not_used" ? 0 : 1), "\(code) \(status)")
+        }
+        (Provider.code, Provider.consumeStatus) = ("reset", 200)
+        try anHourLater()
+
+        // Another run waits for its answer right now, or the time of the request cannot be written down
+        let log = requestLog.appendingPathComponent(shortSHA256Hex(codexID, length: 32))
+        let busy = open(log.path, O_RDWR | O_EXLOCK)
+        assertRefused(try await reset("--account", codexID, "--credit", "quota", "--yes"), "Another")
+        close(busy)
+        try FileManager.default.removeItem(at: log)
+        try FileManager.default.createDirectory(at: log, withIntermediateDirectories: false)
+        assertRefused(try await reset("--account", codexID, "--credit", "quota", "--yes"), "write")
+        try FileManager.default.removeItem(at: log)
+
+        // Without an answer from the provider, the numbers in the cache do not count
+        Provider.credits = nil
+        assertRefused(try await reset("--account", codexID, "--credit", "quota", "--yes"), "nothing about reset credits")
+        Provider.credits = []
+        assertRefused(try await reset("--account", codexID, "--credit", "quota", "--yes"), "no reset credit")
+        Provider.credits = ["credit-1", "credit-2"]
+        Provider.status = 401
+        assertRefused(try await reset("--account", codexID, "--credit", "quota", "--yes"), "HTTP 401")
+        Provider.status = 200
+        Provider.offline = true
+        assertRefused(try await reset("--account", codexID, "--credit", "quota", "--yes"), "could not read")
+        Provider.offline = false
+
+        // The menu hides an account that a server has too. By name, that is still not one account
+        var defaults = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        let servers = defaults["poolbar.serverSources.v1"]
+        let server = PoolServerSourceConfig(id: "lb", kind: .codexLB, name: "Team LB", baseURL: "http://127.0.0.1:9")
+        defaults["poolbar.serverSources.v1"] = try JSONEncoder().encode([server])
+        UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain)
+        let shared = PoolAccount(
+            id: "codexlb:lb:1", sourceID: server.id, sourceKind: .codexLB, sourceName: server.name, rawAccountID: "1", authIndex: nil, accountID: nil,
+            providerKind: .codex, displayName: "dev@example.com", detailSubtitle: "", note: nil, disabled: false, requiresLogin: false, inCooldown: false,
+            cooldownCount: 0, state: .available, plan: nil, priority: nil, routingPolicy: nil, securityWorkAuthorized: false, limitWarmupEnabled: nil,
+            quotaPlugin: nil, runtimeRequests: nil, capabilities: PoolAccountCapabilities()
+        )
+        let health = SourceHealth(sourceID: server.id, name: server.name, kind: server.kind, ok: true, summary: "", error: nil)
+        let cache = PoolBarRuntimeCache(
+            fetchedAt: Date(), usagePeriodRaw: UsagePeriod.day.rawValue, accounts: [shared], quotas: [:], quotaErrors: [], accountUsage: [:],
+            overview: nil, overviewIsLocalCLI: false, sourceHealth: [server.id: health], providerIncidents: [:]
+        )
+        let cacheFile = home.appendingPathComponent("Library/Application Support/PoolBar/runtime-cache.json")
+        let cacheData = try JSONEncoder().encode(cache)
+        assert(writeUserOnlyAtomically(cacheData, to: cacheFile))
+        assert(PoolBarStore(mode: .cli, directService: service).visibleAccounts.map(\.id).sorted() == ["codexlb:lb:1", claudeID])
+        assertRefused(try await reset("--account", "dev@example.com", "--provider", "codex"), codexID)
+        // A server that does not answer refuses too
+        assertRefused(try await reset("--account", shared.id, "--credit", "quota", "--yes"), "could not read")
+        defaults["poolbar.serverSources.v1"] = servers
+        UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain)
+
+        var paused = codex
+        paused.disabled = true
+        try setAccounts([claude, paused])
+        assertRefused(try await reset("--account", codexID, "--credit", "quota", "--yes"), "paused")
+        try setAccounts([claude, codex])
+
+        for arguments in [["--yes"], ["--account", codexID, "--cached"], ["--account", codexID, "--yes", "status"]] {
+            let before = Provider.requests.count
+            let screen = dup(STDERR_FILENO), errors = open("/dev/null", O_WRONLY)
+            dup2(errors, STDERR_FILENO)
+            let code = await PoolBarCLI.run(arguments: ["poolbar", "reset"] + arguments, store: PoolBarStore(mode: .cli, directService: service))
+            dup2(screen, STDERR_FILENO)
+            close(screen)
+            close(errors)
+            assert(code == 2 && Provider.requests.count == before, "\(arguments)")
+        }
+
+        // In the app, Retry asks for the same credit again, also when it is no longer in the list. Another one would be a second credit
+        let store = PoolBarStore(mode: .cli, directService: service)
+        await store.refresh(forceQuotas: true)
+        let account = store.accounts.first { $0.id == codexID }!, option = store.quotas[codexID]!.resetOptions[0]
+        Provider.consumeStatus = 500
+        _ = try? await store.consumeQuotaReset(account, option: option, requestID: "same")
+        (Provider.code, Provider.consumeStatus, Provider.credits) = ("already_redeemed", 200, ["credit-2"])
+        do {
+            let message = try await store.consumeQuotaReset(account, option: option, requestID: "same")
+            assertionFailure(message)
+        } catch { assert((error as? ResetCreditNotUsed)?.alreadyUsed == true) }
+        assert(Provider.requests.suffix(2).allSatisfy { $0.id == "same" && $0.credit == "credit-1" })
+        // The menu offered this credit from old numbers, so they are read again
+        assert(store.quotas[codexID]?.resetCredits == 1)
+        // The button stays off until the new numbers are there. The old ones still offer the used credit
+        (Provider.code, Provider.holdsNext) = ("reset", true)
+        let next = store.quotas[codexID]!.resetOptions[0]
+        let use = Task { try await store.consumeQuotaReset(account, option: next, requestID: "next") }
+        while Provider.holdsNext { try await Task.sleep(for: .milliseconds(5)) }
+        assert(Provider.requests.last?.id == "next" && store.mutatingAccounts[codexID] == .resetCredit)
+        Provider.held = false
+        _ = try await use.value
+        assert(store.mutatingAccounts[codexID] == nil)
+        print("Reset command tests passed")
     }
 
     @MainActor

@@ -78,7 +78,7 @@ These experimental sources were tested with fixtures. Aggregate activity does no
 
 ## CLI & Agent JSON Output
 
-The same `PoolBar` binary includes a read-only CLI designed for terminals and AI agents. It shares the app's account model, quota cache, and cross-process OAuth refresh locking, so agents can make routing decisions without duplicating credentials or rotating refresh tokens behind another client's back.
+The same `PoolBar` binary includes a CLI designed for terminals and AI agents. Every command is read-only except `poolbar reset`. It shares the app's account model, quota cache, and cross-process OAuth refresh locking, so agents can make routing decisions without duplicating credentials or rotating refresh tokens behind another client's back.
 
 Homebrew installs put `poolbar` on your PATH automatically. For a DMG install, use **Settings → Agents → Install Command**, or link it yourself:
 
@@ -96,6 +96,7 @@ poolbar usage --days 7 --json
 poolbar health --json
 poolbar refresh
 poolbar watch --interval 30
+poolbar reset --account dev@example.com
 ```
 
 | Command | Purpose |
@@ -106,12 +107,35 @@ poolbar watch --interval 30
 | `poolbar health` | Direct/server connectivity plus provider incident state |
 | `poolbar refresh` | Force a quota refresh and update the shared runtime cache |
 | `poolbar watch` | Continuous terminal monitor; JSON mode emits newline-delimited JSON |
+| `poolbar reset` | Use one reset credit of an account; only with `--yes`, and only when its limit is at least 99% used |
 
-JSON output includes `cache.fetched_at`, `cache.age_seconds`, and `cache.stale` so agents can decide whether the data is fresh enough. Use `--refresh` for live data or `--cached` to guarantee a no-network read. The CLI never prints OAuth tokens, API keys, passwords, cookies, or other credential material. It is read-only for account and routing state; a live refresh may update the shared cache and, when required by the provider, rotate PoolBar's own OAuth tokens under the same cross-process lock used by the GUI.
+JSON output includes `cache.fetched_at`, `cache.age_seconds`, and `cache.stale` so agents can decide whether the data is fresh enough. Use `--refresh` for live data or `--cached` to guarantee a no-network read. The CLI never prints OAuth tokens, API keys, passwords, cookies, or other credential material. Apart from `poolbar reset`, it is read-only for account and routing state; a live refresh may update the shared cache and, when required by the provider, rotate PoolBar's own OAuth tokens under the same cross-process lock used by the GUI.
+
+### Reset credits
+
+A used reset credit cannot be returned, and AI agents have used them up without being asked. `poolbar reset` is therefore strict:
+
+- Without `--yes` it uses nothing. It shows the account, the credit, how much of each limit is used, when the limits reset by themselves, and the full command that would use the credit.
+- `--yes` works only with the account `id` and `--credit`, so a yes always belongs to the account and the credit that you saw.
+- It reads the limits of the account again each time, and refuses when it cannot. Cached numbers never decide. codex-lb is an exception: it answers with the numbers that it read last and does not say how old they are.
+- It refuses while the longest limit that the credit clears is less than 99% used. A full 5h limit is not enough for a credit that also clears the weekly limit. No option turns this check off.
+- It asks for a credit of the same account only once an hour, so a repeated command cannot use a second one.
+
+```bash
+poolbar reset --account dev@example.com
+```
+
+`--account` takes an `id` or a name from `poolbar status --json`; `--provider` helps when two providers share the name. `--credit` (`full`, `weekly`, `fable`, `5h`, `quota`) picks one when an account has several kinds. The answer ends with the command to run if you want to use the credit. The exit code is 0 for a preview or a used credit, 1 for a refusal or a failure, and 2 for wrong arguments. The reset buttons in the app do not have these checks; they ask you before they use a credit.
+
+The skill below tells agents to ask you first, but that is an instruction, not a lock. To make Claude Code itself ask you before every `poolbar reset`, also in auto mode, add this rule to `~/.claude/settings.json`. It covers the usual ways to run the command, not a script that hides it.
+
+```json
+{ "permissions": { "ask": ["Bash(*poolbar reset *)"] } }
+```
 
 ### Agent Skill
 
-PoolBar ships an [Agent Skill](skills/poolbar/SKILL.md) that teaches coding agents to check quotas with `poolbar status --json` before long or expensive runs, pick the account with the most headroom, and warn about reset credits that are about to expire.
+PoolBar ships an [Agent Skill](skills/poolbar/SKILL.md) that teaches coding agents to check quotas with `poolbar status --json` before long or expensive runs, pick the account with the most headroom, and warn about reset credits that are about to expire. It tells agents to use a reset credit only after your explicit yes, one yes per credit.
 
 The skill goes to the universal `~/.agents/skills/poolbar`, which Codex, Cursor, OpenCode, Gemini CLI, GitHub Copilot, Amp, Cline, Warp, Pi, Factory Droid, Kilo Code, Kimi Code CLI, Zed, and OMP read directly. Agents with their own skills folder (Claude Code, Hermes, Devin, Goose, Qwen Code, Kiro, ZCode) get a symlink to it. The folders are the same ones `npx skills add -g` uses, so the app, the `poolbar` command, and `npx skills` can each manage an install made by another. Nothing is installed until you install it yourself, and a different skill that happens to be named `poolbar` is never overwritten.
 

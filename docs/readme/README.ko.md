@@ -78,7 +78,7 @@ PoolBar는 단독 Direct 계정과 풀링된 서버 백엔드를 하나의 네�
 
 ## CLI 및 에이전트 JSON 출력
 
-`PoolBar` 앱 바이너리에는 터미널과 AI 에이전트를 위한 읽기 전용 CLI가 함께 들어 있습니다. GUI와 같은 계정 모델, 쿼터 캐시, 프로세스 간 OAuth 갱신 잠금을 공유하므로 에이전트가 인증 정보를 복제하거나 refresh token 충돌을 일으키지 않고 라우팅 판단에 필요한 상태를 조회할 수 있습니다.
+`PoolBar` 앱 바이너리에는 터미널과 AI 에이전트를 위한 CLI가 함께 들어 있습니다. `poolbar reset`을 뺀 모든 명령은 읽기 전용입니다. GUI와 같은 계정 모델, 쿼터 캐시, 프로세스 간 OAuth 갱신 잠금을 공유하므로 에이전트가 인증 정보를 복제하거나 refresh token 충돌을 일으키지 않고 라우팅 판단에 필요한 상태를 조회할 수 있습니다.
 
 Homebrew로 설치하면 `poolbar` 명령이 PATH에 자동으로 잡힙니다. DMG로 설치했다면 **설정 → Agents → Install Command**를 누르거나 직접 링크하면 됩니다.
 
@@ -96,6 +96,7 @@ poolbar usage --days 7 --json
 poolbar health --json
 poolbar refresh
 poolbar watch --interval 30
+poolbar reset --account dev@example.com
 ```
 
 | 명령어 | 용도 |
@@ -106,13 +107,36 @@ poolbar watch --interval 30
 | `poolbar health` | Direct·서버 연결 상태와 프로바이더 장애 상태 조회 |
 | `poolbar refresh` | 쿼터를 강제 갱신하고 공유 런타임 캐시 업데이트 |
 | `poolbar watch` | 연속 터미널 모니터, JSON 모드에서는 newline-delimited JSON 출력 |
+| `poolbar reset` | 계정의 리셋 크레딧 1개 사용. `--yes`를 붙이고 한도를 99% 이상 썼을 때만 동작 |
 
-JSON 출력에는 `cache.fetched_at`, `cache.age_seconds`, `cache.stale`이 포함되므로 에이전트가 데이터 신선도를 스스로 판단할 수 있습니다. 최신 데이터가 필요하면 `--refresh`, 네트워크 요청을 완전히 막으려면 `--cached`를 사용하세요. CLI는 OAuth 토큰, API 키, 비밀번호, 쿠키 등 인증 정보를 절대 출력하지 않습니다. 계정 상태와 라우팅 제어는 읽기 전용이며, 라이브 새로고침은 공유 캐시를 갱신하고 필요한 경우 GUI와 같은 프로세스 간 잠금 아래에서 PoolBar 소유 OAuth 토큰만 회전할 수 있습니다.
+JSON 출력에는 `cache.fetched_at`, `cache.age_seconds`, `cache.stale`이 포함되므로 에이전트가 데이터 신선도를 스스로 판단할 수 있습니다. 최신 데이터가 필요하면 `--refresh`, 네트워크 요청을 완전히 막으려면 `--cached`를 사용하세요. CLI는 OAuth 토큰, API 키, 비밀번호, 쿠키 등 인증 정보를 절대 출력하지 않습니다. `poolbar reset`을 빼면 계정 상태와 라우팅은 읽기 전용이며, 라이브 새로고침은 공유 캐시를 갱신하고 필요한 경우 GUI와 같은 프로세스 간 잠금 아래에서 PoolBar 소유 OAuth 토큰만 회전할 수 있습니다.
 
+
+### 리셋 크레딧
+
+사용한 리셋 크레딧은 되돌릴 수 없고, AI 에이전트가 묻지 않고 써 버린 사례도 있습니다. 그래서 `poolbar reset`은 엄격하게 동작합니다.
+
+- `--yes`가 없으면 아무것도 쓰지 않습니다. 계정, 크레딧, 한도별 사용률, 한도가 저절로 리셋되는 시각, 그리고 크레딧을 쓸 때 실행할 전체 명령을 보여 줍니다.
+- `--yes`는 계정 `id`와 `--credit`을 함께 넣어야 동작합니다. 그래서 허락은 항상 화면에서 본 계정과 크레딧에만 적용됩니다.
+- 실행할 때마다 그 계정의 한도를 다시 읽고, 읽지 못하면 거부합니다. 캐시에 있는 값으로는 판단하지 않습니다. codex-lb는 예외입니다. 서버가 마지막으로 읽은 값을 돌려주고, 그 값이 언제 것인지는 알려 주지 않습니다.
+- 크레딧이 초기화하는 한도 중 가장 긴 한도를 99% 이상 쓰지 않았으면 거부합니다. 주간 한도까지 초기화하는 크레딧은 5시간 한도만 다 썼다고 사용할 수 없습니다. 이 검사를 끄는 옵션은 없습니다.
+- 같은 계정에는 한 시간에 한 번만 크레딧을 요청합니다. 그래서 명령을 다시 실행해도 두 번째 크레딧을 쓰지 않습니다.
+
+```bash
+poolbar reset --account dev@example.com
+```
+
+`--account`에는 `poolbar status --json`에 나오는 `id`나 이름을 넣습니다. 두 프로바이더에 같은 이름이 있으면 `--provider`를 함께 씁니다. 계정에 크레딧 종류가 여러 개면 `--credit`(`full`, `weekly`, `fable`, `5h`, `quota`)으로 고릅니다. 크레딧을 쓰려면 마지막 줄에 나오는 명령을 실행하세요. 종료 코드는 미리보기와 사용 완료가 0, 거부와 실패가 1, 잘못된 인자가 2입니다. 앱의 리셋 버튼에는 이 검사가 없고, 대신 크레딧을 쓰기 전에 확인 창이 나옵니다.
+
+아래 스킬은 에이전트에게 먼저 물어보라고 지시하지만, 지시일 뿐 잠금장치는 아닙니다. Claude Code가 `poolbar reset`을 실행하기 전에 자동 모드에서도 매번 묻게 하려면 `~/.claude/settings.json`에 이 규칙을 넣으세요. 일반적인 실행 방법은 모두 걸리지만, 명령을 스크립트 안에 숨기면 걸리지 않습니다.
+
+```json
+{ "permissions": { "ask": ["Bash(*poolbar reset *)"] } }
+```
 
 ### 에이전트 스킬
 
-PoolBar에는 [에이전트 스킬](../../skills/poolbar/SKILL.md)이 함께 들어 있습니다. 코딩 에이전트가 길거나 비싼 작업 전에 `poolbar status --json`으로 쿼터를 확인하고, 여유가 가장 많은 계정을 고르고, 곧 만료되는 리셋 크레딧을 알려주도록 가르칩니다.
+PoolBar에는 [에이전트 스킬](../../skills/poolbar/SKILL.md)이 함께 들어 있습니다. 코딩 에이전트가 길거나 비싼 작업 전에 `poolbar status --json`으로 쿼터를 확인하고, 여유가 가장 많은 계정을 고르고, 곧 만료되는 리셋 크레딧을 알려주도록 가르칩니다. 리셋 크레딧은 사용자가 분명히 허락한 뒤에만, 허락 한 번에 하나씩 쓰게 합니다.
 
 스킬은 유니버설 경로 `~/.agents/skills/poolbar`에 설치되고, Codex, Cursor, OpenCode, Gemini CLI, GitHub Copilot, Amp, Cline, Warp, Pi, Factory Droid, Kilo Code, Kimi Code CLI, Zed, OMP가 여기서 바로 읽습니다. 자체 스킬 폴더를 쓰는 에이전트(Claude Code, Hermes, Devin, Goose, Qwen Code, Kiro, ZCode)에는 심볼릭 링크로 연결됩니다. 폴더 위치가 `npx skills add -g`와 같아서 앱, `poolbar` 명령, `npx skills` 중 어느 쪽으로 설치해도 다른 쪽에서 관리할 수 있습니다. 직접 설치하기 전에는 아무것도 설치되지 않고, 이름이 `poolbar`인 다른 스킬이 이미 있으면 덮어쓰지 않습니다.
 

@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-// MARK: - Command Line Interface (read-only quota/account access for users and agents)
+// MARK: - Command Line Interface (quota/account access for users and agents; only `reset` changes something)
 
 private enum PoolBarCLICommand: String, CaseIterable {
     case status
@@ -10,6 +10,7 @@ private enum PoolBarCLICommand: String, CaseIterable {
     case refresh
     case health
     case watch
+    case reset
     case skill
     case help
     case version
@@ -31,6 +32,9 @@ private struct PoolBarCLIOptions {
     var cached = false
     var days = 7
     var interval: TimeInterval = 30
+    var account: String?
+    var credit: String?
+    var yes = false
     var skillAction: PoolBarSkillAction = .list
     var skillAgents: [String] = []
     var skillAllAgents = false
@@ -49,10 +53,11 @@ private struct PoolBarCLIOptions {
 
 private enum PoolBarCLIError: LocalizedError {
     case invalidArguments(String)
+    case refused(String)
 
     var errorDescription: String? {
         switch self {
-        case .invalidArguments(let message): return message
+        case .invalidArguments(let message), .refused(let message): return message
         }
     }
 }
@@ -71,12 +76,29 @@ private struct CLIQuotaWindow: Codable {
     let resetAt: Date?
     let durationSeconds: TimeInterval?
     let paceText: String?
+
+    init(_ window: QuotaWindow, now: Date = Date()) {
+        label = window.label
+        remainingPercent = window.remaining
+        resetAt = window.reset
+        durationSeconds = window.duration
+        paceText = window.pace(now: now)?.text
+    }
 }
 
 private struct CLIResetOption: Codable {
+    /// The name that `reset --credit` takes.
+    let credit: String
     let buttonTitle: String
     let remainingCount: Int
     let expiresAt: Date?
+
+    init(_ option: QuotaResetOption) {
+        credit = option.shortTitle.replacingOccurrences(of: "Reset ", with: "").lowercased()
+        buttonTitle = option.buttonTitle
+        remainingCount = option.remainingCount
+        expiresAt = option.expiresAt
+    }
 }
 
 private struct CLIAccountUsage: Codable {
@@ -131,6 +153,80 @@ private struct CLIStatusPayload: Codable {
     let cache: CLICacheInfo
     let summary: CLISummary
     let accounts: [CLIAccount]
+}
+
+private enum CLIResetResult: String, Codable {
+    case preview
+    case used
+    /// The provider answered that this request used no credit.
+    case notUsed = "not_used"
+    /// No request was sent.
+    case refused
+    /// The request was sent, and nobody knows what it did.
+    case unknown
+}
+
+private struct CLIResetAccount: Codable {
+    let id: String
+    let name: String
+    let provider: String
+    let sourceName: String
+}
+
+private struct CLIResetPayload: Codable {
+    let schemaVersion: Int
+    let generatedAt: Date
+    let result: CLIResetResult
+    let message: String
+    let account: CLIResetAccount?
+    /// The credit, and the limit that decides whether it may be used. After a request these numbers are old, so they are left out.
+    let resetOption: CLIResetOption?
+    let limit: CLIQuotaWindow?
+}
+
+/// `poolbar reset` asks for a credit of one account at most once an hour. A provider can show old numbers for a while, and an
+/// answer can get lost, so a repeated command could use a second credit. The file holds the time of the last request.
+private struct ResetRequestLog {
+    private static let pause: TimeInterval = 3_600
+    private let url: URL
+
+    init(accountID: String) {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        url = support.appendingPathComponent("PoolBar/reset-requests/\(shortSHA256Hex(accountID, length: 32))")
+    }
+
+    /// Throws while the last request is too recent.
+    func check() throws {
+        guard let text = try? String(contentsOf: url, encoding: .utf8), let last = TimeInterval(text) else { return }
+        let age = Date().timeIntervalSince1970 - last
+        // A negative age: the clock was set back.
+        guard abs(age) < Self.pause else { return }
+        throw PoolBarCLIError.refused("`poolbar reset` asks for a credit of the same account only once an hour, so that a repeated command cannot use a second one. The last request was \(shortDuration(max(0, age))) ago.")
+    }
+
+    /// Writes the time down before `send` runs. Meanwhile no other run can send a request for this account.
+    @MainActor
+    func once(_ send: @MainActor () async throws -> String) async throws -> String {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let file = open(url.path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard file >= 0 else {
+            throw PoolBarCLIError.refused(errno == EWOULDBLOCK ? "Another `poolbar reset` is waiting for its answer for this account."
+                : "PoolBar cannot write \(url.path), so it cannot keep a repeated command from using a second credit.")
+        }
+        defer { close(file) }
+        try check()
+        let time = Data("\(Date().timeIntervalSince1970)".utf8)
+        guard ftruncate(file, 0) == 0, time.withUnsafeBytes({ pwrite(file, $0.baseAddress, $0.count, 0) }) == time.count, fsync(file) == 0 else {
+            throw PoolBarCLIError.refused("PoolBar cannot write \(url.path), so it cannot keep a repeated command from using a second credit.")
+        }
+        do {
+            return try await send()
+        } catch let error as ResetCreditNotUsed {
+            ftruncate(file, 0)
+            throw error
+        }
+    }
 }
 
 private struct CLISourceHealth: Codable {
@@ -213,7 +309,7 @@ enum PoolBarCLI {
     }
 
     @MainActor
-    static func run(arguments: [String]) async -> Int32 {
+    static func run(arguments: [String], store: PoolBarStore? = nil) async -> Int32 {
         // Keep the launcher marker from leaking into anything the CLI might spawn.
         unsetenv("POOLBAR_CLI")
         do {
@@ -232,7 +328,7 @@ enum PoolBarCLI {
             if options.cached && options.refresh {
                 throw PoolBarCLIError.invalidArguments("--cached and --refresh cannot be used together.")
             }
-            if options.cached && (options.command == .refresh || options.command == .watch) {
+            if options.cached && [.refresh, .watch, .reset].contains(options.command) {
                 throw PoolBarCLIError.invalidArguments("\(options.command.rawValue) always contacts providers; --cached cannot be used with it.")
             }
             if ![1, 7, 30].contains(options.days) {
@@ -241,13 +337,19 @@ enum PoolBarCLI {
             if !options.interval.isFinite || options.interval < 5 || options.interval >= Double(Int64.max) {
                 throw PoolBarCLIError.invalidArguments("--interval must be a finite number of at least 5 seconds within the supported range.")
             }
+            if options.command == .reset, options.account == nil {
+                throw PoolBarCLIError.invalidArguments("reset needs --account with an id or a name from `poolbar status --json`.")
+            }
+            if options.command != .reset, options.account != nil || options.credit != nil || options.yes {
+                throw PoolBarCLIError.invalidArguments("--account, --credit and --yes only work with reset.")
+            }
             if options.command != .usage {
                 options.days = 7
             }
-            let controller = PoolBarCLIController(options: options)
+            let controller = PoolBarCLIController(options: options, store: store)
             return await controller.run()
         } catch {
-            writeStderr("poolbar: \(error.localizedDescription)\n\n\(helpText())")
+            writeStderr("poolbar: \(error.localizedDescription)\n\n\(helpText())\n")
             return 2
         }
     }
@@ -292,6 +394,14 @@ enum PoolBarCLI {
                 guard let interval = TimeInterval(value) else { throw PoolBarCLIError.invalidArguments("--interval must be a number of seconds.") }
                 options.interval = interval
                 index += 1
+            case "--account":
+                options.account = try requiredValue(arg, index)
+                index += 1
+            case "--credit":
+                options.credit = try requiredValue(arg, index).lowercased()
+                index += 1
+            case "--yes":
+                options.yes = true
             case "--agent", "--agents":
                 let value = try requiredValue(arg, index)
                 options.skillAgents += value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -443,7 +553,7 @@ enum PoolBarCLI {
     private static func helpText() -> String {
         let appPath = Bundle.main.bundlePath
         return """
-        PoolBar CLI — read-only AI quota and account-pool access
+        PoolBar CLI — AI quota and account-pool access (read-only, except for reset)
 
         Usage:
           poolbar status [--json] [--provider codex] [--refresh|--cached]
@@ -452,7 +562,15 @@ enum PoolBarCLI {
           poolbar health [--json] [--cached]
           poolbar refresh [--json]
           poolbar watch [--interval 30] [--json] [--provider codex]
+          poolbar reset --account <id or name> [--credit full|weekly|fable|5h|quota] [--json]
+          poolbar reset --account <id> --credit <credit> --yes [--json]
           poolbar version
+
+        `reset` uses one reset credit of an account, which cannot be undone. Without --yes it only shows
+        what would happen, and the command for it. Each time it reads the limits of the account again. It
+        refuses while the longest limit that the credit clears is less than \(Int(resetCreditMinimumUsed))% used, and it asks for a
+        credit of the same account only once an hour. Nothing turns these checks off. Agents must have the
+        user's clear yes for each credit before they add --yes.
 
         Agent skill (teaches coding agents to read these commands):
           poolbar skill list
@@ -487,11 +605,11 @@ private final class PoolBarCLIController {
     private var store: PoolBarStore
     private let options: PoolBarCLIOptions
 
-    init(options: PoolBarCLIOptions) {
+    init(options: PoolBarCLIOptions, store: PoolBarStore?) {
         switch options.command {
-        case .usage, .refresh: store = PoolBarStore(mode: .cliUsage)
-        case .watch: store = PoolBarStore(mode: .watch)
-        default: store = PoolBarStore(mode: .cli)
+        case .usage, .refresh: self.store = store ?? PoolBarStore(mode: .cliUsage)
+        case .watch: self.store = store ?? PoolBarStore(mode: .watch)
+        default: self.store = store ?? PoolBarStore(mode: .cli)
         }
         self.options = options
     }
@@ -516,6 +634,8 @@ private final class PoolBarCLIController {
             return await outputHealth(refreshed: refreshed)
         case .watch:
             return await runWatch()
+        case .reset:
+            return await runReset()
         case .help, .version, .skill:
             return 0
         }
@@ -687,24 +807,148 @@ private final class PoolBarCLIController {
         return 0
     }
 
+    private struct ResetPlan {
+        var account: PoolAccount?
+        var quota: AccountQuota?
+        var option: QuotaResetOption?
+        var limit: QuotaWindow?
+    }
+
+    private func runReset() async -> Int32 {
+        var plan = ResetPlan()
+        do {
+            try await check(&plan)
+        } catch {
+            return finishReset(plan, .refused, error.localizedDescription)
+        }
+        guard let account = plan.account, let option = plan.option else { return 1 }
+        guard options.yes else {
+            let command = "poolbar reset --account \(shellWord(account.id)) --credit \(CLIResetOption(option).credit) --yes"
+            return finishReset(plan, .preview, "Nothing was used. An agent must first show this to the user and get a clear yes.\nThis uses 1 credit, which cannot be undone:\n\(command)")
+        }
+        let code: Int32
+        do {
+            let message = try await ResetRequestLog(accountID: account.id).once {
+                try await store.sendQuotaReset(account, option: option, requestID: UUID().uuidString)
+            }
+            code = finishReset(plan, .used, message)
+        } catch let error as PoolBarCLIError {
+            return finishReset(plan, .refused, error.localizedDescription)
+        } catch let error as ResetCreditNotUsed {
+            code = finishReset(plan, .notUsed, error.localizedDescription)
+        } catch {
+            code = finishReset(plan, .unknown, "\(error.localizedDescription)\nIt is not known whether the credit was used. Look at `poolbar status --refresh` before you try again.")
+        }
+        // The answer must not wait in the buffer for the new numbers.
+        fflush(stdout)
+        await store.refresh(forceQuotas: true, usagePeriod: store.runtimeUsagePeriod)
+        return code
+    }
+
+    /// Fills in the plan step by step and throws the first reason against using a credit.
+    private func check(_ plan: inout ResetPlan) async throws {
+        let wanted = options.account ?? ""
+        // Also the accounts that the lists hide as duplicates: a name must never pick one of two.
+        let accounts = store.accounts.filter { options.provider == nil || $0.providerKind == options.provider }
+        let named = accounts.filter { $0.displayName.lowercased() == wanted.lowercased() }
+        let matches = accounts.first { $0.id == wanted }.map { [$0] } ?? named
+        guard let found = matches.first else {
+            throw PoolBarCLIError.refused("No account has the id or name \(wanted). `poolbar status --json` lists them.")
+        }
+        guard matches.count == 1 else {
+            throw PoolBarCLIError.refused("Several accounts have the name \(wanted). Use one of these ids: \(matches.map(\.id).joined(separator: ", ")).")
+        }
+        plan.account = found
+        guard !options.yes || (wanted == found.id && options.credit != nil) else {
+            throw PoolBarCLIError.refused("--yes needs the id of the account and --credit. Run the command without --yes first: it shows what would happen, and the full command.")
+        }
+        try ResetRequestLog(accountID: found.id).check()
+        let live: (account: PoolAccount, quota: AccountQuota)
+        do {
+            live = try await store.liveQuota(for: found)
+        } catch {
+            throw PoolBarCLIError.refused("PoolBar could not read the limits of \(found.displayName) now, and older numbers do not count here. \(error.localizedDescription)")
+        }
+        let account = live.account
+        plan.account = account
+        plan.quota = live.quota
+        guard !account.disabled else { throw PoolBarCLIError.refused("\(account.displayName) is paused.") }
+        guard !account.requiresLogin else { throw PoolBarCLIError.refused("\(account.displayName) needs a new sign-in first.") }
+        guard account.sourceKind != .codexLB || account.capabilities.canPauseResume else {
+            throw PoolBarCLIError.refused("PoolBar is signed in to \(account.sourceName) as a guest, and only an admin can use a credit there.")
+        }
+        let credits = live.quota.resetOptions
+        guard !credits.isEmpty else {
+            throw PoolBarCLIError.refused(live.quota.resetCredits == nil ? "The answer for \(account.displayName) says nothing about reset credits."
+                : "\(account.displayName) has no reset credit that can be used now.")
+        }
+        let chosen = credits.filter { options.credit == nil || CLIResetOption($0).credit == options.credit }
+        guard let option = chosen.first, chosen.count == 1 else {
+            throw PoolBarCLIError.refused("Choose a credit of this account with --credit: \(credits.map { CLIResetOption($0).credit }.joined(separator: ", ")).")
+        }
+        plan.option = option
+        plan.limit = resetCreditLimit(for: option, in: live.quota.windows)
+        guard let limit = plan.limit, let left = limit.remaining, limit.assumed != true else {
+            throw PoolBarCLIError.refused("The answer does not say how much is used of the longest limit that this credit clears.")
+        }
+        guard let reset = limit.reset else {
+            throw PoolBarCLIError.refused("The answer does not say when \(limit.label) resets, so the numbers can be old.")
+        }
+        // codex-lb keeps its last numbers when it cannot ask Codex.
+        guard reset > Date() else {
+            throw PoolBarCLIError.refused("\(limit.label) has reset by itself since these numbers were read. Try again in a few minutes.")
+        }
+        guard 100 - left >= resetCreditMinimumUsed else {
+            throw PoolBarCLIError.refused("\(limit.label) is \(usedText(left)) used, and it is the longest limit that this credit clears. `poolbar reset` works only from \(usedText(100 - resetCreditMinimumUsed)). Nothing turns this check off.")
+        }
+    }
+
+    /// The text as one word of a shell command.
+    private func shellWord(_ text: String) -> String {
+        let plain = text.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.:@/+".contains($0)) }
+        return plain ? text : "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Rounded down, so that 98.99 % never reads as 99 %.
+    private func usedText(_ remaining: Double) -> String {
+        (100 - remaining).formatted(.number.precision(.fractionLength(0...2)).rounded(rule: .down).locale(Locale(identifier: "en_US"))) + "%"
+    }
+
+    private func finishReset(_ plan: ResetPlan, _ result: CLIResetResult, _ message: String) -> Int32 {
+        let code: Int32 = result == .preview || result == .used ? 0 : 1
+        let showNumbers = result == .preview || result == .refused
+        let option = showNumbers ? plan.option : nil
+        if options.json {
+            printJSON(CLIResetPayload(
+                schemaVersion: 1, generatedAt: Date(), result: result, message: message,
+                account: plan.account.map { CLIResetAccount(id: $0.id, name: $0.displayName, provider: $0.providerKind.rawIdentifier, sourceName: $0.sourceName) },
+                resetOption: option.map(CLIResetOption.init), limit: showNumbers ? plan.limit.map { CLIQuotaWindow($0) } : nil
+            ), pretty: true)
+            return code
+        }
+        if let account = plan.account {
+            print([account.displayName, [account.providerKind.displayName, plan.quota?.plan ?? account.plan].compactMap { $0 }.joined(separator: " "), account.sourceName].joined(separator: " · "))
+            for window in showNumbers ? plan.quota?.windows ?? [] : [] {
+                let reset = window.reset.flatMap { $0 > Date() ? ", resets by itself in \(shortDuration($0.timeIntervalSinceNow))" : nil } ?? ""
+                print("  \(window.label): \(window.remaining.map(usedText) ?? "unknown") used\(reset)")
+            }
+        }
+        if let option {
+            let expiry = option.expiresAt.map { ", the next one expires in \(shortDuration($0.timeIntervalSinceNow))" } ?? ""
+            print("  Credit \(CLIResetOption(option).credit): \(option.remainingCount) available\(expiry). \(option.detailText).")
+        }
+        if code == 0 { print(message) } else { writeStderr("poolbar: \(message)\n") }
+        return code
+    }
+
     private func filteredAccounts() -> [CLIAccount] {
         let now = Date()
         return store.visibleAccounts
             .filter { options.provider == nil || $0.providerKind == options.provider }
             .map { account in
                 let quota = store.quotas[account.id]
-                let windows = (quota?.windows ?? []).map { window in
-                    CLIQuotaWindow(
-                        label: window.label,
-                        remainingPercent: window.remaining,
-                        resetAt: window.reset,
-                        durationSeconds: window.duration,
-                        paceText: window.pace(now: now)?.text
-                    )
-                }
-                let resetOptions = (quota?.resetOptions ?? []).map {
-                    CLIResetOption(buttonTitle: $0.buttonTitle, remainingCount: $0.remainingCount, expiresAt: $0.expiresAt)
-                }
+                let windows = (quota?.windows ?? []).map { CLIQuotaWindow($0, now: now) }
+                let resetOptions = (quota?.resetOptions ?? []).map(CLIResetOption.init)
                 let usage = store.accountUsage[account.id].map {
                     CLIAccountUsage(requests: $0.requests, failures: $0.failures, tokens: $0.tokens)
                 }
