@@ -487,7 +487,9 @@ enum PoolBarCLI {
                 targets = AgentSkillInstaller.linkTargets.filter { AgentSkillInstaller.isDetected($0, home: home) }
             }
             do {
-                try AgentSkillInstaller.install(targets: targets, home: home).forEach { print($0) }
+                // `--agent` asks for a link, so an edited or newer copy stays.
+                let refresh = options.skillAgents.isEmpty || AgentSkillInstaller.report(home: home).universal != .installed
+                try AgentSkillInstaller.install(targets: targets, home: home, refreshUniversal: refresh).forEach { print($0) }
                 if options.linkCommand {
                     let link = try AgentSkillInstaller.installCommandLink(home: home)
                     print("Linked command: \(AgentSkillInstaller.displayPath(link, home: home))")
@@ -538,8 +540,8 @@ enum PoolBarCLI {
             let found = status.detected ? "" : "  (agent not found)"
             print("\(id) \(path)  \(label(status.state))\(found)")
         }
-        let command = AgentSkillInstaller.commandLinkInstalled(home: home) ? "installed" : "not installed (poolbar skill install --link-command)"
-        print("Command      ~/.local/bin/poolbar  \(command)")
+        let command = AgentSkillInstaller.commandLink(home: home).map { "\(AgentSkillInstaller.displayPath($0, home: home))  installed" }
+        print("Command      \(command ?? "~/.local/bin/poolbar  not installed (poolbar skill install --link-command)")")
         let bundled = report.bundledVersion.map { "v\($0)" } ?? "unknown"
         let auto = AgentSkillInstaller.autoUpdateEnabled ? "on" : "off"
         print("This PoolBar ships skill \(bundled); automatic updates of an installed skill: \(auto)")
@@ -748,11 +750,10 @@ private final class PoolBarCLIController {
         }
 
         let activeProviders = Set(accounts.map { ProviderKind(rawProvider: $0.provider) })
-        let incidentsByProvider: [ProviderKind: ProviderIncident]
-        if options.cached {
-            incidentsByProvider = store.providerIncidents
-        } else {
-            incidentsByProvider = await ProviderStatusMonitor().fetchIncidents(for: activeProviders)
+        var incidentsByProvider = store.providerIncidents.filter { activeProviders.contains($0.key) }
+        if !options.cached {
+            let results = await ProviderStatusMonitor().fetchStatusResults(for: activeProviders)
+            incidentsByProvider = ProviderStatusMonitor.incidents(after: results, known: incidentsByProvider)
         }
         let incidents = incidentsByProvider.values.sorted { $0.provider.rawIdentifier < $1.provider.rawIdentifier }.map {
             CLIIncident(
@@ -1004,10 +1005,11 @@ private final class PoolBarCLIController {
     }
 
     private func cacheInfo(refreshed: Bool) -> CLICacheInfo {
-        let hasCache = store.fetchedAt != .distantPast
-        let age = hasCache ? max(0, Date().timeIntervalSince(store.fetchedAt)) : nil
+        let fetchedAt = options.command == .usage ? store.usageFetchedAt : store.fetchedAt
+        let hasCache = fetchedAt != .distantPast
+        let age = hasCache ? max(0, Date().timeIntervalSince(fetchedAt)) : nil
         return CLICacheInfo(
-            fetchedAt: hasCache ? store.fetchedAt : nil,
+            fetchedAt: hasCache ? fetchedAt : nil,
             ageSeconds: age,
             stale: age.map { $0 > 300 } ?? true,
             usagePeriod: periodKey(store.runtimeUsagePeriod),
@@ -1068,16 +1070,19 @@ private final class PoolBarCLIController {
             let providerPlan = [account.providerName, account.plan].compactMap { $0 }.joined(separator: " ")
             let quotas = account.windows.isEmpty
                 ? (account.balance ?? "-")
-                : account.windows.prefix(4).map(formatWindow).joined(separator: "  ")
+                : account.windows.map(formatWindow).joined(separator: "  ")
             lines.append("\(padded(providerPlan, 20)) \(padded(account.name, 30)) \(padded(account.sourceName, 16)) \(padded(account.state, 16)) \(quotas)\(account.quotaError ? "  (not updated)" : "")")
         }
         let sum = summary(for: accounts)
-        let age = cacheInfo(refreshed: refreshed).ageSeconds.map { " · cache \(shortDuration($0)) old" } ?? " · no cache"
         lines.append("")
         let accountWord = sum.filteredAccounts == 1 ? "account" : "accounts"
         let providerWord = sum.providers == 1 ? "provider" : "providers"
-        lines.append("\(sum.filteredAccounts) \(accountWord) · \(sum.providers) \(providerWord) · \(sum.lowQuotaAccounts) low quota\(age)")
+        lines.append("\(sum.filteredAccounts) \(accountWord) · \(sum.providers) \(providerWord) · \(sum.lowQuotaAccounts) low quota\(ageText(cacheInfo(refreshed: refreshed)))")
         return lines.joined(separator: "\n")
+    }
+
+    private func ageText(_ cache: CLICacheInfo) -> String {
+        cache.ageSeconds.map { " · cache \(shortDuration($0)) old" } ?? " · no cache"
     }
 
     private func renderUsage(_ payload: CLIUsagePayload) -> String {
@@ -1102,6 +1107,7 @@ private final class PoolBarCLIController {
             if let provider = options.provider { return "No account usage for \(provider.displayName) in \(payload.period)." }
             return "No usage data available for \(payload.period). Connect a server or enable local usage scanning."
         }
+        lines[0] += ageText(payload.cache)
         if !payload.accountUsage.isEmpty {
             lines.append("")
             lines.append("\(padded("ACCOUNT", 30)) \(padded("PROVIDER", 12)) REQUESTS  TOKENS  FAILURES")

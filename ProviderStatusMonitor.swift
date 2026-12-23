@@ -115,12 +115,14 @@ final class ProviderStatusMonitor: @unchecked Sendable {
         return results
     }
 
-    func fetchIncidents(for providers: Set<ProviderKind>) async -> [ProviderKind: ProviderIncident] {
-        let results = await fetchStatusResults(for: providers)
-        var incidents: [ProviderKind: ProviderIncident] = [:]
+    /// A status page that cannot be read says nothing, so a known incident stays.
+    static func incidents(after results: [ProviderKind: ProviderStatusFetchResult], known: [ProviderKind: ProviderIncident]) -> [ProviderKind: ProviderIncident] {
+        var incidents = known
         for (provider, result) in results {
-            if case .incident(let incident) = result {
-                incidents[provider] = incident
+            switch result {
+            case .incident(let incident): incidents[provider] = incident
+            case .operational: incidents.removeValue(forKey: provider)
+            case .failed: break
             }
         }
         return incidents

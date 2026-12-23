@@ -48,14 +48,16 @@ struct PoolBarSettingsView: View {
 
     // Agents tab (CLI command link + agent skill)
     @State private var skillReport = AgentSkillInstaller.report()
-    @State private var selectedSkillAgents: Set<String> = Set(
-        AgentSkillInstaller.report().targets
-            .filter { $0.state == .installed || $0.state == .outdated || ($0.detected && $0.state == .notInstalled) }
-            .map(\.id)
-    )
+    @State private var selectedSkillAgents: Set<String> = {
+        let report = AgentSkillInstaller.report()
+        // Once the skill is installed, an agent without a link is one that the user left out.
+        return Set(report.targets
+            .filter { $0.state == .installed || $0.state == .outdated || ($0.detected && $0.state == .notInstalled && report.universal == .notInstalled) }
+            .map(\.id))
+    }()
     @State private var skillMessage: String?
     @State private var skillMessageIsError = false
-    @State private var commandLinkInstalled = AgentSkillInstaller.commandLinkInstalled()
+    @State private var commandLink = AgentSkillInstaller.commandLink()
     @State private var skillAutoUpdate = AgentSkillInstaller.autoUpdateEnabled
     @State private var pendingRemoveServer: PoolServerSourceConfig?
 
@@ -671,24 +673,28 @@ struct PoolBarSettingsView: View {
         savingServerID = server.id
         editError = nil
         serverTestStatus.removeValue(forKey: server.id)
+        // The form can belong to another server when the answer comes.
+        func closeForm() {
+            guard editingServerID == server.id else { return }
+            editingServerID = nil
+            editPassword = ""
+            editError = nil
+        }
         Task {
-            defer { savingServerID = nil }
+            defer { if savingServerID == server.id { savingServerID = nil } }
             do {
                 let res = try await store.saveAndVerifyServerSource(updated, newPassword: newPw)
                 localNetworkBlockedServerIDs.remove(server.id)
                 serverTestStatus[server.id] = (true, "✓ Connected: \(res.summary)")
-                editingServerID = nil
-                editPassword = ""
-                editError = nil
+                closeForm()
             } catch SourceError.totpRequired {
                 store.pendingTotpSource = updated
-                editingServerID = nil
-                editPassword = ""
+                closeForm()
             } catch {
                 let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
                 let msg = "✗ \(error.localizedDescription) (\(stamp))"
                 if isLocalNetworkBlockedError(error) { localNetworkBlockedServerIDs.insert(server.id) }
-                editError = msg
+                if editingServerID == server.id { editError = msg }
                 serverTestStatus[server.id] = (false, msg)
             }
         }
@@ -891,11 +897,12 @@ struct PoolBarSettingsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                Image(systemName: commandLinkInstalled ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(commandLinkInstalled ? Color.green : Color.secondary)
-                Text(commandLinkInstalled ? "Installed at ~/.local/bin/poolbar" : "The poolbar command is not on your PATH yet")
+                Image(systemName: commandLink != nil ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(commandLink != nil ? Color.green : Color.secondary)
+                Text(commandLink.map { "Installed at \(AgentSkillInstaller.displayPath($0, home: AgentSkillInstaller.defaultHome))" }
+                    ?? "The poolbar command is not on your PATH yet")
                 Spacer(minLength: 0)
-                Button(commandLinkInstalled ? "Reinstall" : "Install Command") { installCommandLink() }
+                Button(commandLink != nil ? "Reinstall" : "Install Command") { installCommandLink() }
             }
 
             Divider().padding(.vertical, 4)
@@ -1031,7 +1038,7 @@ struct PoolBarSettingsView: View {
 
     private func reloadAgentsTab() {
         skillReport = AgentSkillInstaller.report()
-        commandLinkInstalled = AgentSkillInstaller.commandLinkInstalled()
+        commandLink = AgentSkillInstaller.commandLink()
     }
 
     private func installSkill() {

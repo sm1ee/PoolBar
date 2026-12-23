@@ -398,6 +398,7 @@ private final class ProviderIconView: NSView {
         super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
         translatesAutoresizingMaskIntoConstraints = false
         toolTip = kind.displayName
+        setAccessibilityElement(true); setAccessibilityRole(.image); setAccessibilityLabel(kind.displayName)
         NSLayoutConstraint.activate([widthAnchor.constraint(equalToConstant: size), heightAnchor.constraint(equalToConstant: size)])
     }
     override func draw(_ dirtyRect: NSRect) { drawProviderIcon(kind, in: bounds, color: tint) }
@@ -530,7 +531,7 @@ private final class ResetCreditButton: NSButton {
     let resetOption: QuotaResetOption
     private var area: NSTrackingArea?
 
-    init(option: QuotaResetOption, accountId: String, target: AnyObject?, action: Selector?, enabled: Bool, busy: Bool, compact: Bool = false) {
+    init(option: QuotaResetOption, accountId: String, target: AnyObject?, action: Selector?, enabled: Bool, busy: Bool, compact: Bool = false, named: Bool = true) {
         self.accountId = accountId; self.resetOption = option
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -542,15 +543,20 @@ private final class ResetCreditButton: NSButton {
         image = NSImage(systemSymbolName: "arrow.counterclockwise", accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold))
         imagePosition = .imageLeading; imageHugsTitle = true; contentTintColor = color
-        let titleText = busy ? "Resetting..." : (compact ? "\(option.remainingCount)" : option.buttonTitle)
+        let titleText = busy ? "Resetting..." : (compact && !named ? "\(option.remainingCount)" : option.buttonTitle)
         let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         let title = NSMutableAttributedString(string: titleText, attributes: [.font: font, .foregroundColor: color])
         if !busy, let expiresAt = option.expiresAt, let expiry = resetExpiryInfo(expiresAt), !compact || expiry.urgency != .relaxed {
             let tone: NSColor = !enabled ? VisualStyle.textMuted
                 : expiry.urgency == .urgent ? VisualStyle.red
                 : expiry.urgency == .soon ? NSColor.systemOrange : VisualStyle.textMuted
-            let text = compact ? shortDuration(expiresAt.timeIntervalSinceNow) : expiry.text
-            title.append(NSAttributedString(string: " · \(text)", attributes: [.font: font, .foregroundColor: tone]))
+            if compact && named {
+                // Two kinds of credit leave no room for the time. The color shows it, and the tooltip has it.
+                title.addAttribute(.foregroundColor, value: tone, range: NSRange(location: 0, length: title.length))
+            } else {
+                let text = compact ? shortDuration(expiresAt.timeIntervalSinceNow) : expiry.text
+                title.append(NSAttributedString(string: " · \(text)", attributes: [.font: font, .foregroundColor: tone]))
+            }
         } else if !busy, !compact, option.expiresAt == nil, case .codexLBCredit = option.kind {
             title.append(NSAttributedString(string: " · expiry unknown", attributes: [.font: font, .foregroundColor: VisualStyle.textMuted]))
         }
@@ -1180,7 +1186,7 @@ private final class PoolAccountCardView: NSView {
                     option: option, accountId: account.id,
                     target: canReset ? actionTarget : nil,
                     action: canReset ? resetAction : nil,
-                    enabled: canReset, busy: mutation == .resetCredit, compact: compact
+                    enabled: canReset, busy: mutation == .resetCredit, compact: compact, named: resetOptions.count > 1
                 )
                 var tips = (compact ? [option.buttonTitle] : []) + [option.shortTitle, option.detailText]
                 if let exp = option.expiresAt {
@@ -1252,7 +1258,7 @@ private final class PoolAccountCardView: NSView {
             // A healthy account needs no label; pausing moves to the context menu.
             let dot = StatusDotView(color: VisualStyle.green)
             dot.toolTip = "Active"
-            dot.setAccessibilityLabel("Active")
+            dot.setAccessibilityElement(true); dot.setAccessibilityRole(.image); dot.setAccessibilityLabel("Active")
             topViews.append(dot)
         } else {
             // A direct account is paused and signed in to from here, so its source does not have to be online.
@@ -1445,23 +1451,21 @@ private final class PoolAccountCardView: NSView {
         divider.wantsLayer = true; divider.layer?.backgroundColor = VisualStyle.border.resolvedCG
         addSubview(divider)
 
-        var footerViews: [NSView] = []
-        let footerLeadingOffset: CGFloat
-        if !resetOptions.isEmpty {
-            footerViews += resetButtons(compact: false)
-            footerLeadingOffset = -5
-        } else {
-            let leftText = [requestInfo, accountQuota?.balance].compactMap { $0 }.joined(separator: " · ")
+        var footerViews: [NSView] = resetButtons(compact: false)
+        let footerLeadingOffset: CGFloat = resetOptions.isEmpty ? 0 : -5
+        // Next to one kind of reset credit there is room for the balance. What does not fit is in the tooltip on the right.
+        let info = [requestInfo, accountQuota?.balance]
+        let leftText = info.dropFirst(resetOptions.count).compactMap { $0 }.joined(separator: " · ")
+        if !leftText.isEmpty {
             let leftLbl = makeLabel(leftText, size: 11, color: VisualStyle.textMuted)
-            leftLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            if !leftText.isEmpty { leftLbl.toolTip = leftText }
+            leftLbl.setContentCompressionResistancePriority(resetOptions.isEmpty ? .defaultLow : .defaultHigh, for: .horizontal)
+            leftLbl.toolTip = leftText
             footerViews.append(leftLbl)
-            footerLeadingOffset = 0
         }
         footerViews.append(NSView.spacer())
         let rightLbl = makeLabel(rightLabelText, size: 11, color: VisualStyle.textMuted)
         rightLbl.setContentCompressionResistancePriority(resetOptions.isEmpty ? .defaultHigh : .defaultLow, for: .horizontal)
-        rightLbl.toolTip = (!resetOptions.isEmpty && requestInfo != nil) ? "\(rightLabelText) · \(requestInfo!)" : rightLabelText
+        rightLbl.toolTip = ([rightLabelText] + info.prefix(resetOptions.count)).compactMap { $0 }.joined(separator: " · ")
         footerViews.append(rightLbl)
 
         let footer = NSStackView(views: footerViews)
@@ -2212,6 +2216,8 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         deliveredExpiryKeys = Set(kept.keys)
         UserDefaults.standard.set(kept, forKey: Self.deliveredExpiryDefaultsKey)
     }
+    private static let shownLowQuotaDefaultsKey = "poolbar.shownLowQuotaAlerts.v1"
+    private lazy var shownLowQuotaAlerts = UserDefaults.standard.dictionary(forKey: Self.shownLowQuotaDefaultsKey) as? [String: Double] ?? [:]
     private var notificationAuthRequested = false
     private var notificationsAllowed = false
     private var promptedTotpSourceIDs: Set<String> = []
@@ -2387,37 +2393,17 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             return
         }
         let now = Date()
+        let shownBefore = shownLowQuotaAlerts
         for acct in store.visibleAccounts where isCountedForQuota(acct) {
             guard let quota = store.quotas[acct.id] else { continue }
-            if let alert = lowQuotaAlertKeys(accountID: acct.id, windows: quota.windows, now: now) {
-                let lowest = alert.remaining
-                let key10 = alert.critical
-                let key30 = alert.low
-                let quotaName = "\(acct.providerKind.displayName) \(alert.window.label) quota"
+            if let alert = lowQuotaAlertToDeliver(accountID: acct.id, windows: quota.windows, shown: &shownLowQuotaAlerts, now: now) {
+                let isCritical = alert.remaining < 10
                 let resets = alert.window.reset.map { " Resets in \(shortDuration($0.timeIntervalSince(now)))." } ?? ""
-                if lowest < 10 {
-                    if !deliveredAlertKeys.contains(key10) {
-                        deliveredAlertKeys.insert(key10)
-                        deliveredAlertKeys.insert(key30)
-                        postNotification(
-                            id: key10,
-                            title: "Quota Critical · \(acct.displayName)",
-                            body: "\(quotaName) is down to \(Int(lowest.rounded()))%.\(resets)"
-                        )
-                    }
-                } else if lowest < 30 {
-                    if !deliveredAlertKeys.contains(key30) {
-                        deliveredAlertKeys.insert(key30)
-                        postNotification(
-                            id: key30,
-                            title: "Low Quota · \(acct.displayName)",
-                            body: "\(quotaName) is at \(Int(lowest.rounded()))%.\(resets)"
-                        )
-                    }
-                } else if lowest >= 40 {
-                    deliveredAlertKeys.remove(key10)
-                    deliveredAlertKeys.remove(key30)
-                }
+                postNotification(
+                    id: alert.key,
+                    title: "\(isCritical ? "Quota Critical" : "Low Quota") · \(acct.displayName)",
+                    body: "\(acct.providerKind.displayName) \(alert.window.label) quota is \(isCritical ? "down to" : "at") \(Int(alert.remaining.rounded()))%.\(resets)"
+                )
             }
 
             // Unused reset credits are lost on expiry: announce at 48h, 12h and 3h before. The record
@@ -2435,6 +2421,11 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                     body: "\(opt.buttonTitle) expires in \(shortDuration(leftSec)). Use it before it is lost."
                 )
             }
+        }
+
+        if shownLowQuotaAlerts != shownBefore {
+            shownLowQuotaAlerts = shownLowQuotaAlerts.filter { $0.value > now.timeIntervalSince1970 }
+            UserDefaults.standard.set(shownLowQuotaAlerts, forKey: Self.shownLowQuotaDefaultsKey)
         }
 
         // Upstream provider incident notifications. Once a provider is back to normal, the same text is news again.
@@ -2475,10 +2466,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         guard !trackingMenu else { return }
         guard !promptedTotpSourceIDs.contains(server.id) else { return }
         promptedTotpSourceIDs.insert(server.id)
-        // This runs inside a main-queue job. A dialog opened here would hold back every refresh and alert until it closes.
-        RunLoop.main.perform { [weak self] in
-            MainActor.assumeIsolated { self?.promptForTotp(server) }
-        }
+        afterMenuCloses { [weak self] in self?.promptForTotp(server) }
     }
 
     private func promptForTotp(_ server: PoolServerSourceConfig) {
@@ -2570,16 +2558,16 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }
     }
 
+    /// Runs `work` from the run loop. A dialog that opens inside a task holds back every refresh and alert until it closes.
     private func afterMenuCloses(_ work: @escaping @MainActor () -> Void) {
-        if trackingMenu {
-            menu.cancelTracking()
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(80))
-                work()
-            }
-        } else {
-            work()
-        }
+        let delay = trackingMenu ? 0.08 : 0
+        if trackingMenu { menu.cancelTracking() }
+        Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { _ in MainActor.assumeIsolated(work) }
+    }
+
+    /// For a task that needs the answer of a dialog.
+    private func answer<T: Sendable>(_ dialog: @escaping @MainActor () -> T) async -> T {
+        await withCheckedContinuation { done in afterMenuCloses { done.resume(returning: dialog()) } }
     }
 
     private func remaining(_ account: PoolAccount) -> Double? {
@@ -2731,7 +2719,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }
 
         let sparkPoints = prefs.showSparkline
-            ? (store.overview?.tokenSeries(period: store.runtimeUsagePeriod, now: store.fetchedAt) ?? [])
+            ? (store.overview?.tokenSeries(period: store.runtimeUsagePeriod, now: store.usageFetchedAt) ?? [])
             : []
 
         if let img = renderStatusBarImage(
@@ -2916,7 +2904,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 overview: ov,
                 period: store.runtimeUsagePeriod,
                 style: prefs.chart,
-                fetchedAt: store.fetchedAt,
+                fetchedAt: store.usageFetchedAt,
                 isLocalCLI: store.overviewIsLocalCLI,
                 periodTarget: self,
                 periodAction: #selector(cycleUsagePeriodAction),
@@ -3319,7 +3307,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 } else {
                     hint = "Complete sign-in in your browser.\nClick Finish to poll status automatically, or paste the redirected callback URL below."
                 }
-                guard let callback = prompt("Sign In Again · \(account.displayName)", detail: hint, value: "", save: "Finish") else { return }
+                guard let callback = await answer({ self.prompt("Sign In Again · \(account.displayName)", detail: hint, value: "", save: "Finish") }) else { return }
                 try await store.finishServerOAuth(session, callback: callback)
                 showMessage("Re-authentication complete", "\(account.displayName) on \(account.sourceName) is signed in.")
             } catch {
@@ -3348,6 +3336,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         if let u = store.accountUsage[acct.id] {
             lines.append("Usage: \(compactNumber(u.requests)) req · \(compactNumber(u.tokens)) tokens · \(compactNumber(u.failures)) errors")
         }
+        if let balance = q?.balance { lines.append(balance) }
         for w in q?.windows ?? [] {
             let p = w.remaining.map { "\(Int($0.rounded()))% remaining" } ?? "Unavailable"
             let r = w.reset.map { " · resets \(DateFormatter.localizedString(from: $0, dateStyle: .medium, timeStyle: .short))" } ?? ""
@@ -3400,7 +3389,8 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             // After Retry, the first request did it.
             showMessage("\(option.shortTitle) \(error.alreadyUsed ? "complete" : "not applied")", "\(account.displayName)\n\(error.localizedDescription)")
         } catch {
-            if confirmAction(title: "\(option.shortTitle) failed", detail: "\(error.localizedDescription)\n\nRetry safely with the same request ID?", confirmTitle: "Retry") {
+            let detail = "\(error.localizedDescription)\n\nRetry safely with the same request ID?"
+            if await answer({ self.confirmAction(title: "\(option.shortTitle) failed", detail: detail, confirmTitle: "Retry") }) {
                 await redeemReset(account: account, option: option, requestID: requestID)
             }
         }
@@ -3622,10 +3612,12 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     private func showMessage(_ title: String, _ detail: String) {
-        let alert = NSAlert()
-        alert.messageText = title; alert.informativeText = detail
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+        afterMenuCloses {
+            let alert = NSAlert()
+            alert.messageText = title; alert.informativeText = detail
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
     }
 }
 

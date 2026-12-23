@@ -657,6 +657,8 @@ struct PoolBarRuntimeCache: Codable, Equatable {
     let overviewIsLocalCLI: Bool
     let sourceHealth: [String: SourceHealth]
     let providerIncidents: [String: ProviderIncident]
+    /// Older than `fetchedAt` while a server is still counting: then the usage is from an earlier refresh.
+    let usageFetchedAt: Date
 
     init(
         fetchedAt: Date,
@@ -668,10 +670,12 @@ struct PoolBarRuntimeCache: Codable, Equatable {
         overview: UsageOverview?,
         overviewIsLocalCLI: Bool,
         sourceHealth: [String: SourceHealth],
-        providerIncidents: [String: ProviderIncident]
+        providerIncidents: [String: ProviderIncident],
+        usageFetchedAt: Date? = nil
     ) {
         self.version = Self.currentVersion
         self.fetchedAt = fetchedAt
+        self.usageFetchedAt = usageFetchedAt ?? fetchedAt
         self.usagePeriodRaw = usagePeriodRaw
         self.accounts = accounts
         self.quotas = quotas
@@ -685,13 +689,14 @@ struct PoolBarRuntimeCache: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case version, fetchedAt, usagePeriodRaw, accounts, quotas, quotaErrors, accountUsage
-        case overview, overviewIsLocalCLI, sourceHealth, providerIncidents
+        case overview, overviewIsLocalCLI, sourceHealth, providerIncidents, usageFetchedAt
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.version = try c.decode(Int.self, forKey: .version)
         self.fetchedAt = try c.decode(Date.self, forKey: .fetchedAt)
+        self.usageFetchedAt = try c.decodeIfPresent(Date.self, forKey: .usageFetchedAt) ?? fetchedAt
         self.usagePeriodRaw = try c.decode(String.self, forKey: .usagePeriodRaw)
         self.accounts = try c.decodeIfPresent([PoolAccount].self, forKey: .accounts) ?? []
         self.quotas = try c.decodeIfPresent([String: AccountQuota].self, forKey: .quotas) ?? [:]
@@ -847,6 +852,8 @@ struct AccountQuota: Equatable, Codable {
     let resetCredits: Int?
     let creditExpiry: Date?
     let resetOptions: [QuotaResetOption]
+    /// When PoolBar asked the provider for these limits. Nil when a server reports what it knows on each refresh.
+    var readAt: Date?
 
     init(
         windows: [QuotaWindow],
@@ -1190,8 +1197,8 @@ struct AccountQuota: Equatable, Codable {
                 rows.append(QuotaWindow(label: "Daily Free", remaining: pct, reset: nil, duration: 86_400))
             }
         } else if lowerProvider == "deepseek" {
-            if let infos = json["balance_infos"] as? [[String: Any]], let first = infos.first {
-                let total = quotaNumber(first["total_balance"]) ?? 0
+            if let info = deepSeekBalance(json) {
+                let total = quotaNumber(info["total_balance"]) ?? 0
                 let available = (json["is_available"] as? Bool) ?? (total > 0)
                 rows.append(QuotaWindow(label: "Balance", remaining: (available && total > 0) ? 100 : 0, reset: nil, duration: nil))
             }
@@ -1247,10 +1254,8 @@ struct AccountQuota: Equatable, Codable {
             } else {
                 balance = nil
             }
-        } else if lowerProvider == "deepseek",
-                  let infos = json["balance_infos"] as? [[String: Any]], let first = infos.first,
-                  let total = quotaNumber(first["total_balance"]) {
-            let cur = (first["currency"] as? String ?? "USD").uppercased()
+        } else if lowerProvider == "deepseek", let info = deepSeekBalance(json), let total = quotaNumber(info["total_balance"]) {
+            let cur = (info["currency"] as? String ?? "USD").uppercased()
             let sym = cur == "CNY" ? "¥" : "$"
             balance = String(format: "%@%.2f %@", sym, total, cur)
         } else if let remACU = quotaNumber(dataObj?["remaining_acus"] ?? dataObj?["remainingAcus"] ?? json["remaining_acus"]), remACU > 0 {
@@ -1283,6 +1288,11 @@ struct AccountQuota: Equatable, Codable {
         creditExpiry = resetOptions.compactMap(\.expiresAt).min()
     }
 
+    /// This answer has no limits, so `mergingMetadata` leaves the old ones on the card.
+    func leavesOldLimits(of previous: AccountQuota?) -> Bool {
+        windows.isEmpty && previous?.windows.isEmpty == false
+    }
+
     /// `partial` marks a quota read from traffic headers. Those carry a few windows and no balance,
     /// so the rest stays as last reported. A full response replaces both.
     func mergingMetadata(from previous: AccountQuota?, partial: Bool = false) -> AccountQuota {
@@ -1295,7 +1305,7 @@ struct AccountQuota: Equatable, Codable {
             rows = previous.windows.map { old in windows.first { $0.label == old.label } ?? old }
                 + windows.filter { new in !previous.windows.contains { $0.label == new.label } }
         }
-        return AccountQuota(
+        var merged = AccountQuota(
             windows: rows,
             plan: plan ?? previous.plan,
             balance: partial ? previous.balance : balance,
@@ -1303,6 +1313,8 @@ struct AccountQuota: Equatable, Codable {
             creditExpiry: credits.creditExpiry,
             resetOptions: credits.resetOptions
         )
+        merged.readAt = partial || windows.isEmpty ? previous.readAt : readAt
+        return merged
     }
 
     func currentCredits(at now: Date) -> AccountQuota {
@@ -1313,8 +1325,10 @@ struct AccountQuota: Equatable, Codable {
         // A group only carries its nearest expiry. Avoid guessing how many remain
         // after that date until the provider supplies a new count.
         let count = exhausted ? 0 : (options.isEmpty ? nil : countSum(options.map(\.remainingCount)))
-        return AccountQuota(windows: windows, plan: plan, balance: balance, resetCredits: count,
-                            creditExpiry: options.compactMap(\.expiresAt).min(), resetOptions: options)
+        var current = AccountQuota(windows: windows, plan: plan, balance: balance, resetCredits: count,
+                                   creditExpiry: options.compactMap(\.expiresAt).min(), resetOptions: options)
+        current.readAt = readAt
+        return current
     }
 }
 
@@ -1414,6 +1428,12 @@ func shortDuration(_ seconds: TimeInterval) -> String {
     if minutes >= 1_440 { return "\(minutes / 1_440)d \((minutes % 1_440) / 60)h" }
     if minutes >= 60 { return "\(minutes / 60)h \(minutes % 60)m" }
     return "\(minutes)m"
+}
+
+/// DeepSeek lists one balance per currency. The first one with money counts.
+private func deepSeekBalance(_ json: [String: Any]) -> [String: Any]? {
+    let infos = json["balance_infos"] as? [[String: Any]]
+    return infos?.first { (quotaNumber($0["total_balance"]) ?? 0) > 0 } ?? infos?.first
 }
 
 func quotaNumber(_ value: Any?) -> Double? {
@@ -1812,7 +1832,9 @@ func selectMenuBarWindows(
     return selected
 }
 
-func lowQuotaAlertKeys(accountID: String, windows: [QuotaWindow], now: Date = Date()) -> (critical: String, low: String, remaining: Double, window: QuotaWindow)? {
+/// The low-quota alert to show now, for the limit that has the least left. `shown` has the reset time of the limit for each alert.
+/// The app keeps it on disk, so a restart does not repeat an alert. A reset time that moves by a second does not either.
+func lowQuotaAlertToDeliver(accountID: String, windows: [QuotaWindow], shown: inout [String: Double], now: Date = Date()) -> (key: String, remaining: Double, window: QuotaWindow)? {
     let activeWindows = windows.filter { w in
         if let reset = w.reset, reset <= now { return false }
         // Extra usage is a spend cap on top of the plan; a spent cap would otherwise mask 5h/Weekly alerts until it resets.
@@ -1821,15 +1843,19 @@ func lowQuotaAlertKeys(accountID: String, windows: [QuotaWindow], now: Date = Da
     guard let (window, remaining) = activeWindows
         .compactMap({ w in w.remaining.map { (w, $0) } })
         .min(by: { $0.1 < $1.1 }) else { return nil }
-    let resetBucket: Int
-    if let reset = window.reset {
-        resetBucket = Int((reset.timeIntervalSince1970 / 3600).rounded())
-    } else {
-        // Balance-based providers without reset timestamps bucket by UTC day so alerts can re-trigger next day.
-        resetBucket = Int(now.timeIntervalSince1970 / 86_400)
+    let critical = "low10|\(accountID)|\(window.label)", low = "low30|\(accountID)|\(window.label)"
+    if remaining >= 40 {
+        shown[critical] = nil
+        shown[low] = nil
     }
-    let scope = "\(accountID)|\(window.label)|\(resetBucket)"
-    return ("low10|\(scope)", "low30|\(scope)", remaining, window)
+    guard remaining < 30 else { return nil }
+    // Balances have no reset time. They can alert again on the next UTC day.
+    let reset = window.reset?.timeIntervalSince1970 ?? ((now.timeIntervalSince1970 / 86_400).rounded(.down) + 1) * 86_400
+    let key = remaining < 10 ? critical : low
+    guard abs((shown[key] ?? 0) - reset) > 1_800 else { return nil }
+    shown[key] = reset
+    shown[low] = reset
+    return (key, remaining, window)
 }
 
 func groupAccountsByProvider(_ accounts: [PoolAccount]) -> [(provider: ProviderKind, accounts: [PoolAccount])] {

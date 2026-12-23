@@ -51,6 +51,8 @@ struct ServerSourceSnapshot {
     let liveQuotasFetched: Bool
     let usageByAccount: [String: AccountUsage]
     let overview: UsageOverview?
+    /// The server is still counting, so there are no usage numbers yet.
+    var usagePending = false
     let serverVersion: String?
     let statusSummary: String
     var gatewayUsage: GatewayUsageReport?
@@ -90,8 +92,6 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
     private var claudeProfileFetchedAt: [String: Date] = [:]
     private var claudeProfileCache: [String: [String: Any]] = [:]
     private var claudeLivePlan: [String: String] = [:]
-    /// Last direct quota answer per account ID. Traffic headers older than this would roll the numbers back.
-    private var liveQuotaAt: [String: Date] = [:]
     private static let claudeProfileTTL: TimeInterval = 600
     // The usage-statistics RPCs (get_usage_analysis / get_usage_overview) can take 5-15 s on the
     // server. They run in the background and are served from this cache so they never hold up the
@@ -260,7 +260,8 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         return value
     }
 
-    func fetchSnapshot(period: UsagePeriod, includeQuotas: Bool, waitForUsage: Bool = false) async throws -> ServerSourceSnapshot {
+    /// `since` holds the time of the last direct answer per account ID. Traffic headers older than this would roll the numbers back.
+    func fetchSnapshot(period: UsagePeriod, includeQuotas: Bool, waitForUsage: Bool = false, since: [String: Date] = [:]) async throws -> ServerSourceSnapshot {
         let version = try await ensureAuthenticated(waitForLogin: waitForUsage)
         let target = try await connection(forceRefresh: true)
         let managementRevision = target.remote ? target.revision : nil
@@ -283,13 +284,20 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         for (acct, file) in zip(accounts, files) {
             // The plan stored on the server can be stale (e.g. Pro after an upgrade); prefer the last live-verified one.
             let knownPlan = acct.authIndex.flatMap { idx in lock.withLock { claudeLivePlan[idx] } } ?? acct.plan
-            let liveAt = lock.withLock { liveQuotaAt[acct.id] } ?? .distantPast
-            quotas[acct.id] = parseEasyCPAEmbeddedQuota(from: file, plan: knownPlan, since: liveAt)
+            quotas[acct.id] = parseEasyCPAEmbeddedQuota(from: file, plan: knownPlan, since: since[acct.id] ?? .distantPast)
+            quotas[acct.id]?.readAt = since[acct.id]
         }
 
         var failedQuotaIDs: Set<String> = []
         var liveAttempted = 0
         var liveIDs: Set<String> = []
+        func take(_ quota: AccountQuota, for id: String) {
+            // An answer without limits must not hide the newer ones from the traffic headers.
+            guard !quota.windows.isEmpty || quotas[id] == nil else { return }
+            quotas[id] = quota
+            quotas[id]?.readAt = end
+            liveIDs.insert(id)
+        }
         if includeQuotas {
             let activeAccounts = accounts.filter { !$0.disabled && $0.authIndex != nil }
             let claudeAccounts = activeAccounts.filter { $0.providerKind == .claude }
@@ -311,8 +319,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
                     }
                     for await (id, q, failed) in group {
                         if let q {
-                            quotas[id] = q
-                            liveIDs.insert(id)
+                            take(q, for: id)
                         } else if failed && quotas[id] == nil {
                             failedQuotaIDs.insert(id)
                         }
@@ -333,8 +340,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
                     liveAttempted += 1
                     do {
                         if let q = try await self.fetchQuota(for: acct, revision: managementRevision) {
-                            quotas[acct.id] = q
-                            liveIDs.insert(acct.id)
+                            take(q, for: acct.id)
                         }
                     } catch SourceError.server(429, _) {
                         lock.withLock { claudeRateLimit = (Date().addingTimeInterval(claudeBackoff), acct.id) }
@@ -351,7 +357,6 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             }
         }
         let liveQuotasFetched = !includeQuotas || liveAttempted == 0 || !liveIDs.isEmpty
-        lock.withLock { for id in liveIDs { liveQuotaAt[id] = end } }
 
         // A one-shot usage command exits after printing. Join the bounded RPCs instead
         // of returning local log totals while the server is still computing its reply.
@@ -363,7 +368,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
                 try await Task.sleep(for: .milliseconds(100))
             }
         }
-        let stats = lock.withLock { usageStats?.key == statsKey ? usageStats : nil }
+        let (stats, counting) = lock.withLock { (usageStats?.key == statsKey ? usageStats : nil, usageStatsTask?.key == statsKey) }
         var usageByAuth: [String: AccountUsage] = [:]
         if let categories = stats?.upstream?["upstreams"] as? [[String: Any]] {
             for cat in categories {
@@ -397,6 +402,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             liveQuotasFetched: liveQuotasFetched,
             usageByAccount: usageByAccountID,
             overview: overview,
+            usagePending: stats == nil && counting,
             serverVersion: version,
             statusSummary: statusParts.joined(separator: " · ")
         )
@@ -504,14 +510,14 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         }
         if let plugin = account.quotaPlugin {
             let json = try await management("/plugins/\(plugin)/quota", revision: rev, method: "POST", body: ["auth_index": index])
-            let quota = AccountQuota(provider: "plugin", json: json)
-            return quota.windows.isEmpty ? nil : quota
+            return AccountQuota(provider: "plugin", json: json)
         }
         var header = ["Authorization": "Bearer $TOKEN$", "Accept": "application/json"]
         if account.providerKind == .gemini || account.providerKind == .antigravity {
             // Google Cloud Code quota summary; CLIProxyAPI substitutes the stored OAuth token for $TOKEN$.
             header["Content-Type"] = "application/json"
             var lastCode = 0
+            var empty: AccountQuota?
             for endpoint in [
                 "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
                 "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
@@ -520,9 +526,11 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
                 lastCode = code
                 if (200..<300).contains(code), let json {
                     let quota = AccountQuota(provider: account.providerKind.rawIdentifier, json: json)
-                    return quota.windows.isEmpty ? nil : quota
+                    guard quota.windows.isEmpty else { return quota }
+                    empty = quota
                 }
             }
+            if let empty { return empty }
             throw SourceError.server(lastCode, "Quota unavailable")
         }
         let url: String
@@ -588,7 +596,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         if account.providerKind == .claude, quotaJSON["claude_profile"] != nil, let livePlan = rawQuota.plan {
             lock.withLock { claudeLivePlan[index] = livePlan }
         }
-        let quota = rawQuota.plan == nil && account.plan != nil
+        return rawQuota.plan == nil && account.plan != nil
             ? AccountQuota(
                 windows: rawQuota.windows,
                 plan: account.plan,
@@ -598,8 +606,6 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
                 resetOptions: rawQuota.resetOptions
             )
             : rawQuota
-        guard !quota.windows.isEmpty else { return nil }
-        return quota
     }
 
     func consumeQuotaReset(for account: PoolAccount, option: QuotaResetOption, requestID: String) async throws -> String {

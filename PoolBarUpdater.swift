@@ -245,6 +245,8 @@ final class AppUpdater {
                 pw.close()
                 self.progressWindow = nil
                 self.isInstalling = false
+                // PoolBar does not quit while a sheet is open.
+                for window in NSApp.windows { window.attachedSheet.map { window.endSheet($0, returnCode: .cancel) } }
                 NSApp.terminate(nil)
             } catch {
                 pw.close()
@@ -308,8 +310,7 @@ final class AppUpdater {
 
         let pid = ProcessInfo.processInfo.processIdentifier
         let script = """
-        i=0
-        while kill -0 \(pid) 2>/dev/null && [ "$i" -lt 150 ]; do sleep 0.2; i=$((i+1)); done
+        while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done
         rm -rf "$1.old"
         if mv "$1" "$1.old"; then
           if mv "$2" "$1"; then
@@ -387,11 +388,16 @@ final class AppUpdater {
     }
 
     private func showAlert(title: String, detail: String) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = detail
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+        // Not in the task that calls this, for the same reason as the update prompt.
+        RunLoop.main.perform {
+            MainActor.assumeIsolated {
+                let alert = NSAlert()
+                alert.messageText = title
+                alert.informativeText = detail
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        }
     }
 }
 

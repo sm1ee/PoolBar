@@ -347,11 +347,13 @@ enum AgentSkillInstaller {
         return url
     }
 
-    static func commandLinkInstalled(home: URL = defaultHome, launcher: URL? = bundledLauncher) -> Bool {
-        let location = commandLinkLocation(home: home)
-        guard let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: location.path) else { return false }
-        guard let launcher else { return true }
-        return URL(fileURLWithPath: destination).standardizedFileURL.path == launcher.standardizedFileURL.path
+    /// The link that makes this app the `poolbar` command: the one that PoolBar makes, or the one from Homebrew.
+    static func commandLink(home: URL = defaultHome, homebrew: [String] = ["/opt/homebrew/bin/poolbar", "/usr/local/bin/poolbar"], launcher: URL? = bundledLauncher) -> URL? {
+        ([commandLinkLocation(home: home)] + homebrew.map(URL.init(fileURLWithPath:))).first { location in
+            guard let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: location.path) else { return false }
+            guard let launcher else { return true }
+            return URL(fileURLWithPath: destination).standardizedFileURL.path == launcher.standardizedFileURL.path
+        }
     }
 
     /// Points ~/.local/bin/poolbar at the bundle launcher. Refuses to replace a real file.
@@ -371,12 +373,12 @@ enum AgentSkillInstaller {
 
     // MARK: Helpers
 
+    /// Another author can use the name too. Each PoolBar skill says `author: PoolBar` under `metadata:`.
     static func isPoolBarSkill(_ text: String) -> Bool {
         guard text.hasPrefix("---") else { return false }
         let header = text.dropFirst(3).components(separatedBy: "\n---").first ?? ""
-        return header.split(separator: "\n").contains { line in
-            line.trimmingCharacters(in: .whitespaces) == "name: \(skillName)"
-        }
+        let lines = header.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        return lines.contains("name: \(skillName)") && lines.contains("author: PoolBar")
     }
 
     /// Integer `version:` from the SKILL.md front matter (under `metadata:`), or nil.

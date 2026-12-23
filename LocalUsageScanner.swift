@@ -168,9 +168,17 @@ enum LocalUsageScanner {
     struct CodexParseState: Equatable {
         var activeModel = "gpt-5-codex"
         var lastTotal: Int?
+        /// The session of this file, when it is a fork or a sub-agent.
+        var forkID: String?
+        var turnID: String?
 
         mutating func consume(_ obj: [String: Any]) -> LocalTokenRecord? {
             if let payload = obj["payload"] as? [String: Any] {
+                // The first `session_meta` is the session of the file. The one of its parent follows.
+                if forkID == nil, obj["type"] as? String == "session_meta", payload["forked_from_id"] is String {
+                    forkID = payload["id"] as? String
+                }
+                if let id = payload["turn_id"] as? String, UUID(uuidString: id) != nil { turnID = id }
                 if let m = payload["model"] as? String, !m.isEmpty { activeModel = m }
                 if let ctx = payload["turn_context"] as? [String: Any], let m = ctx["model"] as? String, !m.isEmpty {
                     activeModel = m
@@ -184,11 +192,14 @@ enum LocalUsageScanner {
 
             guard let timestamp = quotaDate(obj["timestamp"]) else { return nil }
             let total = quotaInt((info["total_token_usage"] as? [String: Any])?["total_tokens"])
-            let previousTotal = lastTotal
+            let previousTotal = lastTotal ?? 0
             if let total {
-                guard total >= 0 else { return nil }
-                if let previousTotal, total <= previousTotal { return nil }
+                guard total >= 0, total != lastTotal else { return nil }
+                lastTotal = total
             }
+            // A fork starts with a copy of its parent's turns under new times. The ids are UUIDv7,
+            // so a copied turn sorts before the session that it was copied into.
+            if let forkID, let turnID, turnID < forkID { return nil }
             let tsPart: String = {
                 if let s = obj["timestamp"] as? String, !s.isEmpty { return s }
                 return String(Int64(timestamp.timeIntervalSince1970 * 1000))
@@ -205,20 +216,18 @@ enum LocalUsageScanner {
                        timestamp: timestamp, model: activeModel, inputTokens: max(0, rawIn - cached - written),
                        outputTokens: out, cacheReadTokens: cached, cacheWriteTokens: written, dedupKey: dedupKey
                    ) {
-                    if let total { lastTotal = total }
                     return record
                 }
+                // A sum without parts is no request: Codex sets its counter to the window size after a context-window error.
+                if lastUsage["total_tokens"] != nil { return nil }
             }
             // An empty last_token_usage is equivalent to missing detail. Use the
             // increase in the cumulative counter, including across append scans.
-            guard let total else { return nil }
-            let delta = total - (previousTotal ?? 0)
-            guard delta > 0 else { return nil }
-            lastTotal = total
+            guard let total, total > previousTotal else { return nil }
             return LocalTokenRecord(
                 timestamp: timestamp,
                 model: activeModel,
-                inputTokens: delta,
+                inputTokens: total - previousTotal,
                 outputTokens: 0,
                 cacheReadTokens: 0,
                 cacheWriteTokens: 0,
@@ -232,7 +241,7 @@ enum LocalUsageScanner {
         var state = CodexParseState()
         var records: [LocalTokenRecord] = []
         text.enumerateLines { line, _ in
-            guard line.contains("token_count") || line.contains("\"model\""),
+            guard line.contains("token_count") || line.contains("\"model\"") || line.contains("session_meta"),
                   let data = line.data(using: .utf8),
                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let rec = state.consume(obj),
@@ -527,6 +536,7 @@ final class LocalUsageIndex: @unchecked Sendable {
     private static let tokenCountNeedle = Array("\"token_count\"".utf8)
     private static let turnContextNeedle = Array("\"turn_context\"".utf8)
     private static let modelNeedle = Array("\"model\"".utf8)
+    private static let sessionMetaNeedle = Array("\"session_meta\"".utf8)
 
     private let queue: DispatchQueue
     private var files: [String: FileEntry] = [:]
@@ -651,6 +661,7 @@ final class LocalUsageIndex: @unchecked Sendable {
                 return Self.contains(head, Self.assistantNeedle) || Self.contains(head, Self.usageNeedle)
             case .codex:
                 return Self.contains(head, Self.tokenCountNeedle) || Self.contains(head, Self.turnContextNeedle)
+                    || Self.contains(head, Self.sessionMetaNeedle)
             }
         }
         let readTo = Self.readLines(fd: fd, from: entry.offset, keepLongLine: keepLongLine) { line in
@@ -665,6 +676,7 @@ final class LocalUsageIndex: @unchecked Sendable {
             case .codex:
                 guard Self.contains(line, Self.tokenCountNeedle)
                     || Self.contains(line, Self.turnContextNeedle)
+                    || Self.contains(line, Self.sessionMetaNeedle)
                     || (line.count <= 262_144 && Self.contains(line, Self.modelNeedle)) else { return }
                 parsed = autoreleasepool { Self.jsonObject(line).flatMap { entry.codexState.consume($0) } }
             }

@@ -8,6 +8,8 @@ private final class SlowUsageProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     private var pending: DispatchWorkItem?
+    /// The usage answers wait until this is false.
+    nonisolated(unsafe) static var counting = false
 
     override func startLoading() {
         let url = request.url!
@@ -32,8 +34,11 @@ private final class SlowUsageProtocol: URLProtocol {
             self.client?.urlProtocolDidFinishLoading(self)
         }
         pending = reply
-        let delay = url.lastPathComponent.hasPrefix("get_usage_") ? 2.0 : 0
-        DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: reply)
+        let isUsage = url.lastPathComponent.hasPrefix("get_usage_")
+        @Sendable func send() {
+            if isUsage && Self.counting { DispatchQueue.global().asyncAfter(deadline: .now() + 0.05, execute: send) } else { reply.perform() }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + (isUsage ? 2 : 0), execute: send)
     }
 
     override func stopLoading() { pending?.cancel() }
@@ -137,12 +142,15 @@ private final class DirectFailureProtocol: URLProtocol {
     nonisolated(unsafe) static var body = ""
     nonisolated(unsafe) static var timeout: TimeInterval = 0
     nonisolated(unsafe) static var queries: Set<String> = []
+    /// Runs before each answer.
+    nonisolated(unsafe) static var meanwhile: () -> Void = {}
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
 
     override func startLoading() {
         Self.requests += 1
+        Self.meanwhile()
         Self.timeout = request.timeoutInterval
         Self.queries.insert(request.url?.query ?? "")
         guard !Self.offline else {
@@ -770,6 +778,15 @@ struct PoolBarTests {
         """
         let deltas = LocalUsageScanner.parseCodexJSONL(incompleteDetail, since: now.addingTimeInterval(-86400))
         assert(deltas.map(\.totalTokens) == [450, 20])
+        // After a context-window error Codex sets its counter to the window size: up from 101,000, or down from 505,000. That is no request
+        func tokenCount(_ total: Int, input: Int = 100_000, output: Int = 1_000, last: Int = 101_000) -> String {
+            #"{"timestamp":"2026-12-05T22:20:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":\#(total)},"last_token_usage":{"input_tokens":\#(input),"output_tokens":\#(output),"total_tokens":\#(last)}}}}"#
+        }
+        for (before, last) in [(101_000, 157_400), (505_000, 0)] {
+            let lines = [tokenCount(before), tokenCount(258_400, input: 0, output: 0, last: last), tokenCount(359_400)]
+            let counted = LocalUsageScanner.parseCodexJSONL(lines.joined(separator: "\n"), since: now.addingTimeInterval(-86400))
+            assert(counted.map(\.totalTokens) == [101_000, 101_000], "\(before)")
+        }
         let mixedLogs = """
         {"timestamp":"2026-12-05T22:15:00Z","usage":{"input_tokens":1e90,"output_tokens":5}}
         {"timestamp":"2026-12-05T22:16:00Z","usage":{"input_tokens":-1,"output_tokens":50}}
@@ -966,6 +983,17 @@ struct PoolBarTests {
             "balance_infos": [["currency": "USD", "total_balance": "12.50"]],
         ], now: now)
         assert(deepSeek.windows.first?.remaining == 100 && deepSeek.balance == "$12.50 USD")
+        // One balance per currency: an empty one that comes first does not hide the money in the other.
+        let twoCurrencies = AccountQuota(provider: "deepseek", json: [
+            "is_available": true,
+            "balance_infos": [["currency": "USD", "total_balance": "0.00"], ["currency": "CNY", "total_balance": "110.00"]],
+        ], now: now)
+        assert(twoCurrencies.windows.first?.remaining == 100 && twoCurrencies.balance == "¥110.00 CNY")
+        let noMoney = AccountQuota(provider: "deepseek", json: [
+            "is_available": false,
+            "balance_infos": [["currency": "USD", "total_balance": "0.00"], ["currency": "CNY", "total_balance": "0.00"]],
+        ], now: now)
+        assert(noMoney.windows.first?.remaining == 0 && noMoney.balance == "$0.00 USD")
 
         let resumedCopy = LocalUsageScanner.parseClaudeJSONL(claudeJSONL, since: now.addingTimeInterval(-86_400))
         assert(LocalUsageScanner.deduplicated(claudeRecs + resumedCopy).count == 2)
@@ -1034,6 +1062,19 @@ struct PoolBarTests {
         appendText(hourWrite + "\n", to: claudeFile)
         let scan7 = await index.overview(period: .week, now: now, roots: roots)
         assert(abs((scan7?.estimatedCost ?? 0) - (scan6?.estimatedCost ?? 0) - 21) < 0.0001)
+        // A fork or a sub-agent copies the turns of its parent under new times. Only its own turns are new
+        let forkRoot = tmpHome.appendingPathComponent("fork")
+        try? fm.createDirectory(at: forkRoot, withIntermediateDirectories: true)
+        appendText([
+            #"{"timestamp":"2026-12-05T22:20:00Z","type":"session_meta","payload":{"id":"01a2a4c0-9142-7612-9759-1e6a5000c853","forked_from_id":"01a2a4c0-6657-7b60-a2b7-7787de64e87f"}}"#,
+            #"{"timestamp":"2026-12-05T22:20:00Z","type":"session_meta","payload":{"id":"01a2a4c0-6657-7b60-a2b7-7787de64e87f"}}"#,
+            #"{"timestamp":"2026-12-05T22:20:00Z","type":"turn_context","payload":{"turn_id":"01a2a4c0-66ab-73b0-b937-21308d517629","model":"gpt-5.2-codex"}}"#,
+            tokenCount(101_000), tokenCount(202_000),
+            #"{"timestamp":"2026-12-05T22:20:00Z","type":"turn_context","payload":{"turn_id":"01a2a4c0-9706-7c20-88ce-d54628314738","model":"gpt-5.2-codex"}}"#,
+            tokenCount(303_000), "",
+        ].joined(separator: "\n"), to: forkRoot.appendingPathComponent("rollout-2.jsonl"))
+        let forked = await LocalUsageIndex().overview(period: .week, now: now, roots: LocalUsageRoots(claudeProjects: [], codexSessions: [forkRoot], ompHome: nil))
+        assert(forked?.totalRequests == 1 && forked?.totalTokens == 101_000)
         // The log folder can be a symlink, and Codex moves archived threads to a folder of their own
         let movedHome = tmpHome.appendingPathComponent("moved")
         let archive = movedHome.appendingPathComponent(".codex/archived_sessions")
@@ -1152,10 +1193,26 @@ struct PoolBarTests {
         assert(joinServerURL(URL(string: "http://127.0.0.1:2455")!, "/api/dashboard/overview?timeframe=1d")?.absoluteString == "http://127.0.0.1:2455/api/dashboard/overview?timeframe=1d")
         assert(buildPercentEncodedQuery([("refresh_token", "ab+c/d=e&f g")]) == "refresh_token=ab%2Bc%2Fd%3De%26f%20g")
 
-        let weeklyLow = QuotaWindow(label: "Weekly", remaining: 20, reset: now.addingTimeInterval(3 * 86_400), duration: 604_800)
-        let alertBefore = lowQuotaAlertKeys(accountID: "acct", windows: [QuotaWindow(label: "5h", remaining: 80, reset: now.addingTimeInterval(3_600), duration: 18_000), weeklyLow], now: now)
-        let alertAfter = lowQuotaAlertKeys(accountID: "acct", windows: [QuotaWindow(label: "5h", remaining: 95, reset: now.addingTimeInterval(5 * 3_600), duration: 18_000), weeklyLow], now: now)
-        assert(alertBefore != nil && alertBefore?.low == alertAfter?.low && alertBefore?.remaining == 20)
+        // One alert for each limit and reset time. A new 5h limit next to it, or a reset time that moves by a second around half past, does not repeat it
+        var shownAlerts: [String: Double] = [:]
+        let halfPast = Date(timeIntervalSince1970: (now.timeIntervalSince1970 / 3_600).rounded(.down) * 3_600 + 72 * 3_600 + 1_800)
+        func weeklyAlert(_ left: Double, reset: Date? = nil, fiveHours: Double = 80, at time: Date? = nil) -> String? {
+            lowQuotaAlertToDeliver(accountID: "acct", windows: [
+                QuotaWindow(label: "5h", remaining: fiveHours, reset: (time ?? now).addingTimeInterval(3_600), duration: 18_000),
+                QuotaWindow(label: "Weekly", remaining: left, reset: reset ?? halfPast, duration: 604_800),
+            ], shown: &shownAlerts, now: time ?? now)?.key
+        }
+        assert(weeklyAlert(31) == nil && weeklyAlert(20) == "low30|acct|Weekly" && weeklyAlert(20, fiveHours: 95) == nil)
+        assert(weeklyAlert(19, reset: halfPast.addingTimeInterval(-1)) == nil && weeklyAlert(19, reset: halfPast.addingTimeInterval(1)) == nil)
+        assert(weeklyAlert(9) == "low10|acct|Weekly" && weeklyAlert(8) == nil && weeklyAlert(15) == nil)
+        assert(weeklyAlert(60) == nil && shownAlerts.isEmpty && weeklyAlert(5) == "low10|acct|Weekly" && weeklyAlert(20) == nil)
+        assert(weeklyAlert(20, reset: halfPast.addingTimeInterval(604_800), at: halfPast.addingTimeInterval(60)) == "low30|acct|Weekly")
+        // A balance has no reset time. It can alert again on the next day
+        func balanceAlert(_ time: Date) -> String? {
+            lowQuotaAlertToDeliver(accountID: "acct", windows: [QuotaWindow(label: "Balance", remaining: 12, reset: nil, duration: nil)], shown: &shownAlerts, now: time)?.key
+        }
+        let midnight = Date(timeIntervalSince1970: (now.timeIntervalSince1970 / 86_400).rounded(.down) * 86_400)
+        assert(balanceAlert(midnight) == "low30|acct|Balance" && balanceAlert(midnight.addingTimeInterval(86_399)) == nil && balanceAlert(midnight.addingTimeInterval(86_400)) != nil)
 
         for raw in ["2026-12-11T14:59:59Z", "2026-12-11T14:59:59.943648+00:00", "2026-12-11T23:59:59.5-05:00", "2024-02-29T00:00:00Z", "1999-12-31T23:59:59.123Z"] {
             let expected = ISO8601DateFormatter.fractional.date(from: raw) ?? ISO8601DateFormatter.standard.date(from: raw)
@@ -1264,7 +1321,7 @@ struct PoolBarTests {
         ]]])
         assert(written?.totalTokens == 1_000_000 && written?.cacheWriteTokens == 600_000)
 
-        // 4. LocalUsageScanner empty message.id falls back to requestId + Codex non-increasing total ignored
+        // 4. LocalUsageScanner empty message.id falls back to requestId + a repeated Codex total is ignored, a lower one starts again
         let claudeEmptyMsgID: [String: Any] = [
             "timestamp": "2026-12-07T00:00:00Z",
             "requestId": "req-fallback-1",
@@ -1276,7 +1333,8 @@ struct PoolBarTests {
         let ev2: [String: Any] = ["type": "event_msg", "timestamp": 1_800_000_010, "payload": ["type": "token_count", "info": ["total_token_usage": ["total_tokens": 400], "last_token_usage": ["input_tokens": 100, "output_tokens": 100]]]]
         let rec1 = codexState.consume(ev1)
         assert(rec1 != nil && rec1?.dedupKey?.contains("|500") == true && rec1?.dedupKey != "codex:|500")
-        assert(codexState.consume(ev2) == nil)
+        assert(codexState.consume(ev1) == nil)
+        assert(codexState.consume(ev2)?.totalTokens == 200 && codexState.consume(ev2) == nil)
 
         // 5. Deduplication: disabled server account must not hide active Direct account; aliased codex-lb matches by email in detailSubtitle
         let directActive = PoolAccount(
@@ -1323,16 +1381,17 @@ struct PoolBarTests {
         let expLatest = DirectOAuthTokens(accessToken: "newer-but-expired", expiresAt: now.addingTimeInterval(-10))
         assert(DirectProviderService.sharedTokenDecision(current: curTok, isShared: true, latest: expLatest, forceRefresh: false, now: now) == .expired)
 
-        // 7. lowQuotaAlertKeys ignores already-expired windows
+        // 7. No alert for a limit that has already reset
+        var noAlerts: [String: Double] = [:]
         let expiredZero = QuotaWindow(label: "5h", remaining: 0, reset: now.addingTimeInterval(-60), duration: 18_000)
-        assert(lowQuotaAlertKeys(accountID: "acct", windows: [expiredZero], now: now) == nil)
+        assert(lowQuotaAlertToDeliver(accountID: "acct", windows: [expiredZero], shown: &noAlerts, now: now) == nil)
         // A spent Claude credit cap is overflow money, not plan quota: the Weekly window still drives the alert
-        let spentCredits = lowQuotaAlertKeys(accountID: "acct", windows: [
+        let spentCredits = lowQuotaAlertToDeliver(accountID: "acct", windows: [
             QuotaWindow(label: "5h", remaining: 74, reset: now.addingTimeInterval(3_600), duration: 18_000),
             QuotaWindow(label: "Weekly", remaining: 29, reset: now.addingTimeInterval(86_400), duration: 604_800),
             QuotaWindow(label: "Extra usage", remaining: 0, reset: now.addingTimeInterval(20 * 86_400), duration: 31 * 86_400),
-        ], now: now)
-        assert(spentCredits?.remaining == 29 && spentCredits?.low.contains("|Weekly|") == true && spentCredits?.window.label == "Weekly")
+        ], shown: &noAlerts, now: now)
+        assert(spentCredits?.remaining == 29 && spentCredits?.key == "low30|acct|Weekly" && spentCredits?.window.label == "Weekly")
 
         // 8. v0.5.9: EasyCLIProxyAPI embedded quota/model_quotas parser & Codable round-trip
         let futureResetSec = Int(now.addingTimeInterval(3600 * 48).timeIntervalSince1970)
@@ -1612,7 +1671,17 @@ struct PoolBarTests {
             assert(AgentSkillInstaller.skillVersion("---\nname: poolbar\nmetadata:\n  version: '4'\n---\n") == 4)
             assert(AgentSkillInstaller.freshness(installed: skill(1), shipped: skill(2)) == .outdated)
             assert(AgentSkillInstaller.freshness(installed: "---\nname: poolbar\n---\nold", shipped: skill(1)) == .outdated)
-            assert(AgentSkillInstaller.isPoolBarSkill("---\nname: poolbar\ndescription: x\n---\nbody"))
+            // The command is this app's own link in ~/.local/bin, or the link that Homebrew makes to the same launcher
+            let launcher = root.appendingPathComponent("PoolBar.app/Contents/Resources/poolbar"), brewed = root.appendingPathComponent("homebrew/bin/poolbar")
+            func commandLink(_ launcher: URL) -> String? { AgentSkillInstaller.commandLink(home: home, homebrew: [brewed.path], launcher: launcher)?.path }
+            try fm.createDirectory(at: brewed.deletingLastPathComponent(), withIntermediateDirectories: true)
+            assert(commandLink(launcher) == nil)
+            try fm.createSymbolicLink(at: brewed, withDestinationURL: launcher)
+            assert(commandLink(launcher) == brewed.path && commandLink(root.appendingPathComponent("Other.app/poolbar")) == nil)
+            try AgentSkillInstaller.installCommandLink(home: home, launcher: launcher)
+            assert(commandLink(launcher) == AgentSkillInstaller.commandLinkLocation(home: home).path)
+            // Another author can use this name too. That skill is not PoolBar's to replace or remove
+            assert(AgentSkillInstaller.isPoolBarSkill(skill(1)) && !AgentSkillInstaller.isPoolBarSkill("---\nname: poolbar\ndescription: x\n---\nbody"))
             assert(!AgentSkillInstaller.isPoolBarSkill("# name: poolbar"))
             assert(AgentSkillInstaller.relativePath(from: URL(fileURLWithPath: "/h/.config/devin/skills"), to: URL(fileURLWithPath: "/h/.agents/skills/poolbar")) == "../../../.agents/skills/poolbar")
         } catch { assertionFailure("agent skill installer: \(error)") }
@@ -1632,6 +1701,15 @@ struct PoolBarTests {
             assert(version.flatMap { pinned[$0] } == digest,
                    "skills/poolbar/SKILL.md changed: bump metadata.version and pin the new SHA-256 (\(digest)) here")
         } catch { assertionFailure("bundled skill: \(error)") }
+
+        // A status page that cannot be read says nothing about a known incident
+        func incident(_ provider: ProviderKind) -> ProviderIncident {
+            ProviderIncident(provider: provider, severity: .major, description: "Down", pageURL: URL(string: "https://example.com")!)
+        }
+        assert(ProviderStatusMonitor.incidents(
+            after: [.claude: .failed, .codex: .operational, .copilot: .incident(incident(.copilot))],
+            known: [.claude: incident(.claude), .codex: incident(.codex)]
+        ) == [.claude: incident(.claude), .copilot: incident(.copilot)])
 
         print("PoolBarTests passed")
     }
@@ -1874,7 +1952,7 @@ struct PoolBarTests {
         let overflowQuota = AccountQuota(windows: [
             QuotaWindow(label: "Weekly", remaining: 80, reset: nil, duration: 604_800),
             QuotaWindow(label: "Extra usage", remaining: 0, reset: nil, duration: nil),
-        ])
+        ] + ["Opus", "Sonnet", "Cowork", "Apps"].map { QuotaWindow(label: $0, remaining: 70, reset: nil, duration: nil) })
         let hour = Date(timeIntervalSince1970: 1_800_000_000)
         let overview = UsageOverview(totalRequests: 3, successCount: 3, failureCount: 0, canceledCount: 0,
                                      totalTokens: 50301, estimatedCost: 1.59, pricedRequests: 3,
@@ -1883,7 +1961,8 @@ struct PoolBarTests {
         let cache = PoolBarRuntimeCache(
             fetchedAt: Date(), usagePeriodRaw: UsagePeriod.day.rawValue, accounts: [account, overflow],
             quotas: [overflow.id: overflowQuota], quotaErrors: [], accountUsage: [account.id: usage],
-            overview: overview, overviewIsLocalCLI: false, sourceHealth: [:], providerIncidents: [:]
+            overview: overview, overviewIsLocalCLI: false, sourceHealth: [:], providerIncidents: [:],
+            usageFetchedAt: Date().addingTimeInterval(-7_200)
         )
         let url = support.appendingPathComponent("PoolBar/runtime-cache.json")
         let original = try encoder.encode(cache)
@@ -1922,6 +2001,14 @@ struct PoolBarTests {
         let summary = status["summary"] as! [String: Any]
         assert(summary["active_accounts"] as? Int == 1 && summary["attention_accounts"] as? Int == 1)
         assert(summary["low_quota_accounts"] as? Int == 1)
+        // The table shows every limit: the last one can be the one that is used up
+        let table = try String(decoding: output(["status", "--cached"]), as: UTF8.self)
+        assert(["7d 80%", "Extra usage 0%", "Opus 70%", "Sonnet 70%", "Cowork 70%", "Apps 70%"].allSatisfy(table.contains), table)
+        // Usage totals can be older than the limits
+        func age(_ answer: [String: Any]) -> Double? { (answer["cache"] as? [String: Any])?["age_seconds"] as? Double }
+        assert((age(status) ?? 9_999) < 60 && (age(day) ?? 0) >= 7_200)
+        let totals = try String(decoding: output(["usage", "--days", "1", "--cached"]), as: UTF8.self)
+        assert(totals.components(separatedBy: "\n")[0].hasSuffix("$1.59 · cache 2h 0m old"), totals)
         assert((try? Data(contentsOf: url)) == original)
 
         let app = PoolBarStore()
@@ -1938,6 +2025,11 @@ struct PoolBarTests {
         UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain)
         let removed = PoolBarStore(mode: .cli)
         assert(removed.accounts.isEmpty && removed.fetchedAt == .distantPast && removed.overview == nil)
+        // A removed server leaves no password and no session behind
+        let secrets = [EasyCLIProxyAPIClient.passwordKey(for: server.id), EasyCLIProxyAPIClient.sessionCookieKey(for: server.id)]
+        for key in secrets { PoolBarKeychain.save("[]", account: key) }
+        removed.removeServerSource(id: server.id)
+        assert(secrets.allSatisfy { PoolBarKeychain.read(account: $0) == nil })
         assert(watch.watchSettingsChanged)
         await watch.refresh()
         assert((try? Data(contentsOf: url)) == original)
@@ -1978,10 +2070,24 @@ struct PoolBarTests {
         let skillCopy = AgentSkillInstaller.canonicalDirectory(home: skillHome)
         let skillLink = AgentSkillInstaller.linkLocation(for: AgentSkillInstaller.target(id: "claude")!, home: skillHome)
         for folder in [skillCopy, skillLink.deletingLastPathComponent()] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
-        try "---\nname: poolbar\n---\n".write(to: skillCopy.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        let ownSkill = "---\nname: poolbar\nmetadata:\n  author: PoolBar\n  version: \"2\"\n---\n"
+        try (ownSkill + "edited").write(to: skillCopy.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
         try fm.createSymbolicLink(at: skillLink, withDestinationURL: skillCopy)
         _ = try output(["skill", "uninstall", "--agent", "claude"])
         assert(!fm.fileExists(atPath: skillLink.path) && fm.fileExists(atPath: skillCopy.path))
+        // `skill install --agent` links that agent. Only `skill install` alone replaces the user's edits
+        let shippedSkill = Bundle.main.resourceURL!.appendingPathComponent("skills/poolbar")
+        let ownsShippedSkill = !fm.fileExists(atPath: shippedSkill.path)
+        if ownsShippedSkill {
+            try fm.createDirectory(at: shippedSkill, withIntermediateDirectories: true)
+            try ownSkill.write(to: shippedSkill.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        }
+        defer { if ownsShippedSkill { try? fm.removeItem(at: shippedSkill.deletingLastPathComponent()) } }
+        for (arguments, edited) in [(["--agent", "claude"], true), (["--universal-only"], false)] {
+            try (ownSkill.replacingOccurrences(of: "\"2\"", with: "\"99\"") + "edited").write(to: skillCopy.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+            _ = try output(["skill", "install"] + arguments)
+            assert(AgentSkillInstaller.skillText(in: skillCopy)?.hasSuffix("edited") == edited && fm.fileExists(atPath: skillLink.path), "\(arguments)")
+        }
 
         var slow = server
         slow.baseURL = "https://poolbar.invalid"
@@ -2001,7 +2107,7 @@ struct PoolBarTests {
         let probe = try await proxied.fetchSnapshot(period: .day, includeQuotas: true)
         assert(probe.quotas.values.first?.windows.first?.remaining == 5 && probe.partialQuotaIDs.isEmpty)
         // The next tick reads the same old traffic headers, which must not roll the direct answer back
-        let afterProbe = try await proxied.fetchSnapshot(period: .day, includeQuotas: false)
+        let afterProbe = try await proxied.fetchSnapshot(period: .day, includeQuotas: false, since: probe.quotas.compactMapValues(\.readAt))
         assert(afterProbe.quotas.isEmpty)
         // One rate-limited account must not keep the accounts behind it from their direct answers
         OldTrafficProtocol.indexes = ["1", "2", "3"]
@@ -2016,6 +2122,13 @@ struct PoolBarTests {
         OldTrafficProtocol.provider = "xai"
         let xai = try await proxied.fetchSnapshot(period: .day, includeQuotas: true)
         assert(xai.quotas.values.first?.windows.map(\.label) == ["Weekly", "Monthly"])
+        // An answer without limits is still an answer. The old numbers stay, but they must not look new
+        OldTrafficProtocol.answer = "{}"
+        let nothing = try await proxied.fetchSnapshot(period: .day, includeQuotas: true, since: xai.quotas.compactMapValues(\.readAt))
+        assert(nothing.quotas.values.first?.windows.isEmpty == true && nothing.partialQuotaIDs.isEmpty && nothing.liveQuotasFetched)
+        assert(nothing.quotas.values.first?.leavesOldLimits(of: xai.quotas.values.first) == true)
+        assert(nothing.quotas.values.first?.leavesOldLimits(of: nil) == false && xai.quotas.values.first?.leavesOldLimits(of: xai.quotas.values.first) == false)
+        OldTrafficProtocol.answer = nil
         // CLIProxyAPI puts the ChatGPT workspace and plan in `id_token`, and says itself when an account needs a new sign-in
         OldTrafficProtocol.provider = "codex"
         OldTrafficProtocol.fields = ["id_token": ["chatgpt_account_id": "workspace-1", "plan_type": "team"], "quota_plugin_id": "sample",
@@ -2035,13 +2148,16 @@ struct PoolBarTests {
         }
         OldTrafficProtocol.answer = #"{"code":"nothing_to_reset","windows_reset":0}"#
         await assertNotUsed { try await proxied.consumeQuotaReset(for: codex, option: reset(.codexCredit(creditID: "c")), requestID: "r") }
-        // Before that, `poolbar reset` reads this account alone. A rate limit of another one does not matter
+        // Before that, `poolbar reset` reads this account alone. A rate limit of another one does not matter, and an answer without limits is no answer
         OldTrafficProtocol.indexes = ["1", "2"]
         OldTrafficProtocol.limited = "1"
         OldTrafficProtocol.asked = []
         OldTrafficProtocol.answer = #"{"rate_limit":{"secondary_window":{"used_percent":99.5,"limit_window_seconds":604800,"reset_at":1830000000}}}"#
         let live = try await proxied.liveQuota(accountID: "cpa:fixture:2")
         assert(live.account.authIndex == "2" && live.quota.windows.map(\.remaining) == [0.5] && OldTrafficProtocol.asked == ["2"])
+        OldTrafficProtocol.answer = "{}"
+        let unlimited = try await proxied.liveQuota(accountID: "cpa:fixture:2").quota
+        assert(unlimited.windows.isEmpty && unlimited.resetOptions.isEmpty)
         let gone = try? await proxied.liveQuota(accountID: "cpa:fixture:3")
         assert(gone == nil)
         (OldTrafficProtocol.indexes, OldTrafficProtocol.limited, OldTrafficProtocol.answer) = (["1"], "", nil)
@@ -2115,6 +2231,7 @@ struct PoolBarTests {
         }
         try await directAccountStateTests(service: service, home: URL(fileURLWithPath: home))
         try await resetCommandTests(home: URL(fileURLWithPath: home))
+        try await sharedCacheTests(cache: url)
         defaults["poolbar.directAccounts.v1"] = try encoder.encode([DirectAccountRecord]())
         UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain)
 
@@ -2331,6 +2448,109 @@ struct PoolBarTests {
         print("Reset command tests passed")
     }
 
+    /// The app and each command are processes of their own, and they share one cache file.
+    @MainActor
+    static func sharedCacheTests(cache url: URL) async throws {
+        func set(_ servers: [PoolServerSourceConfig], _ records: [DirectAccountRecord]) throws {
+            var defaults = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+            defaults["poolbar.serverSources.v1"] = try JSONEncoder().encode(servers)
+            defaults["poolbar.directAccounts.v1"] = try JSONEncoder().encode(records)
+            UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain)
+        }
+        defer { try? set([], []) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ResetCreditProtocol.self]
+        let service = DirectProviderService(sessionConfiguration: config)
+        func process() -> PoolBarStore { PoolBarStore(mode: .cli, directService: service, serverSession: { config }) }
+        func left(_ store: PoolBarStore, _ id: String, _ label: String) -> Double? { store.quotas[id]?.windows.first { $0.label == label }?.remaining }
+
+        // A command asks for the limits. The next tick of the app asks nothing, and must not write its older answer over the new one
+        let record = DirectAccountRecord(provider: .codex, email: "dev@example.com")
+        service.saveTokens(DirectOAuthTokens(accessToken: "fixture"), for: record.id)
+        try set([], [record])
+        let direct = "direct:\(record.id)"
+        ResetCreditProtocol.used = ["5h": 3, "Weekly": 50]
+        let app = process()
+        await app.refresh(forceQuotas: true)
+        ResetCreditProtocol.used["Weekly"] = 10
+        await process().refresh(forceQuotas: true)
+        await app.refresh()
+        assert(left(app, direct, "Weekly") == 90 && left(process(), direct, "Weekly") == 90)
+        // The same when the command asks while the app still waits for its own answer
+        ResetCreditProtocol.used["Weekly"] = 100
+        ResetCreditProtocol.holdsNext = true
+        let early = Task { await app.refresh(forceQuotas: true) }
+        while ResetCreditProtocol.holdsNext { try await Task.sleep(for: .milliseconds(5)) }
+        ResetCreditProtocol.used["Weekly"] = 0
+        await process().refresh(forceQuotas: true)
+        ResetCreditProtocol.held = false
+        await early.value
+        assert(left(app, direct, "Weekly") == 100 && left(process(), direct, "Weekly") == 100)
+        // A clock that was wrong left a time in the future. That must not stop the next answers
+        let saved = try JSONDecoder().decode(PoolBarRuntimeCache.self, from: Data(contentsOf: url))
+        var future = saved.quotas
+        future[direct]!.readAt = Date().addingTimeInterval(86_400)
+        func write(_ accounts: [PoolAccount], quotas: [String: AccountQuota], usage: [String: AccountUsage] = [:], overview: UsageOverview? = nil, at time: Date = Date()) throws {
+            let cache = PoolBarRuntimeCache(
+                fetchedAt: time, usagePeriodRaw: UsagePeriod.day.rawValue, accounts: accounts, quotas: quotas, quotaErrors: [], accountUsage: usage,
+                overview: overview, overviewIsLocalCLI: false, sourceHealth: [:], providerIncidents: [:]
+            )
+            let data = try JSONEncoder().encode(cache)
+            assert(writeUserOnlyAtomically(data, to: url))
+        }
+        try write(saved.accounts, quotas: future)
+        ResetCreditProtocol.used["Weekly"] = 70
+        await app.refresh(forceQuotas: true)
+        assert(left(app, direct, "Weekly") == 30 && left(process(), direct, "Weekly") == 30)
+
+        // On EasyCLIProxyAPI, traffic between the two answers is older than the second one, also on the ticks after that
+        let server = PoolServerSourceConfig(id: "fixture", kind: .easyCLIProxyAPI, name: "Test", baseURL: "https://poolbar.invalid")
+        let proxied = "cpa:fixture:1"
+        config.protocolClasses = [OldTrafficProtocol.self]
+        (OldTrafficProtocol.provider, OldTrafficProtocol.fields) = ("claude", [:])
+        try set([server], [])
+        let menu = process()
+        await menu.refresh(forceQuotas: true)
+        assert(left(menu, proxied, "5h") == 5)
+        OldTrafficProtocol.observedAt = Date()
+        OldTrafficProtocol.answer = #"{"five_hour":{"utilization":60}}"#
+        await process().refresh(forceQuotas: true)
+        for _ in 1...2 {
+            await menu.refresh()
+            assert(left(menu, proxied, "5h") == 40 && left(process(), proxied, "5h") == 40)
+        }
+        try write(menu.accounts, quotas: menu.quotas.mapValues { quota in
+            var quota = quota
+            quota.readAt = Date().addingTimeInterval(86_400)
+            return quota
+        })
+        OldTrafficProtocol.answer = #"{"five_hour":{"utilization":65}}"#
+        await menu.refresh(forceQuotas: true)
+        assert(left(menu, proxied, "5h") == 35)
+        OldTrafficProtocol.observedAt = Date()
+        await menu.refresh()
+        assert(left(menu, proxied, "5h") == 80)
+        OldTrafficProtocol.answer = nil
+
+        // The server counts for some seconds. Until then the totals of the last refresh stay, with their time
+        config.protocolClasses = [SlowUsageProtocol.self]
+        let hourAgo = Date().addingTimeInterval(-3_600)
+        let totals = UsageOverview(totalRequests: 2, successCount: 2, failureCount: 0, canceledCount: 0, totalTokens: 20, estimatedCost: nil, pricedRequests: nil, timeline: [])
+        let usage = AccountUsage(requests: 2, failures: 0, tokens: 20)
+        try write(menu.accounts, quotas: [:], usage: [proxied: usage], overview: totals, at: hourAgo)
+        SlowUsageProtocol.counting = true
+        let waiting = process()
+        let refresh = Task { await waiting.refresh(usagePeriod: .day) }
+        while waiting.fetchedAt.timeIntervalSince(hourAgo) < 1 { try await Task.sleep(for: .milliseconds(20)) }
+        assert(waiting.overview == totals && waiting.accountUsage[proxied] == usage)
+        assert(abs(waiting.usageFetchedAt.timeIntervalSince(hourAgo)) < 1 && abs(process().usageFetchedAt.timeIntervalSince(hourAgo)) < 1)
+        SlowUsageProtocol.counting = false
+        await refresh.value
+        while waiting.usageFetchedAt != waiting.fetchedAt { try await Task.sleep(for: .milliseconds(20)) }
+        assert(waiting.overview?.totalTokens == 50301 && waiting.accountUsage[proxied]?.tokens == 50301)
+        print("Shared cache tests passed")
+    }
+
     @MainActor
     static func directAccountStateTests(service: DirectProviderService, home: URL) async throws {
         DirectFailureProtocol.offline = false
@@ -2369,6 +2589,17 @@ struct PoolBarTests {
         store.upsertDirectAccount(DirectAccountRecord(provider: .kimi, email: "own@example.com"), tokens: DirectOAuthTokens(accessToken: "new"), triggerRefresh: false)
         await store.refresh(forceQuotas: true)
         assert(store.accounts.first?.state == .available)
+        // So does an import from the local tool, but only then: a working sign-in of PoolBar stays
+        let imports = DirectAccountRecord(provider: .kimi, email: "own@example.com", note: "Imported from Kimi CLI", importSource: "kimi-cli")
+        store.upsertDirectAccount(imports, tokens: DirectOAuthTokens(accessToken: "tool"), triggerRefresh: false)
+        assert(service.loadTokens(for: own.id)?.accessToken == "new" && store.directAccounts[0].importSource == nil)
+        DirectFailureProtocol.status = 401
+        await store.refresh(forceQuotas: true)
+        store.upsertDirectAccount(imports, tokens: DirectOAuthTokens(accessToken: "tool"), triggerRefresh: false)
+        assert(service.loadTokens(for: own.id)?.accessToken == "tool" && store.directAccounts[0].importSource == "kimi-cli")
+        DirectFailureProtocol.status = 429
+        await store.refresh(forceQuotas: true)
+        assert(store.accounts.first?.state == .available)
         // A server problem says nothing about the session
         DirectFailureProtocol.status = 500
         await store.refresh(forceQuotas: true)
@@ -2380,6 +2611,21 @@ struct PoolBarTests {
         let behindProxy = open([blocked])
         await behindProxy.refresh()
         assert(behindProxy.accounts.first?.state == .available)
+        // A renewal uses the refresh token up. Without a place for the new one the account would be signed out, so it has to wait
+        DirectFailureProtocol.status = 200
+        DirectFailureProtocol.body = #"{"access_token":"renewed","refresh_token":"next"}"#
+        DirectFailureProtocol.requests = 0
+        let storeFolder = PoolBarKeychain.storeURL.deletingLastPathComponent().path
+        chflags(storeFolder, UInt32(UF_IMMUTABLE))
+        let unsaved = try? await service.validTokens(for: blocked)
+        chflags(storeFolder, 0)
+        assert(unsaved == nil && DirectFailureProtocol.requests == 0 && service.loadTokens(for: blocked.id)?.refreshToken == "kept")
+        // An account that is removed during the renewal leaves no tokens behind
+        DirectFailureProtocol.meanwhile = { service.deleteTokens(for: blocked.id) }
+        _ = try? await service.validTokens(for: blocked)
+        DirectFailureProtocol.meanwhile = {}
+        assert(DirectFailureProtocol.requests == 1 && service.loadTokens(for: blocked.id) == nil)
+        DirectFailureProtocol.body = ""
         // A Z.ai key works at one of two addresses, so a "no" from one only counts when the other is up
         DirectFailureProtocol.status = 401
         let zai = DirectAccountRecord(provider: .zcode, email: "zai@example.com")
@@ -2427,6 +2673,18 @@ struct PoolBarTests {
             assert((failure == nil) == renewable)
             await shared.refresh(forceQuotas: true)
             assert(shared.accounts[0].state == .available && shared.quotaErrors.count == 1)
+            guard !renewable else { continue }
+            // Also when this process has CODEX_HOME set to the folder of another account
+            let otherHome = home.appendingPathComponent("other-codex")
+            try FileManager.default.createDirectory(at: otherHome, withIntermediateDirectories: true)
+            try JSONSerialization.data(withJSONObject: ["tokens": ["access_token": jwt(["email": "b@example.com", "chatgpt_account_id": "acct-3"])]])
+                .write(to: otherHome.appendingPathComponent("auth.json"))
+            setenv("CODEX_HOME", otherHome.path, 1)
+            DirectFailureProtocol.requests = 0
+            let renewed = try? await service.validTokens(for: found.record)
+            assert(renewed == nil && DirectFailureProtocol.requests == 0)
+            assert(service.importLocalCLIAccounts().compactMap(\.record.accountID) == ["acct-3"])
+            unsetenv("CODEX_HOME")
         }
 
         // One lost connection does not end a device sign-in
@@ -2470,6 +2728,23 @@ struct PoolBarTests {
             _ = team.importLocalCLIAccounts()
             assert(team.directAccounts.count == count && team.directAccounts[0].importSource == "codex-cli")
         }
+
+        // One Claude login can have limits in two organizations
+        let omp = home.appendingPathComponent(".omp/agent")
+        try FileManager.default.createDirectory(at: omp, withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        assert(sqlite3_open(omp.appendingPathComponent("agent.db").path, &db) == SQLITE_OK)
+        let rows = ["org-1", "org-2"].map { #"('anthropic', 'oauth', '{"access":"token-\#($0)","accountId":"login-1","orgId":"\#($0)","email":"dev@example.com"}')"# }
+        let created = sqlite3_exec(db, """
+            CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT, credential_type TEXT, data TEXT, disabled_cause TEXT);
+            INSERT INTO auth_credentials (provider, credential_type, data) VALUES \(rows.joined(separator: ","));
+            """, nil, nil, nil)
+        sqlite3_close(db)
+        assert(created == SQLITE_OK)
+        let organizations = open([])
+        _ = organizations.importLocalCLIAccounts()
+        assert(organizations.directAccounts.filter { $0.provider == .claude }.map(\.organizationID) == ["org-1", "org-2"])
+        try FileManager.default.removeItem(at: omp)
     }
 
     /// Runs only in an isolated home (CFFIXED_USER_HOME) so it never touches real credentials.

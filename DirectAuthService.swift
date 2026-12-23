@@ -335,15 +335,18 @@ enum PoolBarKeychain {
         }
     }
 
+    /// `replacing` writes only over an existing value, so a secret that was deleted meanwhile stays deleted.
     @discardableResult
-    static func save(_ value: String, account: String) -> Bool {
+    static func save(_ value: String, account: String, replacing: Bool = false) -> Bool {
         lock.withLock {
             checkedLegacyKeys.insert(account)
             if backendLocked() == .macOSKeychain {
+                guard !replacing || readActiveLocked(account: account) != nil else { return false }
                 return saveSystemKeychain(value, account: account)
             }
             return withStoreFileLockLocked {
                 var store = loadStoreLocked()
+                guard !replacing || store[account] != nil else { return false }
                 store[account] = value
                 return persistStoreLocked(store)
             }
@@ -352,14 +355,12 @@ enum PoolBarKeychain {
 
     /// Reads only the active credential backend without legacy Keychain migration.
     static func readActiveOnly(account: String) -> String? {
-        lock.withLock {
-            if backendLocked() == .macOSKeychain {
-                if let value = readSystemKeychain(account: account) { return value }
-                // Tolerate partially completed migrations without silently locking the user out.
-                return loadStoreLocked()[account]
-            }
-            return loadStoreLocked()[account]
-        }
+        lock.withLock { readActiveLocked(account: account) }
+    }
+
+    private static func readActiveLocked(account: String) -> String? {
+        // Tolerate partially completed migrations without silently locking the user out.
+        (backendLocked() == .macOSKeychain ? readSystemKeychain(account: account) : nil) ?? loadStoreLocked()[account]
     }
 
     static func read(account: String) -> String? {
@@ -401,10 +402,11 @@ enum PoolBarKeychain {
         deleteSystemKeychain(account: account)
     }
 
-    static func saveJSON<T: Encodable>(_ object: T, account: String) {
+    @discardableResult
+    static func saveJSON<T: Encodable>(_ object: T, account: String, replacing: Bool = false) -> Bool {
         guard let data = try? JSONEncoder().encode(object),
-              let string = String(data: data, encoding: .utf8) else { return }
-        save(string, account: account)
+              let string = String(data: data, encoding: .utf8) else { return false }
+        return save(string, account: account, replacing: replacing)
     }
 
     static func readJSON<T: Decodable>(_ type: T.Type, account: String) -> T? {
@@ -644,8 +646,9 @@ final class DirectProviderService: @unchecked Sendable {
 
     static func tokenKey(for accountID: String) -> String { "direct.oauth.\(accountID)" }
 
-    func saveTokens(_ tokens: DirectOAuthTokens, for accountID: String) {
-        PoolBarKeychain.saveJSON(tokens, account: Self.tokenKey(for: accountID))
+    @discardableResult
+    func saveTokens(_ tokens: DirectOAuthTokens, for accountID: String, replacing: Bool = false) -> Bool {
+        PoolBarKeychain.saveJSON(tokens, account: Self.tokenKey(for: accountID), replacing: replacing)
     }
 
     func loadTokens(for accountID: String) -> DirectOAuthTokens? {
@@ -1042,7 +1045,9 @@ final class DirectProviderService: @unchecked Sendable {
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func importLocalCLIAccounts() -> [(record: DirectAccountRecord, tokens: DirectOAuthTokens)] {
+    /// The environment can name another folder for a tool. `allFolders` then reads the default one too: an account
+    /// from there is still shared with the tool.
+    func importLocalCLIAccounts(allFolders: Bool = false) -> [(record: DirectAccountRecord, tokens: DirectOAuthTokens)] {
         var imported: [(DirectAccountRecord, DirectOAuthTokens)] = []
         var seenKeyIDs: Set<String> = []
         var seenStableIDs: Set<String> = []
@@ -1059,35 +1064,41 @@ final class DirectProviderService: @unchecked Sendable {
             return seenKeyIDs.insert("\(provider.rawIdentifier):key:\(fp)").inserted
         }
 
+        func folders(_ variable: String, _ name: String) -> [URL] {
+            let standard = home.appendingPathComponent(name)
+            guard let path = env[variable], !path.isEmpty else { return [standard] }
+            let chosen = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
+            return allFolders ? [chosen, standard] : [chosen]
+        }
+
         // 1. Codex CLI ($CODEX_HOME/auth.json or ~/.codex/auth.json)
-        let codexBase = (env["CODEX_HOME"]?.isEmpty == false)
-            ? URL(fileURLWithPath: NSString(string: env["CODEX_HOME"]!).expandingTildeInPath)
-            : home.appendingPathComponent(".codex")
-        let codexPath = codexBase.appendingPathComponent("auth.json")
-        if let data = try? Data(contentsOf: codexPath),
-           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-            let tokObj = (json["tokens"] as? [String: Any]) ?? json
-            if let access = (tokObj["access_token"] ?? tokObj["accessToken"]) as? String, !access.isEmpty,
-               !Self.isIncompatibleAPIKeyForOAuthProvider(provider: .codex, token: access) {
-                let tokens = DirectOAuthTokens(
-                    accessToken: access,
-                    refreshToken: (tokObj["refresh_token"] ?? tokObj["refreshToken"]) as? String,
-                    idToken: (tokObj["id_token"] ?? tokObj["idToken"]) as? String,
-                    expiresAt: jwtExpiry(access),
-                    clientID: Self.codexClientID
-                )
-                let (email, acctID, plan) = extractCodexIdentity(from: tokens)
-                let finalAcctID = acctID ?? (tokObj["account_id"] ?? tokObj["accountId"]) as? String
-                if markSeen(provider: .codex, token: access, stableID: memberID(finalAcctID, tokens)) {
-                    let record = DirectAccountRecord(
-                        provider: .codex,
-                        email: email ?? "codex-local",
-                        accountID: finalAcctID,
-                        note: "Imported from Codex CLI",
-                        cachedPlan: plan,
-                        importSource: "codex-cli"
+        for folder in folders("CODEX_HOME", ".codex") {
+            let codexPath = folder.appendingPathComponent("auth.json")
+            if let data = try? Data(contentsOf: codexPath),
+               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                let tokObj = (json["tokens"] as? [String: Any]) ?? json
+                if let access = (tokObj["access_token"] ?? tokObj["accessToken"]) as? String, !access.isEmpty,
+                   !Self.isIncompatibleAPIKeyForOAuthProvider(provider: .codex, token: access) {
+                    let tokens = DirectOAuthTokens(
+                        accessToken: access,
+                        refreshToken: (tokObj["refresh_token"] ?? tokObj["refreshToken"]) as? String,
+                        idToken: (tokObj["id_token"] ?? tokObj["idToken"]) as? String,
+                        expiresAt: jwtExpiry(access),
+                        clientID: Self.codexClientID
                     )
-                    imported.append((record, tokens))
+                    let (email, acctID, plan) = extractCodexIdentity(from: tokens)
+                    let finalAcctID = acctID ?? (tokObj["account_id"] ?? tokObj["accountId"]) as? String
+                    if markSeen(provider: .codex, token: access, stableID: memberID(finalAcctID, tokens)) {
+                        let record = DirectAccountRecord(
+                            provider: .codex,
+                            email: email ?? "codex-local",
+                            accountID: finalAcctID,
+                            note: "Imported from Codex CLI",
+                            cachedPlan: plan,
+                            importSource: "codex-cli"
+                        )
+                        imported.append((record, tokens))
+                    }
                 }
             }
         }
@@ -1133,27 +1144,26 @@ final class DirectProviderService: @unchecked Sendable {
         }
 
         // 4. Claude Code file fallback ($CLAUDE_CONFIG_DIR/.credentials.json or ~/.claude/.credentials.json)
-        let claudeBase = (env["CLAUDE_CONFIG_DIR"]?.isEmpty == false)
-            ? URL(fileURLWithPath: NSString(string: env["CLAUDE_CONFIG_DIR"]!).expandingTildeInPath)
-            : home.appendingPathComponent(".claude")
-        let claudeCredPath = claudeBase.appendingPathComponent(".credentials.json")
-        if let data = try? Data(contentsOf: claudeCredPath),
-           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-            let oauth = (json["claudeAiOauth"] as? [String: Any]) ?? json
-            if let access = (oauth["accessToken"] ?? oauth["access_token"]) as? String, !access.isEmpty,
-               !Self.isIncompatibleAPIKeyForOAuthProvider(provider: .claude, token: access),
-               markSeen(provider: .claude, token: access) {
-                let tokens = DirectOAuthTokens(
-                    accessToken: access,
-                    refreshToken: (oauth["refreshToken"] ?? oauth["refresh_token"]) as? String,
-                    idToken: nil,
-                    expiresAt: quotaDate(oauth["expiresAt"] ?? oauth["expires_at"]),
-                    clientID: Self.claudeClientID
-                )
-                let email = (oauth["email"] as? String) ?? "claude-local"
-                let plan = formatPlanName((oauth["rateLimitTier"] ?? oauth["subscriptionType"]) as? String)
-                let record = DirectAccountRecord(provider: .claude, email: email, note: "Imported from Claude CLI", cachedPlan: plan, importSource: "claude-cli")
-                imported.append((record, tokens))
+        for folder in folders("CLAUDE_CONFIG_DIR", ".claude") {
+            let claudeCredPath = folder.appendingPathComponent(".credentials.json")
+            if let data = try? Data(contentsOf: claudeCredPath),
+               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                let oauth = (json["claudeAiOauth"] as? [String: Any]) ?? json
+                if let access = (oauth["accessToken"] ?? oauth["access_token"]) as? String, !access.isEmpty,
+                   !Self.isIncompatibleAPIKeyForOAuthProvider(provider: .claude, token: access),
+                   markSeen(provider: .claude, token: access) {
+                    let tokens = DirectOAuthTokens(
+                        accessToken: access,
+                        refreshToken: (oauth["refreshToken"] ?? oauth["refresh_token"]) as? String,
+                        idToken: nil,
+                        expiresAt: quotaDate(oauth["expiresAt"] ?? oauth["expires_at"]),
+                        clientID: Self.claudeClientID
+                    )
+                    let email = (oauth["email"] as? String) ?? "claude-local"
+                    let plan = formatPlanName((oauth["rateLimitTier"] ?? oauth["subscriptionType"]) as? String)
+                    let record = DirectAccountRecord(provider: .claude, email: email, note: "Imported from Claude CLI", cachedPlan: plan, importSource: "claude-cli")
+                    imported.append((record, tokens))
+                }
             }
         }
 
@@ -1388,8 +1398,11 @@ final class DirectProviderService: @unchecked Sendable {
                 )
                 let (_, codexAID, codexPlan) = provider == .codex ? extractCodexIdentity(from: tokens) : (nil, nil, nil)
                 let accountIDHint = (obj["accountId"] as? String) ?? codexAID
+                let orgID = (obj["orgId"] as? String)?.lowercased()
                 if let stableID = memberID(accountIDHint, tokens), !stableID.isEmpty, !stableID.hasPrefix("key:") {
-                    guard seenStableIDs.insert("\(provider.rawIdentifier):\(stableID.lowercased())").inserted else { continue }
+                    // One Claude login has separate limits in each organization.
+                    let organization = provider == .claude ? orgID.map { ":" + $0 } ?? "" : ""
+                    guard seenStableIDs.insert("\(provider.rawIdentifier):\(stableID.lowercased())\(organization)").inserted else { continue }
                 }
                 guard seenKeyIDs.insert("\(provider.rawIdentifier):\(keyID)").inserted else { continue }
 
@@ -1403,7 +1416,6 @@ final class DirectProviderService: @unchecked Sendable {
                     return "\(provider.rawIdentifier) · \(fp.prefix(4))"
                 }()
                 let accountID = accountIDHint ?? keyID
-                let orgID = (obj["orgId"] as? String)?.lowercased()
                 let plan = isOpenCodeGo ? "Go" : codexPlan
                 let record = DirectAccountRecord(
                     provider: provider,
@@ -1913,7 +1925,7 @@ final class DirectProviderService: @unchecked Sendable {
             saveTokens(syncTokens, for: record.id)
             current = syncTokens
         } else if record.importSource != nil,
-                  let reimported = importLocalCLIAccounts().first(where: { directAccountMatches(existing: record, incoming: $0.record) })?.tokens {
+                  let reimported = importLocalCLIAccounts(allFolders: true).first(where: { directAccountMatches(existing: record, incoming: $0.record) })?.tokens {
             saveTokens(reimported, for: record.id)
             current = reimported
         } else if let migrated = loadTokens(for: record.id) {
@@ -1923,12 +1935,12 @@ final class DirectProviderService: @unchecked Sendable {
         }
         let needsRefresh = forceRefresh || (current.expiresAt.map { $0.timeIntervalSinceNow < 300 } ?? false)
         guard needsRefresh else { return current }
-        let shared = Self.sharedLocalCredential(for: record, current: current, local: importLocalCLIAccounts())
+        let shared = Self.sharedLocalCredential(for: record, current: current, local: importLocalCLIAccounts(allFolders: true))
         switch Self.sharedTokenDecision(current: current, isShared: shared.isShared, latest: shared.latest, forceRefresh: forceRefresh) {
         case .useCurrent:
             return current
         case .adopt(let latest):
-            saveTokens(latest, for: record.id)
+            saveTokens(latest, for: record.id, replacing: true)
             return latest
         case .expired:
             let tool = localToolName(for: shared.source ?? record.importSource)
@@ -2049,6 +2061,10 @@ final class DirectProviderService: @unchecked Sendable {
             // the refresh while this caller waited, the latest refresh token differs and can be reused.
             guard let latest = loadTokens(for: record.id) else { throw DirectAuthError.missingTokens }
             guard let refresh = latest.refreshToken, !refresh.isEmpty, refresh == usedRefreshToken else { return latest }
+            // A refresh token works once. If the new one cannot be saved, the account is signed out, so check that first.
+            guard saveTokens(latest, for: record.id, replacing: true) else {
+                throw DirectAuthError.invalidResponse("PoolBar cannot save the \(record.provider.displayName) sign-in, so it did not renew it.")
+            }
             let refreshed = try await refreshTokens(
                 provider: record.provider,
                 refreshToken: refresh,
@@ -2063,7 +2079,7 @@ final class DirectProviderService: @unchecked Sendable {
                 clientID: refreshed.clientID ?? latest.clientID,
                 tokenEndpoint: refreshed.tokenEndpoint ?? latest.tokenEndpoint
             )
-            saveTokens(merged, for: record.id)
+            saveTokens(merged, for: record.id, replacing: true)
             return merged
         }
     }
