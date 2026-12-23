@@ -743,9 +743,18 @@ struct PoolBarTests {
         assert(installMode(adHocSig, writable: false) == .releasePage)
         assert(installMode(adHocSig, path: "/Volumes/PoolBar/PoolBar.app") == .releasePage)
         assert(installMode(adHocSig, path: "/tmp/AppTranslocation/PoolBar.app") == .releasePage)
+        assert(installMode(selfSig, writable: false) == .releasePage)
+        assert(installMode(selfSig, path: "/Volumes/PoolBar/PoolBar.app") == .releasePage)
         assert(validateUpdateSignature(downloaded: adHocSig, current: adHocSig) == .trusted)
         assert(validateUpdateSignature(downloaded: adHocSig, current: nil) == .unsigned)
-        assert(validateUpdateSignature(downloaded: adHocSig, current: selfSig) == .unsigned)
+        // A locally signed copy takes a release only when the same certificate signs it again.
+        assert(validateUpdateSignature(downloaded: adHocSig, current: selfSig) == .needsLocalSignature)
+        func selfSigned(_ name: String) -> CodeSignatureSummary {
+            CodeSignatureSummary(identifier: "io.smlee.poolbar", teamIdentifier: nil, certificateFingerprints: ["otherselfleaf"],
+                                 leafCommonName: name, certificateChainValidated: false)
+        }
+        assert(validateUpdateSignature(downloaded: selfSigned("PoolBar Local Signing"), current: selfSig) != .trusted)
+        assert(validateUpdateSignature(downloaded: adHocSig, current: selfSigned("Someone Else")) == .unsigned)
         assert(validateUpdateSignature(downloaded: adHocSig, current: appleSig) == .unsigned)
         assert(validateUpdateSignature(downloaded: appleSig, current: adHocSig) == .trusted)
         assert(validateUpdateSignature(downloaded: selfSig, current: adHocSig) != .trusted)

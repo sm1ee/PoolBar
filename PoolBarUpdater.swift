@@ -47,6 +47,7 @@ enum AppUpdateError: LocalizedError {
     case invalidSignature
     case invalidBundleIdentifier
     case replacementFailed(String)
+    case localSigningFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -60,6 +61,8 @@ enum AppUpdateError: LocalizedError {
         case .invalidSignature: return "Downloaded app failed code signature verification."
         case .invalidBundleIdentifier: return "Downloaded app bundle identifier did not match PoolBar."
         case .replacementFailed(let msg): return "Could not install update: \(msg)"
+        case .localSigningFailed(let msg):
+            return "PoolBar was not changed. The update could not be signed with your “\(CodeSignatureSummary.localSigningName)” certificate. You can run ./build.sh from the new release’s source instead.\n\n\(msg)"
         }
     }
 }
@@ -161,14 +164,14 @@ final class AppUpdater {
         let alert = NSAlert()
         alert.messageText = "PoolBar \(update.version) is available"
         switch mode {
-        case .localBuild:
-            alert.informativeText = "Your copy of PoolBar \(currentVersion) uses a local signing certificate. To keep its permissions, quit PoolBar and run ./build.sh from the new release’s source with the same certificate."
-            alert.addButton(withTitle: "Release Notes")
         case .releasePage:
             alert.informativeText = "You are currently running \(currentVersion). Open the GitHub release page to download \(update.assetName)."
             alert.addButton(withTitle: "Open Release Page")
-        case .inApp:
+        case .inApp, .localBuild:
             alert.informativeText = "You are currently running \(currentVersion). Download and install \(update.assetName)?"
+            if mode == .localBuild {
+                alert.informativeText += "\n\nPoolBar signs it with your “\(CodeSignatureSummary.localSigningName)” certificate to keep its macOS permissions. macOS may ask you to allow codesign to use the certificate."
+            }
             alert.addButton(withTitle: "Install Update")
             alert.addButton(withTitle: "Release Notes")
         }
@@ -176,8 +179,8 @@ final class AppUpdater {
         NSApp.activate(ignoringOtherApps: true)
         let res = alert.runModal()
         if res == .alertFirstButtonReturn {
-            if mode == .inApp { startInstall(update) } else { NSWorkspace.shared.open(update.releaseURL) }
-        } else if mode == .inApp && res == .alertSecondButtonReturn {
+            if mode == .releasePage { NSWorkspace.shared.open(update.releaseURL) } else { startInstall(update) }
+        } else if mode != .releasePage && res == .alertSecondButtonReturn {
             NSWorkspace.shared.open(update.releaseURL)
         }
     }
@@ -266,8 +269,9 @@ final class AppUpdater {
         guard signRes.status == 0 else { throw AppUpdateError.invalidSignature }
         guard let downloadedSignature = signatureSummary(for: appInDMG) else { throw AppUpdateError.invalidSignature }
         let currentSignature = signatureSummary(for: Bundle.main.bundleURL)
-        switch validateUpdateSignature(downloaded: downloadedSignature, current: currentSignature) {
-        case .trusted:
+        let validation = validateUpdateSignature(downloaded: downloadedSignature, current: currentSignature)
+        switch validation {
+        case .trusted, .needsLocalSignature:
             break
         case .unsigned:
             throw AppUpdateError.untrustedSignature("update is ad-hoc signed or unsigned")
@@ -286,6 +290,15 @@ final class AppUpdater {
         let stagedApp = stageDir.appendingPathComponent("PoolBar.app")
         let cpRes = run("/usr/bin/ditto", [appInDMG.path, stagedApp.path])
         guard cpRes.status == 0 else { throw AppUpdateError.replacementFailed(cpRes.output) }
+        if validation == .needsLocalSignature {
+            let localRes = run("/usr/bin/codesign", ["--force", "--deep", "--sign", CodeSignatureSummary.localSigningName, stagedApp.path])
+            guard localRes.status == 0 else { throw AppUpdateError.localSigningFailed(localRes.output) }
+            // Another certificate can have the same name. macOS would treat the result as a different app.
+            guard let stagedSignature = signatureSummary(for: stagedApp),
+                  validateUpdateSignature(downloaded: stagedSignature, current: currentSignature) == .trusted else {
+                throw AppUpdateError.localSigningFailed("The certificate in your keychain is not the one that signed this copy.")
+            }
+        }
 
         let pid = ProcessInfo.processInfo.processIdentifier
         let script = """

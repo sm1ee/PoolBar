@@ -2241,17 +2241,12 @@ enum UpdateInstallMode {
     case inApp, releasePage, localBuild
 
     init(current: CodeSignatureSummary?, bundlePath: String, parentWritable: Bool) {
-        // build.sh uses this local certificate to preserve macOS privacy grants.
-        // It can only restrict the prompt. Install-time trust still requires the actual signer.
-        if let current, current.isSigned, current.teamIdentifier == nil,
-           current.leafCommonName == "PoolBar Local Signing" {
-            self = .localBuild
-        } else if current != nil, parentWritable, bundlePath.hasSuffix(".app"),
-                  !bundlePath.hasPrefix("/Volumes/"), !bundlePath.contains("/AppTranslocation/") {
-            self = .inApp
-        } else {
+        guard let current, parentWritable, bundlePath.hasSuffix(".app"),
+              !bundlePath.hasPrefix("/Volumes/"), !bundlePath.contains("/AppTranslocation/") else {
             self = .releasePage
+            return
         }
+        self = current.isLocallySigned ? .localBuild : .inApp
     }
 }
 
@@ -2281,9 +2276,12 @@ struct CodeSignatureSummary: Equatable {
     let certificateChainValidated: Bool
 
     static let appleRootCASHA256 = "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024"
+    /// The self-signed certificate build.sh prefers, so macOS keeps privacy grants between builds.
+    static let localSigningName = "PoolBar Local Signing"
 
     var leafFingerprint: String? { certificateFingerprints.first }
     var isSigned: Bool { !certificateFingerprints.isEmpty }
+    var isLocallySigned: Bool { isSigned && teamIdentifier == nil && leafCommonName == Self.localSigningName }
     var isAppleAnchored: Bool {
         certificateChainValidated && certificateFingerprints.contains(Self.appleRootCASHA256)
     }
@@ -2294,6 +2292,8 @@ struct CodeSignatureSummary: Equatable {
 
 enum UpdateSignatureValidation: Equatable {
     case trusted
+    /// Trusted like an ad-hoc release, but it must be signed with this Mac's local certificate before it replaces the app.
+    case needsLocalSignature
     case unsigned
     case untrusted(String)
 }
@@ -2314,6 +2314,7 @@ func validateUpdateSignature(downloaded: CodeSignatureSummary, current: CodeSign
         // install may take an ad-hoc update (SHA-256 digest, bundle id, and strict codesign checks
         // still apply), but a certificate-signed install never downgrades to an unsigned update.
         if !signerPinned, let current, !current.isSigned { return .trusted }
+        if !signerPinned, let current, current.isLocallySigned { return .needsLocalSignature }
         return .unsigned
     }
 
