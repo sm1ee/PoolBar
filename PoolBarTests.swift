@@ -47,6 +47,9 @@ private final class OldTrafficProtocol: URLProtocol {
     /// The account whose direct quota request is answered with HTTP 429.
     nonisolated(unsafe) static var limited = ""
     nonisolated(unsafe) static var provider = "claude"
+    /// Fields that CLIProxyAPI adds to each account, and the headers of the last direct quota request.
+    nonisolated(unsafe) static var fields: [String: Any] = [:]
+    nonisolated(unsafe) static var header: [String: String] = [:]
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -65,15 +68,44 @@ private final class OldTrafficProtocol: URLProtocol {
             data = ["files": Self.indexes.map { ["name": "\($0).json", "auth_index": $0, "provider": Self.provider, "status": "active", "quota": [
                 "observed_at": ISO8601DateFormatter().string(from: Date().addingTimeInterval(-7200)),
                 "signals": ["anthropic-ratelimit-unified-5h-utilization": "0.2", "anthropic-ratelimit-unified-5h-reset": "\(reset)"],
-            ]] as [String: Any] }]
+            ]].merging(Self.fields) { $1 } }]
+        case ("management_request", "/plugins/sample/quota"):
+            data = ["groups": [["displayName": "Sample", "buckets": [["window": "daily", "remainingFraction": 0.4]]]]]
         case ("management_request", "/requests/api-call"):
             let index = (call?["body"] as? [String: Any])?["authIndex"] as? String
+            Self.header = (call?["body"] as? [String: Any])?["header"] as? [String: String] ?? [:]
             data = ["status_code": index == Self.limited ? 429 : 200, "body": Self.provider == "xai" ? grokBilling : #"{"five_hour":{"utilization":95,"resets_at":\#(reset)}}"#]
         default: data = [:]
         }
         let reply: [String: Any] = url.lastPathComponent == "status" ? ["authRequired": false] : ["ok": true, "data": data]
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: reply))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+/// Answers the way codex-lb does: the error rate is a ratio, and a refused sign-in is HTTP 200.
+private final class CodexLBProtocol: URLProtocol {
+    nonisolated(unsafe) static var metrics = #""errorRate":0.25"#
+    nonisolated(unsafe) static var role = ""
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let url = request.url!
+        let json: String
+        switch url.path {
+        case "/api/dashboard-auth/session": json = #"{"authenticated":true,"passwordRequired":false\#(Self.role)}"#
+        case "/api/dashboard/overview": json = #"{"accounts":[],"summary":{"metrics":{"requests":200,"tokens":9,\#(Self.metrics)}}}"#
+        case "/api/oauth/start":
+            json = #"{"flowId":"f","method":"device","authorizationUrl":null,"verificationUrl":"https://example.com/device","userCode":"AB-12","deviceAuthId":"d"}"#
+        case "/api/oauth/complete": json = #"{"status":"pending"}"#
+        case "/api/oauth/status", "/api/oauth/manual-callback": json = #"{"status":"error","errorMessage":"Another account"}"#
+        default: fatalError("Unexpected fixture request \(url.path)")
+        }
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(json.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 }
@@ -170,7 +202,7 @@ private final class GatewayProtocol: URLProtocol {
         case "/proxy/key/info":
             assert(auth == "Bearer sample-key" && url.query == nil)
             status = 200
-            json = #"{"key":"sample-key","info":{"spend":3.5,"max_budget":10,"budget_reset_at":"2027-01-01T00:00:00Z","budget_duration":"30d","status":"active","budget_limits":[{"budget_duration":"1d","max_budget":4},{"budget_duration":"5h","max_budget":10}],"budget_limits_usage":{"1d":{"current_spend":1}}}}"#
+            json = #"{"key":"sample-key","info":{"spend":3.5,"max_budget":10,"budget_reset_at":"2027-01-01T00:00:00Z","budget_duration":"30d","status":"active","budget_limits":[{"budget_duration":"1d","max_budget":4,"reset_at":"2027-01-16T00:00:00+00:00"},{"budget_duration":"5h","max_budget":10}],"budget_limits_usage":{"1d":{"current_spend":1}}}}"#
         case "/expired/key/info":
             status = 200
             json = #"{"info":{"spend":0,"max_budget":null,"status":"expired"}}"#
@@ -539,6 +571,9 @@ struct PoolBarTests {
         assert(UsagePeriod.day.codexLBTimeframe == "1d")
         assert(UsagePeriod.week.codexLBTimeframe == "7d")
         assert(UsagePeriod.month.codexLBTimeframe == "30d")
+        // EasyCLIProxyAPI ignores a field that it does not know and then counts its whole history
+        let range = UsagePeriod.day.easyCPAQuery(ending: Date(timeIntervalSince1970: 1_800_000_000)) as? [String: String]
+        assert(range == ["start": "2027-01-14T08:00:00Z", "end": "2027-01-15T08:00:00Z"])
 
         // Account deduplication & optimistic mutation
         let directDup = PoolAccount(
@@ -684,6 +719,11 @@ struct PoolBarTests {
                                               window("Monthly", 0, resetIn: 20 * 86_400)], now: detailNow)
         assert(spentMonth?.labels == ["5h"] && spentMonth?.cap.label == "Monthly")
         assert(blockedQuotaWindows([window("5h", 90, resetIn: 3600), window("Weekly", 40, resetIn: 3 * 86_400), window("Monthly", 0, resetIn: nil)], now: detailNow)?.labels == ["5h", "Weekly"])
+        // Below the two columns: the tightest of the other windows, because order and alerts use it, then the spend cap
+        assert(cardRowWindows([window("5h", 95, resetIn: 3600), window("Weekly", 91, resetIn: 86_400), window("Sonnet", 100, resetIn: 86_400),
+                               window("Fable / Mythos", 7, resetIn: 86_400), window("Extra usage", 2, resetIn: 86_400)]).map(\.label) == ["Fable / Mythos", "Extra usage"])
+        assert(cardRowWindows([window("5h", 95, resetIn: 3600), window("Weekly", 91, resetIn: 86_400), window("Extra usage", 0, resetIn: 86_400)]).map(\.label) == ["Extra usage"])
+        assert(cardRowWindows([window("5h", 95, resetIn: 3600), window("Weekly", 91, resetIn: 86_400), window("Opus", nil, resetIn: 86_400), window("Sonnet", 100, resetIn: 86_400)]).map(\.label) == ["Sonnet"])
         // A 30-day limit next to a monthly spend limit: the spent one must stay prominent
         assert(blockedQuotaWindows([window("Monthly", 90, resetIn: 86_400), window("Monthly", 0, resetIn: 5 * 86_400)], now: detailNow) == nil)
         assert(normalizeServerURL("127.0.0.1:9317/") == "http://127.0.0.1:9317")
@@ -1166,7 +1206,7 @@ struct PoolBarTests {
             QuotaWindow(label: "Weekly", remaining: 29, reset: now.addingTimeInterval(86_400), duration: 604_800),
             QuotaWindow(label: "Extra usage", remaining: 0, reset: now.addingTimeInterval(20 * 86_400), duration: 31 * 86_400),
         ], now: now)
-        assert(spentCredits?.remaining == 29 && spentCredits?.low.contains("|Weekly|") == true)
+        assert(spentCredits?.remaining == 29 && spentCredits?.low.contains("|Weekly|") == true && spentCredits?.window.label == "Weekly")
 
         // 8. v0.5.9: EasyCLIProxyAPI embedded quota/model_quotas parser & Codable round-trip
         let futureResetSec = Int(now.addingTimeInterval(3600 * 48).timeIntervalSince1970)
@@ -1253,6 +1293,17 @@ struct PoolBarTests {
             assert(cool.state == .cooling && cool.inCooldown)
             let off = parseSub2APIAccount(["id": 9, "platform": "openai", "schedulable": false], config: cfg)!
             assert(off.disabled && off.state == .paused)
+            // The server takes a failed account out of routing itself. That is not a pause.
+            for (message, state) in [("Access forbidden (403)", .unavailable), ("token refresh failed: invalid_grant", .reauthRequired)] as [(String, PoolAccountState)] {
+                let failed = parseSub2APIAccount(["id": 10, "platform": "anthropic", "status": "error", "error_message": message, "schedulable": false], config: cfg)!
+                assert(!failed.disabled && failed.state == state)
+            }
+            // The list holds the Codex windows that the server saw last. A window that has ended is empty again.
+            let start = Date(timeIntervalSince1970: 1_800_000_000)
+            let codex = sub2apiQuota(from: ["extra": ["codex_5h_used_percent": 70, "codex_5h_reset_at": "2027-01-15T07:00:00Z",
+                                                      "codex_7d_used_percent": 40.5, "codex_7d_reset_at": "2027-01-18T08:00:00Z"]], provider: .codex, now: start)
+            assert(codex?.windows.map(\.label) == ["5h", "Weekly"] && codex?.windows.map(\.remaining) == [100, 59.5])
+            assert(codex?.windows.map(\.reset) == [nil, start.addingTimeInterval(3 * 86_400)])
             var threw = false
             do { _ = try unwrapSub2APIEnvelope(["code": 1, "message": "bad"]) } catch { threw = true }
             assert(threw)
@@ -1474,6 +1525,13 @@ struct PoolBarTests {
         assert(PoolSourceKind.openCodex.normalizedEndpoint("http://127.0.0.1:10100/") == "http://127.0.0.1:10100")
         assert(PoolSourceKind.omniRoute.normalizedEndpoint("https://example.org?sample=1") == nil)
         assert(PoolSourceKind.ccSwitch.normalizedEndpoint("https://example.org") == nil)
+        // Auto-Detect finds 127.0.0.1, so a server saved as localhost must not be added a second time
+        for saved in ["http://localhost:9317", "http://LOCALHOST:9317/", "127.0.0.1:9317"] {
+            assert(PoolSourceKind.easyCLIProxyAPI.isSameServer(saved, "http://127.0.0.1:9317"), saved)
+        }
+        for other in ["http://localhost:2455", "http://localhost.example.com:9317", "https://127.0.0.1:9317", "http://127.0.0.1:9317/cpa"] {
+            assert(!PoolSourceKind.easyCLIProxyAPI.isSameServer(other, "http://127.0.0.1:9317"), other)
+        }
         let lite = try await fetch(.liteLLM)
         let account = lite.accounts[0]
         let budget = lite.quotas[account.id]!.windows[0]
@@ -1482,6 +1540,7 @@ struct PoolBarTests {
         let encoded = try JSONEncoder().encode(lite.accounts)
         assert(!String(decoding: encoded, as: UTF8.self).contains("sample-key"))
         assert(lite.quotas[account.id]!.windows.map(\.remaining) == [65, 75])
+        assert(lite.quotas[account.id]!.windows[1].reset == quotaDate("2027-01-16T00:00:00Z"))
         assert(lite.overview == nil && lite.gatewayUsage?.includedInOverview == false && lite.gatewayUsage?.total.requests == nil)
         assert(lite.gatewayUsage?.rows.first?.label == "model-a" && lite.gatewayUsage?.total.tokens == 50)
         assert(lite.gatewayUsage?.scope.contains("2027-01-15 UTC") == true)
@@ -1831,6 +1890,42 @@ struct PoolBarTests {
         OldTrafficProtocol.provider = "xai"
         let xai = try await proxied.fetchSnapshot(period: .day, includeQuotas: true)
         assert(xai.quotas.values.first?.windows.map(\.label) == ["Weekly", "Monthly"])
+        // CLIProxyAPI puts the ChatGPT workspace and plan in `id_token`, and says itself when an account needs a new sign-in
+        OldTrafficProtocol.provider = "codex"
+        OldTrafficProtocol.fields = ["id_token": ["chatgpt_account_id": "workspace-1", "plan_type": "team"], "quota_plugin_id": "sample",
+                                     "status": "error", "status_message": "unauthorized", "requires_sign_in": true]
+        let codex = try await proxied.fetchSnapshot(period: .day, includeQuotas: true).accounts[0]
+        assert(codex.accountID == "workspace-1" && codex.plan == "Team" && codex.state == .reauthRequired)
+        assert(OldTrafficProtocol.header["ChatGPT-Account-Id"] == "workspace-1")
+        // A quota plugin answers for a provider that PoolBar cannot ask itself
+        OldTrafficProtocol.provider = "sample"
+        let plugin = try await proxied.fetchSnapshot(period: .day, includeQuotas: true)
+        assert(plugin.quotas.values.first?.windows.map(\.remaining) == [40])
+
+        config.protocolClasses = [CodexLBProtocol.self]
+        let lbConfig = PoolServerSourceConfig(id: "lb", kind: .codexLB, name: "Test", baseURL: "https://poolbar.invalid")
+        let lb = try CodexLBClient(config: lbConfig, sessionConfiguration: config)
+        defer { lb.invalidate() }
+        for (metrics, expected) in [(#""errorRate":0.25"#, [150, 50, 0]), (#""errorRate":0.25,"errorCount":50,"cancelledCount":20"#, [130, 50, 20])] {
+            CodexLBProtocol.metrics = metrics
+            let total = try await lb.fetchSnapshot(period: .day).overview
+            assert(total.map { [$0.successCount, $0.failureCount, $0.canceledCount] } == expected)
+        }
+        // Without a dashboard password there is nothing to sign in to, and Test must not ask for one
+        for (role, expected) in [("", "(admin)"), (#","role":"guest""#, "(guest)")] {
+            CodexLBProtocol.role = role
+            let open = try await lb.testConnection()
+            assert(open.summary.contains(expected))
+        }
+        // A new sign-in that the server refuses must not look complete, with or without a pasted callback
+        let signIn = try await lb.startOAuth(account: account)
+        assert(signIn.authURL.absoluteString == "https://example.com/device" && signIn.userCode == "AB-12")
+        for callback in ["", "http://localhost:1455/auth/callback?code=a&state=b"] {
+            do {
+                try await lb.finishOAuth(signIn, callback: callback)
+                assertionFailure("Refused sign-in accepted")
+            } catch { assert(error.localizedDescription.contains("Another account")) }
+        }
 
         // An address copied from the browser still has the page, query or fragment behind the server root
         config.protocolClasses = [GatewayProtocol.self]
@@ -1943,6 +2038,12 @@ struct PoolBarTests {
         // Gemini and Qwen accounts only come from an import, so there is no sign-in to offer
         let offers = open([.gemini, .qwen, .claude, .openrouter].map { DirectAccountRecord(provider: $0, email: "a@example.com") })
         assert(offers.accounts.map(\.capabilities.canReauth) == [false, false, true, true])
+        // A new key under the old name replaces the rejected key
+        let rejected = service.makeTokenAccount(provider: .openrouter, token: "old", label: nil).record
+        let rekeyed = open([rejected])
+        let newKey = service.makeTokenAccount(provider: .openrouter, token: "new", label: rekeyed.accounts[0].displayName)
+        rekeyed.upsertDirectAccount(newKey.record, tokens: newKey.tokens, triggerRefresh: false)
+        assert(rekeyed.directAccounts.map(\.id) == [rejected.id] && service.loadTokens(for: rejected.id)?.accessToken == "new")
 
         // Signing in to PoolBar ends the import, also after a relaunch reads the saved note
         let imported = DirectAccountRecord(provider: .codex, email: "dev@example.com", accountID: "acct-1", note: "Imported from Codex CLI", importSource: "codex-cli")

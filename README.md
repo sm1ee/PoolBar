@@ -222,7 +222,7 @@ npx skills update -g
 
 - **Incremental Local CLI, OMP & Hermes Usage Scanner** — runs completely off the main refresh path using file-offset cursors across Claude Code (`~/.claude/projects`, `~/.claude-*`, `~/.config/claude*`, `CLAUDE_CONFIG_DIR`), Codex CLI (`~/.codex*/sessions` and `archived_sessions`, `CODEX_HOME`), OMP (`~/.omp/agent/agent.db` `client_usage`), and Hermes (`~/.hermes/state.db` + profiles `sessions`), deduplicating resumed sessions and updating in ~0.3s after initial indexing.
 - **Live Service Outage Monitor** — checks `status.claude.com`, `status.openai.com`, and `githubstatus.com` in the background and surfaces clickable incident banners in the popover plus native macOS notifications.
-- **Global Shortcut & Alerts** — press `⌥⌘P` from anywhere (no Accessibility permission required) to toggle PoolBar; get native notifications for low quota (`<30%` / `<10%`), expiring reset credits, and provider incidents.
+- **Global Shortcut & Alerts** — press `⌥⌘P` from anywhere (no Accessibility permission required) to toggle PoolBar; get native notifications for low quota (`<30%` / `<10%`, with the limit and its reset time), expiring reset credits, and provider incidents. If the menu bar has no room for the icon, open PoolBar again from Finder or Spotlight to get to Settings.
 
 ---
 

@@ -159,6 +159,17 @@ enum PoolSourceKind: String, Codable, CaseIterable, Identifiable {
            !["127.0.0.1", "localhost", "[::1]", "::1"].contains(host.lowercased()) { return nil }
         return endpoint
     }
+
+    /// `localhost` counts as 127.0.0.1 only here: the saved address stays as it was typed.
+    func isSameServer(_ a: String, _ b: String) -> Bool {
+        func key(_ raw: String) -> String {
+            let endpoint = normalizedEndpoint(raw) ?? raw
+            guard var url = URLComponents(string: endpoint), let host = url.host?.lowercased() else { return endpoint }
+            url.host = host == "localhost" ? "127.0.0.1" : host
+            return url.string ?? endpoint
+        }
+        return key(a) == key(b)
+    }
 }
 
 struct PoolServerSourceConfig: Codable, Equatable, Identifiable {
@@ -738,13 +749,9 @@ enum UsagePeriod: String, CaseIterable, Identifiable, Codable {
         }
     }
 
+    /// The server ignores a field that it does not know, and then counts its whole history.
     func easyCPAQuery(ending end: Date = Date()) -> [String: Any] {
-        [
-            "startMs": Int64(end.addingTimeInterval(-seconds).timeIntervalSince1970 * 1000),
-            "endMs": Int64(end.timeIntervalSince1970 * 1000),
-            "bucket": self == .month ? "day" : "hour",
-            "timezoneOffsetMinutes": -TimeZone.current.secondsFromGMT(for: end) / 60,
-        ]
+        ["start": end.addingTimeInterval(-seconds).formatted(.iso8601), "end": end.formatted(.iso8601)]
     }
 }
 
@@ -1766,7 +1773,7 @@ func selectMenuBarWindows(
     return selected
 }
 
-func lowQuotaAlertKeys(accountID: String, windows: [QuotaWindow], now: Date = Date()) -> (critical: String, low: String, remaining: Double)? {
+func lowQuotaAlertKeys(accountID: String, windows: [QuotaWindow], now: Date = Date()) -> (critical: String, low: String, remaining: Double, window: QuotaWindow)? {
     let activeWindows = windows.filter { w in
         if let reset = w.reset, reset <= now { return false }
         // Extra usage is a spend cap on top of the plan; a spent cap would otherwise mask 5h/Weekly alerts until it resets.
@@ -1783,7 +1790,7 @@ func lowQuotaAlertKeys(accountID: String, windows: [QuotaWindow], now: Date = Da
         resetBucket = Int(now.timeIntervalSince1970 / 86_400)
     }
     let scope = "\(accountID)|\(window.label)|\(resetBucket)"
-    return ("low10|\(scope)", "low30|\(scope)", remaining)
+    return ("low10|\(scope)", "low30|\(scope)", remaining, window)
 }
 
 func groupAccountsByProvider(_ accounts: [PoolAccount]) -> [(provider: ProviderKind, accounts: [PoolAccount])] {
@@ -1975,6 +1982,14 @@ func visibleCardListHeight(_ heights: [CGFloat], gap: CGFloat, maxCards: Int, bu
         total = next
     }
     return total
+}
+
+/// The rows under a card's two columns: the tightest of the other windows, because order and alerts use it,
+/// then the spend cap on its own row, as in the Claude app.
+func cardRowWindows(_ windows: [QuotaWindow]) -> [QuotaWindow] {
+    let rest = windows.dropFirst(2)
+    let tightest = rest.filter { $0.label != "Extra usage" }.min { ($0.remaining ?? 101) < ($1.remaining ?? 101) }
+    return [tightest, rest.first { $0.label == "Extra usage" }].compactMap { $0 }
 }
 
 /// Windows that still show room but cannot be used before they reset. A spent daily, weekly, or

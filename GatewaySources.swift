@@ -175,7 +175,7 @@ struct GatewaySourceClient {
             guard let duration = label(limit["budget_duration"]), seen.insert(duration).inserted,
                   let current = usage[duration]?["current_spend"],
                   let extra = budget("Limit \(duration)", spend: current, limit: limit["max_budget"],
-                                     reset: limit["budget_reset_at"]) else { continue }
+                                     reset: limit["reset_at"]) else { continue }
             windows.append(extra)
         }
         let quota = AccountQuota(windows: windows, balance: balance)

@@ -106,7 +106,13 @@ final class AppUpdater {
                     let mode = await Task.detached(priority: .utility) {
                         Self.installMode(for: Bundle.main.bundleURL)
                     }.value
-                    self.presentUpdatePrompt(update, mode: mode)
+                    // A dialog opened inside this task would hold back every refresh and alert until it closes.
+                    await withCheckedContinuation { done in
+                        RunLoop.main.perform {
+                            MainActor.assumeIsolated { self.presentUpdatePrompt(update, mode: mode) }
+                            done.resume()
+                        }
+                    }
                 } else if interactive {
                     self.showAlert(title: "You're up to date", detail: "PoolBar \(self.currentVersion) is the latest version.")
                 }

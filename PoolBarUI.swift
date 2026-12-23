@@ -1095,10 +1095,7 @@ private final class PoolAccountCardView: NSView {
                 && (w.label != "Fable / Mythos" || preferences.showFable)
         }
         let compact = preferences.cardDensity == .compact
-        let thirdWindow = filteredWindows.count > 2 ? filteredWindows[2] : nil
-        // The spend cap keeps its own row when three windows already fill the card, as in the Claude app.
-        let creditWindow = filteredWindows.dropFirst(3).first { $0.label == "Extra usage" }
-        let fullRowWindows = [thirdWindow, creditWindow].compactMap { $0 }
+        let fullRowWindows = cardRowWindows(filteredWindows)
         let resetOptions = account.disabled ? [] : (accountQuota?.resetOptions ?? [])
         self.cardHeight = compact
             ? VisualStyle.compactCardHeight + (fullRowWindows.isEmpty ? 0 : VisualStyle.compactExtraRowHeight)
@@ -2178,7 +2175,7 @@ private struct GatewayUsageView: View {
 // MARK: - App Delegate & Menu Controller
 
 @MainActor
-final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
+final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     private let store = PoolBarStore()
     private let updater = AppUpdater()
     private var statusItem: NSStatusItem!
@@ -2216,6 +2213,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         UserDefaults.standard.set(kept, forKey: Self.deliveredExpiryDefaultsKey)
     }
     private var notificationAuthRequested = false
+    private var notificationsAllowed = false
     private var promptedTotpSourceIDs: Set<String> = []
 
     /// A menu bar app shows no main menu, but text fields still look up ⌘X/⌘C/⌘V/⌘A/⌘Z in it.
@@ -2258,6 +2256,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         for (provider, incident) in store.providerIncidents {
             deliveredAlertKeys.insert(incidentAlertKey(provider: provider, incident: incident))
         }
+        if Bundle.main.bundleIdentifier != nil { UNUserNotificationCenter.current().delegate = self }
         triggerLocalNetworkPermissionPrompt(servers: store.serverSources.map(\.baseURL))
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         menu.delegate = self
@@ -2289,10 +2288,27 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.store.refreshIfIdle() }
         }
+        // Keep the numbers and alerts current while a dialog waits for an answer.
+        RunLoop.main.add(refreshTimer!, forMode: .modalPanel)
         Task {
             await store.refresh(forceQuotas: true)
             updater.checkForUpdates(interactive: false)
         }
+    }
+
+    /// Opening the app again is the way in when macOS hides the menu bar item, for example behind the notch.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openSettings()
+        return false
+    }
+
+    /// Without this, macOS shows no alert while Settings or the panel has the focus.
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -2356,21 +2372,29 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     private func evaluateAlerts() {
         guard store.preferences.alerts, Bundle.main.bundleIdentifier != nil else { return }
-        let center = UNUserNotificationCenter.current()
-        if !notificationAuthRequested {
+        // macOS drops notifications until the user allows them, so nothing counts as delivered before that.
+        guard notificationsAllowed else {
+            guard !notificationAuthRequested else { return }
             notificationAuthRequested = true
-            center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] granted, _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.notificationAuthRequested = false
+                    self.notificationsAllowed = granted
+                    if granted { self.evaluateAlerts() }
+                }
+            }
+            return
         }
         let now = Date()
-        if deliveredAlertKeys.count > 200 {
-            deliveredAlertKeys.removeAll()
-        }
         for acct in store.visibleAccounts where isCountedForQuota(acct) {
             guard let quota = store.quotas[acct.id] else { continue }
             if let alert = lowQuotaAlertKeys(accountID: acct.id, windows: quota.windows, now: now) {
                 let lowest = alert.remaining
                 let key10 = alert.critical
                 let key30 = alert.low
+                let quotaName = "\(acct.providerKind.displayName) \(alert.window.label) quota"
+                let resets = alert.window.reset.map { " Resets in \(shortDuration($0.timeIntervalSince(now)))." } ?? ""
                 if lowest < 10 {
                     if !deliveredAlertKeys.contains(key10) {
                         deliveredAlertKeys.insert(key10)
@@ -2378,7 +2402,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                         postNotification(
                             id: key10,
                             title: "Quota Critical · \(acct.displayName)",
-                            body: "\(acct.providerKind.displayName) quota is down to \(Int(lowest.rounded()))%."
+                            body: "\(quotaName) is down to \(Int(lowest.rounded()))%.\(resets)"
                         )
                     }
                 } else if lowest < 30 {
@@ -2387,7 +2411,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                         postNotification(
                             id: key30,
                             title: "Low Quota · \(acct.displayName)",
-                            body: "\(acct.providerKind.displayName) quota is at \(Int(lowest.rounded()))%."
+                            body: "\(quotaName) is at \(Int(lowest.rounded()))%.\(resets)"
                         )
                     }
                 } else if lowest >= 40 {
@@ -2413,7 +2437,10 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             }
         }
 
-        // Upstream provider incident notifications
+        // Upstream provider incident notifications. Once a provider is back to normal, the same text is news again.
+        deliveredAlertKeys = deliveredAlertKeys.filter { key in
+            !key.hasPrefix("incident|") || store.providerIncidents.keys.contains { key.hasPrefix("incident|\($0.rawIdentifier)|") }
+        }
         for (provider, incident) in store.providerIncidents {
             let key = incidentAlertKey(provider: provider, incident: incident)
             if !deliveredAlertKeys.contains(key) {
@@ -2448,7 +2475,10 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         guard !trackingMenu else { return }
         guard !promptedTotpSourceIDs.contains(server.id) else { return }
         promptedTotpSourceIDs.insert(server.id)
-        promptForTotp(server)
+        // This runs inside a main-queue job. A dialog opened here would hold back every refresh and alert until it closes.
+        RunLoop.main.perform { [weak self] in
+            MainActor.assumeIsolated { self?.promptForTotp(server) }
+        }
     }
 
     private func promptForTotp(_ server: PoolServerSourceConfig) {
@@ -2458,7 +2488,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             value: "",
             save: "Verify"
         ) else { return }
-        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = code.filter { !$0.isWhitespace }
         guard !trimmed.isEmpty else { return }
         Task {
             do {
@@ -2497,6 +2527,10 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 prioritizedProvider = hit.provider
                 if let pf = selectedProviderFilter, pf != hit.provider {
                     selectedProviderFilter = nil
+                }
+                if let sf = selectedSourceFilter,
+                   !store.visibleAccounts.contains(where: { $0.providerKind == hit.provider && $0.sourceKind == sf }) {
+                    selectedSourceFilter = nil
                 }
                 presentMainMenu(anchorX: hit.anchorX)
                 return
@@ -2722,7 +2756,9 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             button.imagePosition = .imageLeading
         }
         button.alphaValue = store.allSourcesOffline ? 0.55 : 1.0
-        button.toolTip = buildStatusBarTooltip(accounts: counted, prefs: prefs)
+        let tooltip = buildStatusBarTooltip(accounts: counted, prefs: prefs)
+        button.toolTip = tooltip
+        button.setAccessibilityLabel(tooltip.components(separatedBy: "\n")[0])
     }
 
     private var gatewaySummary: String? {
@@ -2734,9 +2770,16 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }.joined(separator: "\n")
     }
 
+    /// What to show without any account: the gateways, or why a server that is set up gave none.
+    private var noAccountsNote: String? {
+        gatewaySummary ?? store.serverSources.compactMap { store.sourceHealth[$0.id] }.first { !$0.ok }
+            .map { "\($0.name) · \($0.error ?? "Offline")" }
+    }
+
     private func buildStatusBarTooltip(accounts: [PoolAccount], prefs: PoolPreferences) -> String {
         guard !accounts.isEmpty else {
-            return gatewaySummary ?? "PoolBar — Click to auto-detect local tools or connect servers"
+            let hint = store.visibleAccounts.isEmpty ? "Click to auto-detect local tools or connect servers" : "No active account to show"
+            return noAccountsNote ?? "PoolBar — \(hint)"
         }
         let minimums = accounts.compactMap { remaining($0) }
         let average: Double = minimums.isEmpty ? 0 : minimums.reduce(0, +) / Double(minimums.count)
@@ -2827,6 +2870,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         let showsUsage = prefs.showUsage && store.overview != nil
         let usageH: CGFloat = showsUsage ? (compactCards ? VisualStyle.compactUsagePanelHeight + 6 : 168) : 0
         let menuOverhead: CGFloat = 175 + incidentsH + usageH + (gatewaySummary == nil ? 0 : 24)
+            + (hiddenByFilterCount > 0 ? 28 : 0) + (store.pendingTotpSource == nil ? 0 : 24)
         let dynamicMaxAccountsH = max(240, screenVisibleH - menuOverhead)
 
         let accountsPanel = PoolAccountsPanelView(
@@ -2850,7 +2894,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             densityAction: #selector(toggleCardDensity),
             providerFilterAction: distinctProviders.count > 1 ? #selector(cycleProviderFilter) : nil,
             sourceFilterAction: distinctSources.count > 1 ? #selector(cycleSourceFilter) : nil,
-            gatewaySummary: gatewaySummary,
+            gatewaySummary: noAccountsNote,
             autoDetectAction: #selector(runAutoDetectAllAction),
             quickClaudeAction: #selector(quickAddClaudeAction),
             quickCodexAction: #selector(quickAddCodexAction),
@@ -3258,7 +3302,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     private func startReauth(for account: PoolAccount) {
         if account.sourceKind == .direct {
-            startDirectLogin(provider: account.providerKind)
+            startDirectLogin(provider: account.providerKind, keyName: account.displayName)
             return
         }
         Task {
@@ -3361,7 +3405,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     // MARK: - Direct OAuth Login Flows
 
-    private func startDirectLogin(provider: ProviderKind) {
+    private func startDirectLogin(provider: ProviderKind, keyName: String? = nil) {
         if provider == .copilot || provider == .kimi || provider == .grok {
             startDeviceLogin(provider: provider)
             return
@@ -3371,7 +3415,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             return
         }
         if provider == .opencode || provider == .devin || provider == .zcode || provider == .openrouter || provider == .deepseek {
-            startTokenLogin(provider: provider)
+            startTokenLogin(provider: provider, name: keyName)
             return
         }
         do {
@@ -3473,7 +3517,7 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }
     }
 
-    private func startTokenLogin(provider: ProviderKind) {
+    private func startTokenLogin(provider: ProviderKind, name: String?) {
         let hint: String
         switch provider {
         case .zcode:
@@ -3492,7 +3536,8 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         guard let token = prompt("Connect \(provider.displayName)", detail: hint, value: "", save: "Connect") else { return }
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let (record, tokens) = store.directService.makeTokenAccount(provider: provider, token: trimmed, label: nil)
+        // An unnamed key is named after its own hash. A new key needs the old name to replace a rejected one.
+        let (record, tokens) = store.directService.makeTokenAccount(provider: provider, token: trimmed, label: name)
         store.upsertDirectAccount(record, tokens: tokens)
         showMessage("Connected \(provider.displayName)", "Saved \(record.email) and refreshing quota.")
     }
@@ -3500,6 +3545,10 @@ final class PoolBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     // MARK: - Settings & Dialog Helpers
 
     @objc private func openSettings() {
+        afterMenuCloses { [weak self] in self?.showSettings() }
+    }
+
+    private func showSettings() {
         if settingsWindow == nil {
             let view = PoolBarSettingsView(
                 store: store,

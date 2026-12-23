@@ -452,9 +452,7 @@ final class PoolBarStore: ObservableObject {
 
         var addedLocal: [DetectedServerInfo] = []
         for info in liveLocal {
-            let exists = serverSources.contains {
-                $0.kind == info.kind && ($0.kind.normalizedEndpoint($0.baseURL) ?? $0.baseURL) == info.baseURL
-            }
+            let exists = serverSources.contains { $0.kind == info.kind && info.kind.isSameServer($0.baseURL, info.baseURL) }
             guard !exists else { continue }
             let role = (info.kind == .codexLB && info.guestAvailable && info.authRequired) ? "guest" : "admin"
             let config = PoolServerSourceConfig(
@@ -709,9 +707,7 @@ final class PoolBarStore: ObservableObject {
     private func applyLegacyServerCandidates(_ candidates: [LegacyServerCandidate], triggerRefresh: Bool) -> [LegacyServerCandidate] {
         var added: [LegacyServerCandidate] = []
         for c in candidates {
-            let exists = serverSources.contains {
-                $0.kind == c.kind && (normalizeServerURL($0.baseURL) ?? $0.baseURL) == c.baseURL
-            }
+            let exists = serverSources.contains { $0.kind == c.kind && c.kind.isSameServer($0.baseURL, c.baseURL) }
             guard !exists else { continue }
             let config = PoolServerSourceConfig(
                 kind: c.kind,

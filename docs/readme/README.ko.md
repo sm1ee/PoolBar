@@ -223,7 +223,7 @@ npx skills update -g
 
 - **증분 로컬 CLI · OMP · Hermes 사용량 스캐너** — 파일 오프셋 커서 기반으로 Claude Code(`~/.claude/projects`, `~/.claude-*`, `~/.config/claude*`, `CLAUDE_CONFIG_DIR`), Codex CLI(`~/.codex*/sessions`, `CODEX_HOME`), OMP(`~/.omp/agent/agent.db` `client_usage`), Hermes(`~/.hermes/state.db` + 프로필 `sessions`) 로그를 메인 새로고침과 분리된 백그라운드에서 스캔합니다(초기 색인 후 재스캔 약 0.3초).
 - **실시간 서비스 장애 모니터** — `status.claude.com`, `status.openai.com`, `githubstatus.com` 상태를 백그라운드로 확인해 팝오버 상단 클릭 배너와 macOS 알림으로 안내합니다.
-- **전역 단축키 및 알림** — 접근성 권한 없이 어디서나 `⌥⌘P`로 메뉴를 열 수 있으며, 잔여량 부족(`<30%` / `<10%`), 리셋 크레딧 만료 임박, 서비스 장애 발생 시 네이티브 알림을 보냅니다.
+- **전역 단축키 및 알림** — 접근성 권한 없이 어디서나 `⌥⌘P`로 메뉴를 열 수 있으며, 잔여량 부족(`<30%` / `<10%`, 한도 이름과 리셋 시각 포함), 리셋 크레딧 만료 임박, 서비스 장애 발생 시 네이티브 알림을 보냅니다. 메뉴바에 자리가 없어 아이콘이 보이지 않으면 Finder나 Spotlight에서 PoolBar를 다시 열어 설정으로 들어갈 수 있습니다.
 
 ---
 

@@ -780,7 +780,7 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
         let unavailable = file["unavailable"] as? Bool == true
         let status = (file["status"] as? String ?? "").lowercased()
         let statusMsg = (file["status_message"] ?? file["statusMessage"]) as? String ?? ""
-        let requiresLogin = !disabled && (status == "reauth" || status == "expired" || statusMsg.lowercased().contains("re-auth") || statusMsg.lowercased().contains("invalid_grant"))
+        let requiresLogin = !disabled && (file["requires_sign_in"] as? Bool == true || status == "reauth" || status == "expired" || statusMsg.lowercased().contains("re-auth") || statusMsg.lowercased().contains("invalid_grant"))
         let cooldownDict = (file["model_cooldowns"] ?? file["modelCooldowns"]) as? [String: Any] ?? [:]
         let cooldownArray = (file["cooldowns"] as? [[String: Any]] ?? []).filter { item in
             let reason = (item["reason"] as? String ?? "").lowercased()
@@ -805,7 +805,9 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             if let i = quotaInt(rawAuthIndex) { return String(i) }
             return nil
         }()
-        let accountID = (file["account_id"] ?? file["accountId"] ?? file["chatgpt_account_id"]) as? String
+        // CLIProxyAPI reads the workspace and plan of a Codex account from its ID token.
+        let idToken = file["id_token"] as? [String: Any]
+        let accountID = (file["account_id"] ?? file["accountId"] ?? file["chatgpt_account_id"] ?? idToken?["chatgpt_account_id"]) as? String
         let note = ((file["note"] ?? file["remark"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let priority = quotaInt(file["priority"])
         let plan: String? = [
@@ -817,8 +819,11 @@ final class EasyCLIProxyAPIClient: @unchecked Sendable {
             file["rateLimitTier"],
             file["organization_type"],
             file["organizationType"],
+            idToken?["plan_type"],
         ].compactMap { formatPlanName($0 as? String) }.first
-        let plugin = (file["quota_plugin"] ?? file["quotaPlugin"]) as? String
+        // Like the server's own page: these providers are asked directly, and a plugin answers for the others.
+        let askedDirectly: [ProviderKind] = [.claude, .codex, .kimi, .grok, .antigravity, .zcode]
+        let plugin = askedDirectly.contains(providerKind) ? nil : file["quota_plugin_id"] as? String
         let reqs = quotaInt(file["success_count"] ?? file["successCount"] ?? file["success"])
 
         let caps = PoolAccountCapabilities(
@@ -1004,13 +1009,13 @@ final class CodexLBClient: @unchecked Sendable {
     private var serverVersion: String?
     private var probedCredits: [String: (count: Int, expiresAt: Date?, fetchedAt: Date, failed: Bool)] = [:]
 
-    init(config: PoolServerSourceConfig) throws {
+    init(config: PoolServerSourceConfig, sessionConfiguration: URLSessionConfiguration = .ephemeral) throws {
         guard let normalized = normalizeServerURL(config.baseURL), let url = URL(string: normalized) else {
             throw SourceError.invalidURL
         }
         self.config = config
         self.baseURL = url
-        let cfg = URLSessionConfiguration.ephemeral
+        let cfg = sessionConfiguration
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 30
         cfg.urlCache = nil
@@ -1046,8 +1051,9 @@ final class CodexLBClient: @unchecked Sendable {
         let passwordRequired = sessionJSON["passwordRequired"] as? Bool ?? true
         let role = (sessionJSON["role"] as? String ?? "").lowercased()
         let desiredRole = (config.loginRole ?? "admin").lowercased()
-        if !forceLogin && alreadyAuthed && (!passwordRequired || role.isEmpty || desiredRole != "admin" || role == "admin") {
-            let effectiveAdmin = !passwordRequired || role.isEmpty || role == "admin"
+        // A server without a password has nothing to sign in to, also when Test or a saved edit asks for a new login.
+        if alreadyAuthed && (!passwordRequired || (!forceLogin && (role.isEmpty || desiredRole != "admin" || role == "admin"))) {
+            let effectiveAdmin = role.isEmpty || role == "admin"
             lock.withLock { authenticated = true; awaitingTotp = false; isAdmin = effectiveAdmin; authEpoch &+= 1 }
             return
         }
@@ -1302,14 +1308,16 @@ final class CodexLBClient: @unchecked Sendable {
         }
         let parsedOverview: UsageOverview? = metricsObj.map { m in
             let reqs = max(0, quotaInt(m["requests"]) ?? 0)
-            let errRate = min(100, max(0, quotaNumber(m["errorRate"]) ?? 0))
-            let estimatedFailures = (Double(reqs) * errRate / 100.0).rounded()
-            let fails = min(reqs, Int(exactly: estimatedFailures) ?? reqs)
+            // `errorRate` is a ratio. Older servers send no counts.
+            let errRate = min(1, max(0, quotaNumber(m["errorRate"]) ?? 0))
+            let estimatedFailures = (Double(reqs) * errRate).rounded()
+            let fails = min(reqs, max(0, quotaInt(m["errorCount"]) ?? Int(exactly: estimatedFailures) ?? reqs))
+            let cancelled = min(reqs - fails, max(0, quotaInt(m["cancelledCount"]) ?? 0))
             return UsageOverview(
                 totalRequests: reqs,
-                successCount: max(0, reqs - fails),
+                successCount: reqs - fails - cancelled,
                 failureCount: fails,
-                canceledCount: 0,
+                canceledCount: cancelled,
                 totalTokens: quotaInt(m["tokens"]) ?? 0,
                 estimatedCost: quotaNumber(costObj?["totalUsd"]),
                 pricedRequests: reqs,
@@ -1374,7 +1382,8 @@ final class CodexLBClient: @unchecked Sendable {
             method: "POST",
             body: ["forceMethod": method, "accountId": account.rawAccountID]
         )
-        let rawURL = (res["authorizationUrl"] ?? res["verificationUrl"] ?? res["url"]) as? String
+        // The server sends null for the address that does not apply.
+        let rawURL = ["authorizationUrl", "verificationUrl", "url"].lazy.compactMap { res[$0] as? String }.first
         guard let rawURL, let url = URL(string: rawURL) else {
             throw SourceError.invalidResponse("codex-lb did not return an OAuth authorization URL.")
         }
@@ -1396,14 +1405,16 @@ final class CodexLBClient: @unchecked Sendable {
         if !trimmed.isEmpty {
             var body: [String: Any] = ["callbackUrl": trimmed]
             if let flowID = session.flowID { body["flowId"] = flowID }
-            _ = try await authorizedJSON(path: "/api/oauth/manual-callback", method: "POST", body: body)
+            // A refused callback is HTTP 200 as well.
+            let res = try await authorizedJSON(path: "/api/oauth/manual-callback", method: "POST", body: body)
+            guard (res["status"] as? String)?.lowercased() != "error" else { throw oauthFailure(res) }
             return
         }
         if let deviceAuthID = session.deviceAuthID, let userCode = session.userCode {
             var body: [String: Any] = ["deviceAuthId": deviceAuthID, "userCode": userCode]
             if let flowID = session.flowID { body["flowId"] = flowID }
+            // This only starts or reports the server's own polling. The status below has the result.
             _ = try await authorizedJSON(path: "/api/oauth/complete", method: "POST", body: body)
-            return
         }
         for _ in 0..<25 {
             var path = "/api/oauth/status"
@@ -1413,12 +1424,14 @@ final class CodexLBClient: @unchecked Sendable {
             let res = try await authorizedJSON(path: path, method: "GET")
             let status = (res["status"] as? String ?? "").lowercased()
             if status == "completed" || status == "success" || status == "ok" { return }
-            if status == "failed" || status == "error" || status == "expired" {
-                throw SourceError.invalidResponse((res["error"] as? String) ?? "codex-lb OAuth failed.")
-            }
+            if status == "failed" || status == "error" || status == "expired" { throw oauthFailure(res) }
             try await Task.sleep(for: .seconds(2))
         }
         throw SourceError.invalidResponse("Timed out waiting for codex-lb OAuth completion.")
+    }
+
+    private func oauthFailure(_ res: [String: Any]) -> SourceError {
+        .invalidResponse((res["errorMessage"] ?? res["error"]) as? String ?? "codex-lb OAuth failed.")
     }
 
     private func authorizedJSON(path: String, method: String, body: [String: Any]? = nil) async throws -> [String: Any] {
@@ -1523,7 +1536,8 @@ func parseSub2APIAccount(_ file: [String: Any], config: PoolServerSourceConfig, 
     let lowerError = errorMessage.lowercased()
     let requiresLogin = lowerError.contains("invalid_grant") || lowerError.contains("re-auth") || lowerError.contains("reauth")
     let hasError = status == "error" || !errorMessage.isEmpty
-    let disabled = ["inactive", "disabled"].contains(status) || !schedulable
+    // The server also takes a failed account out of routing. That is an error, not a pause.
+    let disabled = ["inactive", "disabled"].contains(status) || (!schedulable && status != "error")
 
     let state: PoolAccountState = disabled ? .paused
         : requiresLogin ? .reauthRequired
@@ -1568,8 +1582,18 @@ func parseSub2APIAccount(_ file: [String: Any], config: PoolServerSourceConfig, 
 
 /// Sub2API reports Anthropic windows under the same keys as `/api/oauth/usage`
 /// (`five_hour`, `seven_day`, `seven_day_sonnet`, plus `seven_day_fable`), so Claude reuses that parser.
+/// The windows of a Codex account come from its row in the account list: the usage route can send a model request.
 /// Other platforms report their own shapes and are not mapped yet.
 func sub2apiQuota(from usage: [String: Any], provider: ProviderKind, now: Date = Date()) -> AccountQuota? {
+    if provider == .codex, let seen = usage["extra"] as? [String: Any] {
+        let windows = [("5h", "5h", 18_000.0), ("7d", "Weekly", 604_800.0)].compactMap { key, label, duration -> QuotaWindow? in
+            guard let used = quotaNumber(seen["codex_\(key)_used_percent"]) else { return nil }
+            let reset = quotaDate(seen["codex_\(key)_reset_at"])
+            if let reset, reset <= now { return QuotaWindow(label: label, remaining: 100, reset: nil, duration: duration) }
+            return QuotaWindow(label: label, remaining: min(100, max(0, 100 - used)), reset: reset, duration: duration)
+        }
+        return windows.isEmpty ? nil : AccountQuota(windows: windows)
+    }
     guard provider == .claude else { return nil }
     var json = usage
     if json["iguana_necktie"] == nil, let fable = json["seven_day_fable"] as? [String: Any] {
@@ -1655,9 +1679,13 @@ final class Sub2APIClient: @unchecked Sendable {
 
     func fetchSnapshot(period: UsagePeriod) async throws -> ServerSourceSnapshot {
         let (rows, _) = try await fetchAccountRows()
-        let accounts = rows.compactMap { parseSub2APIAccount($0, config: config) }
-
+        var accounts: [PoolAccount] = []
         var quotas: [String: AccountQuota] = [:]
+        for row in rows {
+            guard let account = parseSub2APIAccount(row, config: config) else { continue }
+            accounts.append(account)
+            quotas[account.id] = sub2apiQuota(from: row, provider: account.providerKind)
+        }
         var failed: Set<String> = []
         let now = Date()
         let targets = accounts.filter { !$0.disabled && $0.providerKind == .claude }

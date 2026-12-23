@@ -32,7 +32,6 @@ struct PoolBarSettingsView: View {
     @State private var testingNewServer = false
     @State private var detectingServer = false
     @State private var detectedInfo: DetectedServerInfo?
-    @State private var suppressKindChangeClear = false
 
     // Edit server form state
     @State private var editingServerID: String?
@@ -70,11 +69,12 @@ struct PoolBarSettingsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $selectedTab) {
+            Picker("Settings section", selection: $selectedTab) {
                 ForEach(SettingsTab.allCases) { tab in
                     Text(tab.rawValue).tag(tab)
                 }
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             .padding(.horizontal, 20)
             .padding(.top, 16)
@@ -99,6 +99,10 @@ struct PoolBarSettingsView: View {
             }
         }
         .frame(width: 580, height: 580)
+        // A newer refresh outdates an earlier "✓", so that the row shows the current error.
+        .onValueChange(of: store.fetchedAt) { _ in
+            serverTestStatus = serverTestStatus.filter { !$0.value.ok || store.sourceHealth[$0.key]?.ok != false }
+        }
         .alert("Remove Direct Account?", isPresented: Binding(
             get: { pendingRemoveDirect != nil },
             set: { if !$0 { pendingRemoveDirect = nil } }
@@ -154,9 +158,9 @@ struct PoolBarSettingsView: View {
                     directLoginButton(.copilot, label: "Copilot")
                     directLoginButton(.kimi, label: "Kimi")
                     directLoginButton(.grok, label: "Grok")
+                    directLoginButton(.antigravity, label: "Antigravity")
                 }
                 HStack(spacing: 6) {
-                    directLoginButton(.antigravity, label: "Antigravity")
                     directLoginButton(.opencode, label: "OpenCode")
                     directLoginButton(.devin, label: "Devin")
                     directLoginButton(.zcode, label: "Z.ai")
@@ -285,7 +289,7 @@ struct PoolBarSettingsView: View {
             }
             HStack {
                 Text("Type:").frame(width: 72, alignment: .trailing)
-                Picker("", selection: $newServerKind) {
+                Picker("Type", selection: $newServerKind) {
                     Text("EasyCLIProxyAPI").tag(PoolSourceKind.easyCLIProxyAPI)
                     Text("codex-lb").tag(PoolSourceKind.codexLB)
                     Text("Sub2API (not tested)").tag(PoolSourceKind.sub2api)
@@ -296,10 +300,7 @@ struct PoolBarSettingsView: View {
                 .labelsHidden()
                 .disabled(detectingServer || testingNewServer)
                 .onValueChange(of: newServerKind) { kind in
-                    if suppressKindChangeClear {
-                        suppressKindChangeClear = false
-                        return
-                    }
+                    if kind == detectedInfo?.kind { return } // set by detection, not by hand
                     detectedInfo = nil
                     newServerPassword = ""
                     formError = nil
@@ -324,7 +325,7 @@ struct PoolBarSettingsView: View {
             if newServerKind == .codexLB {
                 HStack {
                     Text("Role:").frame(width: 72, alignment: .trailing)
-                    Picker("", selection: $newServerRole) {
+                    Picker("Role", selection: $newServerRole) {
                         Text("Admin").tag("admin")
                         Text("Guest").tag("guest")
                     }
@@ -383,10 +384,7 @@ struct PoolBarSettingsView: View {
             defer { detectingServer = false }
             if let info = await store.probeServer(rawURL: raw, kind: newServerKind) {
                 detectedInfo = info
-                if newServerKind != info.kind {
-                    suppressKindChangeClear = true
-                    newServerKind = info.kind
-                }
+                newServerKind = info.kind
                 newServerURL = info.baseURL
                 if newServerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     newServerName = info.suggestedName
@@ -412,7 +410,10 @@ struct PoolBarSettingsView: View {
         let raw = newServerURL
         Task {
             defer { detectingServer = false }
-            if let info = await store.probeServer(rawURL: raw, kind: newServerKind) {
+            let found = await store.probeServer(rawURL: raw, kind: newServerKind)
+            guard showingAddServer else { return } // Cancel was pressed during the check
+            if let info = found {
+                detectedInfo = info
                 newServerKind = info.kind
                 newServerURL = info.baseURL
                 let finalName = newServerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -429,7 +430,7 @@ struct PoolBarSettingsView: View {
             formError = kind.gatewayHint ?? "Please enter a valid http(s) URL."
             return
         }
-        if store.serverSources.contains(where: { $0.kind == kind && (kind.normalizedEndpoint($0.baseURL) ?? $0.baseURL) == normalized }) {
+        if store.serverSources.contains(where: { $0.kind == kind && kind.isSameServer($0.baseURL, normalized) }) {
             formError = "This \(kind.displayName) server URL is already added."
             return
         }
@@ -543,7 +544,7 @@ struct PoolBarSettingsView: View {
                 }
                 .controlSize(.small)
 
-                Toggle("", isOn: Binding(
+                Toggle("Use \(server.name)", isOn: Binding(
                     get: { server.enabled },
                     set: { enabled in
                         store.setServerEnabled(id: server.id, enabled: enabled)
@@ -577,7 +578,7 @@ struct PoolBarSettingsView: View {
                     if server.kind == .codexLB {
                         HStack {
                             Text("Role:").font(.caption).frame(width: 68, alignment: .trailing)
-                            Picker("", selection: $editRole) {
+                            Picker("Role", selection: $editRole) {
                                 Text("Admin").tag("admin")
                                 Text("Guest").tag("guest")
                             }
@@ -636,10 +637,7 @@ struct PoolBarSettingsView: View {
                 kind = info.kind
                 rawURL = info.baseURL
                 newServerURL = rawURL
-                if newServerKind != info.kind {
-                    suppressKindChangeClear = true
-                    newServerKind = info.kind
-                }
+                newServerKind = info.kind
             }
             do {
                 let res = try await store.testServerConnection(kind: kind, rawURL: rawURL, password: pw, loginRole: role)
@@ -684,7 +682,6 @@ struct PoolBarSettingsView: View {
                 editError = nil
             } catch SourceError.totpRequired {
                 store.pendingTotpSource = updated
-                serverTestStatus[server.id] = (false, "2FA TOTP required — click Enter 2FA.")
                 editingServerID = nil
                 editPassword = ""
             } catch {
@@ -713,7 +710,6 @@ struct PoolBarSettingsView: View {
                 localNetworkBlockedServerIDs.remove(server.id)
                 serverTestStatus[server.id] = (true, "✓ \(res.summary) (\(stamp))")
             } catch SourceError.totpRequired {
-                serverTestStatus[server.id] = (false, "2FA TOTP required — click Enter 2FA.")
                 store.pendingTotpSource = server
             } catch {
                 if isLocalNetworkBlockedError(error) { localNetworkBlockedServerIDs.insert(server.id) }
@@ -745,15 +741,15 @@ struct PoolBarSettingsView: View {
                 Toggle("Usage meter", isOn: $store.preferences.showMeter)
                 Toggle("Sparkline", isOn: $store.preferences.showSparkline)
             }
-            row("Style:") { picker(MeterStyle.allCases, $store.preferences.meterRaw) }
-            row("Colors:") { picker(MeterColors.allCases, $store.preferences.colorsRaw) }
+            pickerRow("Style:", MeterStyle.allCases, $store.preferences.meterRaw)
+            pickerRow("Colors:", MeterColors.allCases, $store.preferences.colorsRaw)
             row("Windows:") {
                 Toggle("5h", isOn: $store.preferences.showFiveHours)
                 Toggle("Weekly", isOn: $store.preferences.showWeekly)
                 Toggle("Fable / Mythos", isOn: $store.preferences.showFable)
             }
-            row("Chart:") { picker(UsageChartStyle.allCases, $store.preferences.chartRaw) }
-            row("Sort:") { picker(AccountSort.allCases, $store.preferences.sortRaw) }
+            pickerRow("Chart:", UsageChartStyle.allCases, $store.preferences.chartRaw)
+            pickerRow("Sort:", AccountSort.allCases, $store.preferences.sortRaw)
 
             Divider()
 
@@ -797,9 +793,10 @@ struct PoolBarSettingsView: View {
             Divider()
 
             Text("Appearance & Menu").font(.system(size: 13, weight: .bold))
-            row("Theme:") { picker(PoolTheme.allCases, $store.preferences.themeRaw) }
+            pickerRow("Theme:", PoolTheme.allCases, $store.preferences.themeRaw)
             row("Brightness:") {
                 Slider(value: $store.preferences.brightness, in: 0.3...2)
+                    .accessibilityLabel("Brightness")
                     .frame(width: 165)
                     .disabled(store.preferences.colors == .mono)
                 Text("\(Int((store.preferences.brightness * 100).rounded()))%")
@@ -809,12 +806,12 @@ struct PoolBarSettingsView: View {
                 Button("Reset") { store.preferences.brightness = 1 }
                     .disabled(store.preferences.colors == .mono)
             }
-            row("Cards:") { picker(CardDensity.allCases, $store.preferences.cardDensityRaw) }
+            pickerRow("Cards:", CardDensity.allCases, $store.preferences.cardDensityRaw)
             row("Menu:") {
                 Toggle("Show usage summary", isOn: $store.preferences.showUsage)
                 Toggle("Needs attention only", isOn: $store.preferences.attentionOnly)
             }
-            row("Usage period:") { picker(UsagePeriod.allCases, $store.preferences.periodRaw) }
+            pickerRow("Usage period:", UsagePeriod.allCases, $store.preferences.periodRaw)
         }
     }
 
@@ -853,7 +850,7 @@ struct PoolBarSettingsView: View {
             }
             row("Credentials:") {
                 VStack(alignment: .leading, spacing: 4) {
-                    Picker("", selection: $credentialBackend) {
+                    Picker("Credentials", selection: $credentialBackend) {
                         ForEach(CredentialStorageBackend.allCases) { backend in
                             Text(backend.displayName).tag(backend)
                         }
@@ -1110,10 +1107,12 @@ struct PoolBarSettingsView: View {
         }
     }
 
-    private func picker<Value: RawRepresentable & Hashable>(_ values: [Value], _ selection: Binding<String>) -> some View where Value.RawValue == String {
-        Picker("", selection: selection) {
-            ForEach(values, id: \.self) { value in Text(value.rawValue).tag(value.rawValue) }
-        }.labelsHidden().fixedSize()
+    private func pickerRow<Value: RawRepresentable & Hashable>(_ title: String, _ values: [Value], _ selection: Binding<String>) -> some View where Value.RawValue == String {
+        row(title) {
+            Picker(title, selection: selection) {
+                ForEach(values, id: \.self) { value in Text(value.rawValue).tag(value.rawValue) }
+            }.labelsHidden().fixedSize()
+        }
     }
 }
 
