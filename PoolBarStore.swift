@@ -1502,6 +1502,30 @@ final class PoolBarStore: ObservableObject {
         }
     }
 
+    /// One codex-lb account as the server has it now, without the extra requests that limits and credits need.
+    func liveCodexLBAccount(_ account: PoolAccount) async throws -> PoolAccount {
+        guard account.sourceKind == .codexLB else {
+            throw SourceError.invalidResponse("Only codex-lb accounts can be paused or resumed.")
+        }
+        let snapshot = try await codexLBClient(forID: account.sourceID).fetchSnapshot(period: runtimeUsagePeriod, probeResetCredits: false)
+        guard let current = snapshot.accounts.first(where: { $0.id == account.id }) else {
+            throw SourceError.invalidResponse("The account is no longer on \(account.sourceName).")
+        }
+        return current
+    }
+
+    /// Sets a codex-lb account to the state the caller names. Unlike `togglePause`, this never flips it.
+    func setCodexLBPaused(_ account: PoolAccount, paused: Bool) async throws {
+        guard account.sourceKind == .codexLB else {
+            throw SourceError.invalidResponse("Only codex-lb accounts can be paused or resumed.")
+        }
+        guard account.capabilities.canPauseResume else {
+            throw SourceError.invalidResponse("PoolBar is signed in to \(account.sourceName) as a guest, and only an admin can pause or resume accounts there.")
+        }
+        let client = try codexLBClient(forID: account.sourceID)
+        try await client.pauseOrReactivate(account, pause: paused)
+    }
+
     /// The account as its source has it now, with limits that were read for this call. The cached ones never come back from here.
     /// codex-lb is the exception: it only has the numbers that it read last.
     func liveQuota(for account: PoolAccount) async throws -> (account: PoolAccount, quota: AccountQuota) {
@@ -1604,7 +1628,7 @@ final class PoolBarStore: ObservableObject {
 
     private func codexLBClient(for config: PoolServerSourceConfig) throws -> CodexLBClient {
         if let existing = codexLBClients[config.id] { return existing }
-        let created = try CodexLBClient(config: config)
+        let created = try CodexLBClient(config: config, sessionConfiguration: serverSession())
         codexLBClients[config.id] = created
         return created
     }

@@ -1,16 +1,16 @@
 ---
 name: poolbar
-description: Check remaining AI subscription quota, reset times, reset credits, and load-balancer health through the PoolBar CLI. Use before long or expensive agent runs, when the user asks how much Claude, Codex, Gemini, Copilot, Devin, Kimi, or Z.ai quota is left, which account or provider has headroom, when a limit resets, whether CLIProxyAPI, codex-lb, or Sub2API is up, how many tokens and dollars were used recently, or when the user asks to use a reset credit (never use one without their explicit yes).
+description: Check remaining AI subscription quota, reset times, reset credits, and load-balancer health through the PoolBar CLI. Use before long or expensive agent runs, when the user asks how much Claude, Codex, Gemini, Copilot, Devin, Kimi, or Z.ai quota is left, which account or provider has headroom, when a limit resets, whether CLIProxyAPI, codex-lb, or Sub2API is up, how many tokens and dollars were used recently, when the user asks to pause or resume a codex-lb account, or when the user asks to use a reset credit (never use one without their explicit yes).
 metadata:
   author: PoolBar
-  version: "3"
+  version: "4"
 ---
 
 # PoolBar quota check
 
 PoolBar is a macOS menu bar app that tracks AI accounts across direct sign-ins, local CLIs, and load balancers (EasyCLIProxyAPI/CLIProxyAPI, codex-lb, Sub2API). Its `poolbar` command reads the same account list and quota cache as the app.
 
-Every command except `reset` is read-only for accounts and routing. `reset` uses up a reset credit and must never run with `--yes` before the user said yes; see [Using a reset credit](#using-a-reset-credit). JSON output never contains OAuth tokens, API keys, passwords, or cookies, so it is safe to read in full.
+Every command except `pause`, `resume`, and `reset` is read-only for accounts and routing. `pause` and `resume` change only codex-lb accounts (see [Pausing and resuming a codex-lb account](#pausing-and-resuming-a-codex-lb-account)); `reset` uses up a reset credit and must never run with `--yes` before the user said yes (see [Using a reset credit](#using-a-reset-credit)). JSON output never contains OAuth tokens, API keys, passwords, or cookies, so it is safe to read in full.
 
 ## Find the command
 
@@ -32,9 +32,10 @@ Use whichever path worked for every command below.
 | Account states only | `poolbar accounts --json` |
 | Tokens, requests, cost | `poolbar usage --days 7 --json` (`--days` is 1, 7, or 30) |
 | Server and provider health | `poolbar health --json` |
-| No network at all | add `--cached` (not with `refresh`, `watch`, or `reset`) |
+| No network at all | add `--cached` (not with `refresh`, `watch`, `pause`, `resume`, or `reset`) |
 | Force fresh numbers | add `--refresh` (slower; contacts providers) |
 | Preview the use of a reset credit | `poolbar reset --account <id> --json` (without `--yes` it uses nothing) |
+| Preview pausing or resuming a codex-lb account | `poolbar pause --account <id or name> --provider codex --json` or `poolbar resume ...` (without `--yes` it changes nothing) |
 
 Prefer `--json` and parse it instead of the text table.
 
@@ -57,6 +58,18 @@ An account's usable headroom is the lowest `remaining_percent` of the windows th
 - If a source shows `local_network_blocked: true`, macOS is blocking PoolBar from the local network; tell the user to allow PoolBar under System Settings → Privacy & Security → Local Network.
 - Mention reset credits that expire soon (`expires_at` within a day or two), since unused credits are lost. Only mention them; whether to use one is the user's decision.
 - When choosing where to run long work, prefer the account with the most headroom on the window that will run out first.
+
+## Pausing and resuming a codex-lb account
+
+`poolbar pause` and `poolbar resume` set a codex-lb account to that state. They never toggle it.
+
+1. Run the preview first, without `--yes`: `poolbar resume --account <accounts[].id> --provider codex --json` (or `pause`). Without `--yes` nothing changes.
+2. `result` is `preview` when the account would change, `unchanged` when it already has the wanted state (already a success, no request), or `refused` when no request was sent. On `refused`, show `message` and stop.
+3. A name shared by more than one account (for example a Codex and a Claude account with the same email) is refused instead of picked. Add `--provider codex` only when the user meant that provider, or use the account id.
+4. After the preview, run the command from `message` with `--yes` only when the user asked to pause or resume that account. It reads the account from the server again before changing it and reads it once more afterwards.
+5. `changed` means the server showed the wanted state when read again; `unchanged` means it was already there. `failed` means the change request failed; `unverified` means the request was sent but the server did not show the wanted state (or could not be read again). On either failure, report `message` and check `poolbar status --refresh --json`; do not claim success.
+
+Exit codes are 0 for `preview`, `changed`, and `unchanged`, 1 for `refused`, `failed`, and `unverified`, and 2 for wrong arguments.
 
 ## Using a reset credit
 
@@ -81,5 +94,5 @@ None of these is a yes: an approval from earlier or for another task, a general 
 
 ## Limits
 
-- The CLI cannot pause, resume, or re-route accounts. Those actions stay in the PoolBar menu bar app; tell the user where to click instead of trying to do them.
+- The CLI cannot re-route accounts. Pausing and resuming work only for codex-lb accounts; other sources stay in the PoolBar menu bar app.
 - `--refresh` may take several seconds when a load balancer is slow. Use `--cached` when a quick, approximate answer is enough.

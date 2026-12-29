@@ -78,7 +78,7 @@ These experimental sources were tested with fixtures. Aggregate activity does no
 
 ## CLI & Agent JSON Output
 
-The same `PoolBar` binary includes a CLI designed for terminals and AI agents. Every command is read-only except `poolbar reset`. It shares the app's account model, quota cache, and cross-process OAuth refresh locking, so agents can make routing decisions without duplicating credentials or rotating refresh tokens behind another client's back.
+The same `PoolBar` binary includes a CLI designed for terminals and AI agents. Every command is read-only except `poolbar pause`, `poolbar resume`, and `poolbar reset`. It shares the app's account model, quota cache, and cross-process OAuth refresh locking, so agents can make routing decisions without duplicating credentials or rotating refresh tokens behind another client's back.
 
 Homebrew installs put `poolbar` on your PATH automatically. For a DMG install, use **Settings → Agents → Install Command**, or link it yourself:
 
@@ -96,6 +96,8 @@ poolbar usage --days 7 --json
 poolbar health --json
 poolbar refresh
 poolbar watch --interval 30
+poolbar pause --account dev@example.com
+poolbar resume --account dev@example.com
 poolbar reset --account dev@example.com
 ```
 
@@ -107,9 +109,23 @@ poolbar reset --account dev@example.com
 | `poolbar health` | Direct/server connectivity plus provider incident state |
 | `poolbar refresh` | Force a quota refresh and update the shared runtime cache |
 | `poolbar watch` | Continuous terminal monitor; JSON mode emits newline-delimited JSON |
+| `poolbar pause` / `poolbar resume` | Set one codex-lb account to paused or active; without `--yes` it only previews |
 | `poolbar reset` | Use one reset credit of an account; only with `--yes`, and only when its limit is at least 99% used |
 
-JSON output includes `cache.fetched_at`, `cache.age_seconds`, and `cache.stale` so agents can decide whether the data is fresh enough. Use `--refresh` for live data or `--cached` to guarantee a no-network read. The CLI never prints OAuth tokens, API keys, passwords, cookies, or other credential material. Apart from `poolbar reset`, it is read-only for account and routing state; a live refresh may update the shared cache and, when required by the provider, rotate PoolBar's own OAuth tokens under the same cross-process lock used by the GUI.
+JSON output includes `cache.fetched_at`, `cache.age_seconds`, and `cache.stale` so agents can decide whether the data is fresh enough. Use `--refresh` for live data or `--cached` to guarantee a no-network read. The CLI never prints OAuth tokens, API keys, passwords, cookies, or other credential material. Apart from `poolbar pause`, `poolbar resume`, and `poolbar reset`, it is read-only for account and routing state; a live refresh may update the shared cache and, when required by the provider, rotate PoolBar's own OAuth tokens under the same cross-process lock used by the GUI.
+
+### Pausing and resuming codex-lb accounts
+
+`poolbar pause` and `poolbar resume` set the state of one codex-lb account; they never toggle it.
+
+- Without `--yes` they only show what would change and the command for it, and change nothing.
+- An account that already has the wanted state succeeds without a request.
+- A name that matches more than one account (for example Claude and Codex accounts with the same email) is refused instead of picked. Add `--provider codex` or use the `id`.
+- With `--yes` the command changes the account and then reads it from the server again. It fails with a non-zero exit code unless the server shows the wanted state. `--json` returns `result` (`preview`, `unchanged`, `changed`, `refused`, `failed`, or `unverified`), `was_paused`, `paused`, and `verified`.
+
+```bash
+poolbar resume --account dev@example.com --provider codex --json
+```
 
 ### Reset credits
 

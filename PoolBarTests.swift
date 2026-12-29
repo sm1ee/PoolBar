@@ -251,6 +251,74 @@ private final class ResetCreditProtocol: URLProtocol {
     }
 }
 
+/// A codex-lb server with pause and reactivate, kept in memory for the CLI tests.
+private final class PauseResumeProtocol: URLProtocol {
+    struct Account {
+        var id: String
+        var email: String
+        var status: String
+    }
+    nonisolated(unsafe) static var accounts: [Account] = []
+    nonisolated(unsafe) static var role = "admin"
+    nonisolated(unsafe) static var calls: [(method: String, path: String)] = []
+    nonisolated(unsafe) static var mutationStatus = 200
+    nonisolated(unsafe) static var ignoreMutation = false
+    nonisolated(unsafe) static var failOverviewAfterMutation = false
+    nonisolated(unsafe) static var mutated = false
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    private func reply(_ status: Int, _ object: [String: Any]) {
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: object))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func startLoading() {
+        let url = request.url!
+        let method = request.httpMethod ?? "GET"
+        Self.calls.append((method, url.path))
+        switch url.path {
+        case "/api/dashboard-auth/session":
+            reply(200, ["authenticated": true, "passwordRequired": false, "role": Self.role])
+        case "/api/dashboard/overview":
+            if Self.failOverviewAfterMutation && Self.mutated {
+                reply(500, ["error": ["message": "overview unavailable"]])
+                return
+            }
+            let rows: [[String: Any]] = Self.accounts.map { account in
+                [
+                    "accountId": account.id, "email": account.email, "displayName": account.email, "status": account.status,
+                    "planType": "pro", "availableResetCredits": 1, "resetCreditNearestExpiresAt": "2027-12-01T00:00:00Z",
+                ]
+            }
+            reply(200, ["accounts": rows, "summary": ["metrics": ["requests": 0, "tokens": 0, "errorRate": 0]]])
+        case let path where path.hasPrefix("/api/accounts/") && path.hasSuffix("/usage-reset-credits"):
+            reply(200, ["rateLimitResetCredits": ["availableCount": 1]])
+        case let path where path.hasPrefix("/api/accounts/") && (path.hasSuffix("/pause") || path.hasSuffix("/reactivate")):
+            guard method == "POST" else {
+                reply(405, ["error": ["message": "POST required"]])
+                return
+            }
+            guard Self.mutationStatus == 200 else {
+                reply(Self.mutationStatus, ["error": ["message": "mutation failed"]])
+                return
+            }
+            Self.mutated = true
+            let parts = url.pathComponents
+            let id = parts.count > 3 ? (parts[3].removingPercentEncoding ?? parts[3]) : ""
+            let pause = path.hasSuffix("/pause")
+            if !Self.ignoreMutation, let index = Self.accounts.firstIndex(where: { $0.id == id }) {
+                Self.accounts[index].status = pause ? "paused" : "active"
+            }
+            reply(200, ["ok": true])
+        default:
+            fatalError("Unexpected fixture request \(method) \(url.path)")
+        }
+    }
+}
+
 private final class GatewayProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -1695,6 +1763,7 @@ struct PoolBarTests {
             let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             let pinned: [Int: String] = [
                 3: "37b171e8f0cc7b8108b68d80f526f54d37b545ab5cb29ad9771f5ad349338274",
+                4: "57b657548ab4bdfd41e1b858da6b1c562797001c4ac16c86f7b40b88616983db",
             ]
             let version = AgentSkillInstaller.skillVersion(text)
             assert(AgentSkillInstaller.isPoolBarSkill(text))
@@ -2231,6 +2300,7 @@ struct PoolBarTests {
         }
         try await directAccountStateTests(service: service, home: URL(fileURLWithPath: home))
         try await resetCommandTests(home: URL(fileURLWithPath: home))
+        try await pauseResumeCommandTests(home: URL(fileURLWithPath: home))
         try await sharedCacheTests(cache: url)
         defaults["poolbar.directAccounts.v1"] = try encoder.encode([DirectAccountRecord]())
         UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain)
@@ -2446,6 +2516,224 @@ struct PoolBarTests {
         _ = try await use.value
         assert(store.mutatingAccounts[codexID] == nil)
         print("Reset command tests passed")
+    }
+
+    /// `poolbar pause` and `poolbar resume` set one state, preview without --yes, read live state, and verify on the server.
+    @MainActor
+    static func pauseResumeCommandTests(home: URL) async throws {
+        typealias Provider = PauseResumeProtocol
+        let fm = FileManager.default
+        let lbID = "lb-test"
+        let server = PoolServerSourceConfig(id: lbID, kind: .codexLB, name: "Team LB", baseURL: "https://poolbar.invalid")
+        let claudeServer = PoolServerSourceConfig(id: "cpa-test", kind: .easyCLIProxyAPI, name: "CLIProxyAPI", baseURL: "https://poolbar.invalid")
+        let savedDefaults = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        let cacheFile = home.appendingPathComponent("Library/Application Support/PoolBar/runtime-cache.json")
+        let savedCache = try? Data(contentsOf: cacheFile)
+        let secret = "fixture-password-never-print"
+        defer {
+            UserDefaults.standard.setVolatileDomain(savedDefaults, forName: UserDefaults.argumentDomain)
+            if let savedCache { assert(writeUserOnlyAtomically(savedCache, to: cacheFile)) }
+            else { try? fm.removeItem(at: cacheFile) }
+            PoolBarKeychain.delete(account: CodexLBClient.passwordKey(for: server.id))
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Provider.self]
+        let service = DirectProviderService(sessionConfiguration: config)
+        assert(PoolBarKeychain.save(secret, account: CodexLBClient.passwordKey(for: server.id)))
+
+        let pausedID = "codexlb:\(lbID):p1"
+        let activeID = "codexlb:\(lbID):a1"
+        let sharedID = "codexlb:\(lbID):shared"
+        let claudeID = "cpa:cpa-test:claude-shared"
+
+        func cached(_ id: String, raw: String, provider: ProviderKind, name: String, sourceKind: PoolSourceKind,
+                    sourceID: String, sourceName: String, disabled: Bool, state: PoolAccountState) -> PoolAccount {
+            PoolAccount(
+                id: id, sourceID: sourceID, sourceKind: sourceKind, sourceName: sourceName, rawAccountID: raw,
+                authIndex: nil, accountID: nil, providerKind: provider, displayName: name, detailSubtitle: "",
+                note: nil, disabled: disabled, requiresLogin: false, inCooldown: false, cooldownCount: 0,
+                state: state, plan: nil, priority: nil, routingPolicy: nil, securityWorkAuthorized: false,
+                limitWarmupEnabled: nil, quotaPlugin: nil, runtimeRequests: nil, capabilities: PoolAccountCapabilities()
+            )
+        }
+        func writeCache() throws {
+            let accounts = [
+                cached(pausedID, raw: "p1", provider: .codex, name: "paused@example.com", sourceKind: .codexLB,
+                       sourceID: lbID, sourceName: server.name, disabled: true, state: .paused),
+                // The cache says paused, while the server says active: the command must read the server.
+                cached(activeID, raw: "a1", provider: .codex, name: "active@example.com", sourceKind: .codexLB,
+                       sourceID: lbID, sourceName: server.name, disabled: true, state: .paused),
+                cached(sharedID, raw: "shared", provider: .codex, name: "shared@example.com", sourceKind: .codexLB,
+                       sourceID: lbID, sourceName: server.name, disabled: true, state: .paused),
+                cached(claudeID, raw: "claude-shared", provider: .claude, name: "shared@example.com", sourceKind: .easyCLIProxyAPI,
+                       sourceID: claudeServer.id, sourceName: claudeServer.name, disabled: false, state: .available),
+            ]
+            let cache = PoolBarRuntimeCache(
+                fetchedAt: Date(), usagePeriodRaw: UsagePeriod.week.rawValue, accounts: accounts, quotas: [:],
+                quotaErrors: [], accountUsage: [:], overview: nil, overviewIsLocalCLI: false,
+                sourceHealth: [:], providerIncidents: [:]
+            )
+            try fm.createDirectory(at: cacheFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(cache)
+            assert(writeUserOnlyAtomically(data, to: cacheFile))
+        }
+        var defaults = savedDefaults
+        defaults["poolbar.serverSources.v1"] = try JSONEncoder().encode([server, claudeServer])
+        defaults["poolbar.directAccounts.v1"] = try JSONEncoder().encode([DirectAccountRecord]())
+        UserDefaults.standard.setVolatileDomain(defaults, forName: UserDefaults.argumentDomain)
+        try writeCache()
+
+        func setFixture(role: String = "admin", mutationStatus: Int = 200, ignoreMutation: Bool = false,
+                        failOverviewAfterMutation: Bool = false) {
+            Provider.accounts = [
+                .init(id: "p1", email: "paused@example.com", status: "paused"),
+                .init(id: "a1", email: "active@example.com", status: "active"),
+                .init(id: "shared", email: "shared@example.com", status: "paused"),
+            ]
+            Provider.role = role
+            Provider.mutationStatus = mutationStatus
+            Provider.ignoreMutation = ignoreMutation
+            Provider.failOverviewAfterMutation = failOverviewAfterMutation
+            Provider.calls = []
+            Provider.mutated = false
+        }
+
+        struct Output {
+            let code: Int32
+            let stdout: String
+            let stderr: String
+            let json: [String: Any]?
+        }
+        var counter = 0
+        func run(_ command: String, _ arguments: [String] = []) async -> Output {
+            counter += 1
+            let outURL = home.appendingPathComponent("pause-out-\(counter)")
+            let errURL = home.appendingPathComponent("pause-err-\(counter)")
+            fm.createFile(atPath: outURL.path, contents: nil)
+            fm.createFile(atPath: errURL.path, contents: nil)
+            let outFD = open(outURL.path, O_WRONLY | O_TRUNC), errFD = open(errURL.path, O_WRONLY | O_TRUNC)
+            fflush(stdout); fflush(stderr)
+            let savedOut = dup(STDOUT_FILENO), savedErr = dup(STDERR_FILENO)
+            dup2(outFD, STDOUT_FILENO); dup2(errFD, STDERR_FILENO)
+            let store = PoolBarStore(mode: .cli, directService: service, serverSession: { config })
+            let code = await PoolBarCLI.run(arguments: ["poolbar", command] + arguments, store: store)
+            fflush(stdout); fflush(stderr)
+            dup2(savedOut, STDOUT_FILENO); dup2(savedErr, STDERR_FILENO)
+            for fd in [outFD, errFD, savedOut, savedErr] { close(fd) }
+            let stdout = (try? String(contentsOf: outURL, encoding: .utf8)) ?? ""
+            let stderr = (try? String(contentsOf: errURL, encoding: .utf8)) ?? ""
+            assert(!stdout.contains(secret) && !stderr.contains(secret), "secret printed")
+            return Output(code: code, stdout: stdout, stderr: stderr,
+                          json: (try? JSONSerialization.jsonObject(with: Data(stdout.utf8))) as? [String: Any])
+        }
+        func postCount() -> Int { Provider.calls.filter { $0.method == "POST" }.count }
+        func overviewCount() -> Int { Provider.calls.filter { $0.path == "/api/dashboard/overview" }.count }
+        func jsonMessage(_ answer: Output) -> String { answer.json?["message"] as? String ?? "" }
+
+        setFixture()
+        // Preview by id: reads the live state, sends no change, and shows the command.
+        var answer = await run("resume", ["--account", pausedID, "--json"])
+        assert(answer.code == 0 && answer.json?["result"] as? String == "preview")
+        assert(answer.json?["action"] as? String == "resume" && answer.json?["paused"] as? Bool == false)
+        assert(answer.json?["was_paused"] as? Bool == true && answer.json?["verified"] == nil)
+        assert(jsonMessage(answer).contains("poolbar resume --account \(pausedID) --yes"))
+        assert((answer.json?["account"] as? [String: Any])?["id"] as? String == pausedID)
+        assert(Provider.accounts.first { $0.id == "p1" }?.status == "paused" && postCount() == 0 && overviewCount() == 1)
+
+        // Preview by a unique name, in text, shows the change and the command; nothing is sent.
+        Provider.calls = []
+        answer = await run("resume", ["--account", "paused@example.com", "--provider", "codex"])
+        assert(answer.code == 0 && answer.json == nil)
+        assert(answer.stdout.contains("paused → active (resume)") && answer.stdout.contains("Nothing was changed"))
+        assert(answer.stdout.contains("poolbar resume --account \(pausedID) --yes") && postCount() == 0)
+
+        // The live answer decides, not the cache: a1 is active on the server while the cache says paused.
+        Provider.calls = []
+        answer = await run("resume", ["--account", "active@example.com", "--provider", "codex", "--json"])
+        assert(answer.code == 0 && answer.json?["result"] as? String == "unchanged")
+        assert(answer.json?["was_paused"] as? Bool == false && postCount() == 0 && overviewCount() == 1)
+
+        // Pause preview is the other direction, and sends nothing.
+        Provider.calls = []
+        answer = await run("pause", ["--account", activeID, "--json"])
+        assert(answer.code == 0 && answer.json?["result"] as? String == "preview")
+        assert(answer.json?["paused"] as? Bool == true && answer.json?["was_paused"] as? Bool == false)
+        assert(jsonMessage(answer).contains("poolbar pause --account \(activeID) --yes") && postCount() == 0)
+
+        // The same name at codex-lb and Claude never picks one; --provider narrows it.
+        Provider.calls = []
+        answer = await run("resume", ["--account", "shared@example.com", "--json"])
+        assert(answer.code == 1 && answer.json?["result"] as? String == "refused")
+        assert(jsonMessage(answer).contains("Several accounts") && jsonMessage(answer).contains(sharedID) && jsonMessage(answer).contains(claudeID))
+        assert(Provider.calls.isEmpty)
+        answer = await run("resume", ["--account", "shared@example.com", "--provider", "codex", "--json"])
+        assert(answer.code == 0 && answer.json?["result"] as? String == "preview" && postCount() == 0)
+        Provider.calls = []
+        answer = await run("resume", ["--account", "shared@example.com", "--provider", "claude", "--json"])
+        assert(answer.code == 1 && answer.json?["result"] as? String == "refused")
+        assert(jsonMessage(answer).contains("only codex-lb") && Provider.calls.isEmpty)
+        answer = await run("pause", ["--account", claudeID, "--json"])
+        assert(answer.code == 1 && jsonMessage(answer).contains("only codex-lb"))
+        answer = await run("resume", ["--account", "nobody@example.com", "--json"])
+        assert(answer.code == 1 && jsonMessage(answer).contains("No account"))
+
+        // A yes changes the state once, reads it again, and succeeds only when the server shows the wanted state.
+        setFixture()
+        answer = await run("pause", ["--account", activeID, "--yes", "--json"])
+        assert(answer.code == 0 && answer.json?["result"] as? String == "changed")
+        assert(answer.json?["verified"] as? Bool == true && answer.json?["was_paused"] as? Bool == false && answer.json?["paused"] as? Bool == true)
+        assert(Provider.accounts.first { $0.id == "a1" }?.status == "paused")
+        assert(Provider.calls.filter { $0.method == "POST" }.map(\.path) == ["/api/accounts/a1/pause"] && overviewCount() == 2)
+
+        // Already in the state: success with no request, also with --yes.
+        Provider.calls = []
+        answer = await run("pause", ["--account", activeID, "--yes", "--json"])
+        assert(answer.code == 0 && answer.json?["result"] as? String == "unchanged" && postCount() == 0 && overviewCount() == 1)
+
+        Provider.calls = []
+        answer = await run("resume", ["--account", activeID, "--yes", "--json"])
+        assert(answer.code == 0 && answer.json?["result"] as? String == "changed" && answer.json?["verified"] as? Bool == true)
+        assert(Provider.accounts.first { $0.id == "a1" }?.status == "active")
+        assert(Provider.calls.filter { $0.method == "POST" }.map(\.path) == ["/api/accounts/a1/reactivate"] && overviewCount() == 2)
+        Provider.calls = []
+        answer = await run("resume", ["--account", activeID, "--yes", "--json"])
+        assert(answer.code == 0 && answer.json?["result"] as? String == "unchanged" && postCount() == 0)
+
+        // Text output also shows the verified change.
+        setFixture()
+        answer = await run("pause", ["--account", "active@example.com", "--provider", "codex", "--yes"])
+        assert(answer.code == 0 && answer.json == nil)
+        assert(answer.stdout.contains("active → paused (pause)") && answer.stdout.contains("Paused active@example.com. The server now shows it paused."))
+
+        // A guest can read the account, but cannot change it.
+        setFixture(role: "guest")
+        answer = await run("pause", ["--account", activeID, "--yes", "--json"])
+        assert(answer.code == 1 && answer.json?["result"] as? String == "refused" && jsonMessage(answer).contains("guest") && postCount() == 0)
+
+        // A POST failure is a failure; so is a server that does not show the wanted state after the request.
+        setFixture(mutationStatus: 500)
+        answer = await run("resume", ["--account", pausedID, "--yes", "--json"])
+        assert(answer.code == 1 && answer.json?["result"] as? String == "failed" && jsonMessage(answer).contains("HTTP 500"))
+        assert(Provider.accounts.first { $0.id == "p1" }?.status == "paused" && postCount() == 1)
+        setFixture(ignoreMutation: true)
+        answer = await run("resume", ["--account", pausedID, "--yes", "--json"])
+        assert(answer.code == 1 && answer.json?["result"] as? String == "unverified" && answer.json?["verified"] as? Bool == false)
+        assert(jsonMessage(answer).contains("still shows it paused") && Provider.accounts.first { $0.id == "p1" }?.status == "paused" && postCount() == 1)
+
+        // If the account cannot be read again after the request, the command does not claim success.
+        setFixture(failOverviewAfterMutation: true)
+        answer = await run("resume", ["--account", pausedID, "--yes", "--json"])
+        assert(answer.code == 1 && answer.json?["result"] as? String == "unverified" && answer.json?["verified"] as? Bool == false)
+        assert(jsonMessage(answer).contains("could not read") && Provider.accounts.first { $0.id == "p1" }?.status == "active" && postCount() == 1)
+
+        // Wrong arguments exit with 2 before touching anything.
+        for (command, arguments) in [("pause", []), ("resume", ["--account", "x", "--cached"]), ("pause", ["--account", "x", "--credit", "quota"])] {
+            Provider.calls = []
+            let invalid = await run(command, arguments)
+            assert(invalid.code == 2 && invalid.json == nil && !invalid.stderr.isEmpty && Provider.calls.isEmpty, "\(command) \(arguments)")
+        }
+        print("Pause and resume command tests passed")
     }
 
     /// The app and each command are processes of their own, and they share one cache file.

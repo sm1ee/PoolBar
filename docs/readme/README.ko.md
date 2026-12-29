@@ -78,7 +78,7 @@ PoolBar는 단독 Direct 계정과 풀링된 서버 백엔드를 하나의 네�
 
 ## CLI 및 에이전트 JSON 출력
 
-`PoolBar` 앱 바이너리에는 터미널과 AI 에이전트를 위한 CLI가 함께 들어 있습니다. `poolbar reset`을 뺀 모든 명령은 읽기 전용입니다. GUI와 같은 계정 모델, 쿼터 캐시, 프로세스 간 OAuth 갱신 잠금을 공유하므로 에이전트가 인증 정보를 복제하거나 refresh token 충돌을 일으키지 않고 라우팅 판단에 필요한 상태를 조회할 수 있습니다.
+`PoolBar` 앱 바이너리에는 터미널과 AI 에이전트를 위한 CLI가 함께 들어 있습니다. `poolbar pause`, `poolbar resume`, `poolbar reset`을 뺀 모든 명령은 읽기 전용입니다. GUI와 같은 계정 모델, 쿼터 캐시, 프로세스 간 OAuth 갱신 잠금을 공유하므로 에이전트가 인증 정보를 복제하거나 refresh token 충돌을 일으키지 않고 라우팅 판단에 필요한 상태를 조회할 수 있습니다.
 
 Homebrew로 설치하면 `poolbar` 명령이 PATH에 자동으로 잡힙니다. DMG로 설치했다면 **설정 → Agents → Install Command**를 누르거나 직접 링크하면 됩니다.
 
@@ -96,6 +96,8 @@ poolbar usage --days 7 --json
 poolbar health --json
 poolbar refresh
 poolbar watch --interval 30
+poolbar pause --account dev@example.com
+poolbar resume --account dev@example.com
 poolbar reset --account dev@example.com
 ```
 
@@ -107,10 +109,24 @@ poolbar reset --account dev@example.com
 | `poolbar health` | Direct·서버 연결 상태와 프로바이더 장애 상태 조회 |
 | `poolbar refresh` | 쿼터를 강제 갱신하고 공유 런타임 캐시 업데이트 |
 | `poolbar watch` | 연속 터미널 모니터, JSON 모드에서는 newline-delimited JSON 출력 |
+| `poolbar pause` / `poolbar resume` | codex-lb 계정 하나를 일시정지/재개 상태로 맞춤. `--yes`가 없으면 미리보기만 함 |
 | `poolbar reset` | 계정의 리셋 크레딧 1개 사용. `--yes`를 붙이고 한도를 99% 이상 썼을 때만 동작 |
 
-JSON 출력에는 `cache.fetched_at`, `cache.age_seconds`, `cache.stale`이 포함되므로 에이전트가 데이터 신선도를 스스로 판단할 수 있습니다. 최신 데이터가 필요하면 `--refresh`, 네트워크 요청을 완전히 막으려면 `--cached`를 사용하세요. CLI는 OAuth 토큰, API 키, 비밀번호, 쿠키 등 인증 정보를 절대 출력하지 않습니다. `poolbar reset`을 빼면 계정 상태와 라우팅은 읽기 전용이며, 라이브 새로고침은 공유 캐시를 갱신하고 필요한 경우 GUI와 같은 프로세스 간 잠금 아래에서 PoolBar 소유 OAuth 토큰만 회전할 수 있습니다.
+JSON 출력에는 `cache.fetched_at`, `cache.age_seconds`, `cache.stale`이 포함되므로 에이전트가 데이터 신선도를 스스로 판단할 수 있습니다. 최신 데이터가 필요하면 `--refresh`, 네트워크 요청을 완전히 막으려면 `--cached`를 사용하세요. CLI는 OAuth 토큰, API 키, 비밀번호, 쿠키 등 인증 정보를 절대 출력하지 않습니다. `poolbar pause`, `poolbar resume`, `poolbar reset`을 빼면 계정 상태와 라우팅은 읽기 전용이며, 라이브 새로고침은 공유 캐시를 갱신하고 필요한 경우 GUI와 같은 프로세스 간 잠금 아래에서 PoolBar 소유 OAuth 토큰만 회전할 수 있습니다.
 
+
+### codex-lb 계정 일시정지·재개
+
+`poolbar pause`와 `poolbar resume`은 codex-lb 계정 하나를 고른 상태로 맞춥니다. 상태를 뒤집지 않습니다.
+
+- `--yes`가 없으면 무엇이 바뀔지와 실행할 명령만 보여 주고 아무것도 바꾸지 않습니다.
+- 이미 그 상태인 계정은 요청 없이 성공으로 끝납니다.
+- 이름이 여러 계정에 맞으면(예: Claude와 Codex에 같은 이메일 계정) 고르지 않고 거부합니다. `--provider codex`를 붙이거나 `id`를 쓰세요.
+- `--yes`로 바꾼 뒤에는 서버에서 계정을 다시 읽어 확인하고, 원하는 상태가 아니면 0이 아닌 종료 코드로 끝납니다. `--json`의 `result`는 `preview`, `unchanged`, `changed`, `refused`, `failed`, `unverified` 중 하나이고 `was_paused`, `paused`, `verified`를 함께 돌려줍니다.
+
+```bash
+poolbar resume --account dev@example.com --provider codex --json
+```
 
 ### 리셋 크레딧
 

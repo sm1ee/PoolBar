@@ -1136,7 +1136,7 @@ final class CodexLBClient: @unchecked Sendable {
     }
 
     /// `creditsOnlyFor` limits the extra requests for reset credits to one account.
-    func fetchSnapshot(period: UsagePeriod, creditsOnlyFor accountID: String? = nil) async throws -> ServerSourceSnapshot {
+    func fetchSnapshot(period: UsagePeriod, creditsOnlyFor accountID: String? = nil, probeResetCredits: Bool = true) async throws -> ServerSourceSnapshot {
         let overview = try await authorizedJSON(path: "/api/dashboard/overview?timeframe=\(period.codexLBTimeframe)", method: "GET")
         let canWrite = lock.withLock { isAdmin }
         let rawAccounts = overview["accounts"] as? [[String: Any]] ?? []
@@ -1280,7 +1280,7 @@ final class CodexLBClient: @unchecked Sendable {
             }
             probeCandidates.append(acct)
         }
-        if !probeCandidates.isEmpty {
+        if probeResetCredits && !probeCandidates.isEmpty {
             await withTaskGroup(of: (PoolAccount, (count: Int, expiresAt: Date?)?).self) { group in
                 for acct in probeCandidates.prefix(6) {
                     group.addTask {

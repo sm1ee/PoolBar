@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-// MARK: - Command Line Interface (quota/account access for users and agents; only `reset` changes something)
+// MARK: - Command Line Interface (quota/account access for users and agents; `pause`, `resume`, and `reset` change something)
 
 private enum PoolBarCLICommand: String, CaseIterable {
     case status
@@ -11,6 +11,8 @@ private enum PoolBarCLICommand: String, CaseIterable {
     case health
     case watch
     case reset
+    case pause
+    case resume
     case skill
     case help
     case version
@@ -184,6 +186,30 @@ private struct CLIResetPayload: Codable {
     let limit: CLIQuotaWindow?
 }
 
+private enum CLIPauseResult: String, Codable {
+    case preview
+    case changed
+    case unchanged
+    /// No request was sent.
+    case refused
+    /// The request was sent, and it failed.
+    case failed
+    /// The request was sent, but the server did not show the wanted state when read again.
+    case unverified
+}
+
+private struct CLIPausePayload: Codable {
+    let schemaVersion: Int
+    let generatedAt: Date
+    let action: String
+    let result: CLIPauseResult
+    let message: String
+    let account: CLIResetAccount?
+    let wasPaused: Bool?
+    let paused: Bool
+    let verified: Bool?
+}
+
 /// `poolbar reset` asks for a credit of one account at most once an hour. A provider can show old numbers for a while, and an
 /// answer can get lost, so a repeated command could use a second credit. The file holds the time of the last request.
 private struct ResetRequestLog {
@@ -328,7 +354,7 @@ enum PoolBarCLI {
             if options.cached && options.refresh {
                 throw PoolBarCLIError.invalidArguments("--cached and --refresh cannot be used together.")
             }
-            if options.cached && [.refresh, .watch, .reset].contains(options.command) {
+            if options.cached && [.refresh, .watch, .reset, .pause, .resume].contains(options.command) {
                 throw PoolBarCLIError.invalidArguments("\(options.command.rawValue) always contacts providers; --cached cannot be used with it.")
             }
             if ![1, 7, 30].contains(options.days) {
@@ -340,8 +366,14 @@ enum PoolBarCLI {
             if options.command == .reset, options.account == nil {
                 throw PoolBarCLIError.invalidArguments("reset needs --account with an id or a name from `poolbar status --json`.")
             }
-            if options.command != .reset, options.account != nil || options.credit != nil || options.yes {
-                throw PoolBarCLIError.invalidArguments("--account, --credit and --yes only work with reset.")
+            if options.command == .pause || options.command == .resume, options.account == nil {
+                throw PoolBarCLIError.invalidArguments("\(options.command.rawValue) needs --account with an id or a name from `poolbar status --json`.")
+            }
+            if options.command != .reset, options.credit != nil {
+                throw PoolBarCLIError.invalidArguments("--credit only works with reset.")
+            }
+            if ![.reset, .pause, .resume].contains(options.command), options.account != nil || options.yes {
+                throw PoolBarCLIError.invalidArguments("--account and --yes only work with reset, pause, or resume.")
             }
             if options.command != .usage {
                 options.days = 7
@@ -555,7 +587,7 @@ enum PoolBarCLI {
     private static func helpText() -> String {
         let appPath = Bundle.main.bundlePath
         return """
-        PoolBar CLI — AI quota and account-pool access (read-only, except for reset)
+        PoolBar CLI — AI quota and account-pool access (pause, resume, and reset change accounts)
 
         Usage:
           poolbar status [--json] [--provider codex] [--refresh|--cached]
@@ -566,6 +598,8 @@ enum PoolBarCLI {
           poolbar watch [--interval 30] [--json] [--provider codex]
           poolbar reset --account <id or name> [--credit full|weekly|fable|5h|quota] [--json]
           poolbar reset --account <id> --credit <credit> --yes [--json]
+          poolbar pause --account <id or name> [--provider codex] [--yes] [--json]
+          poolbar resume --account <id or name> [--provider codex] [--yes] [--json]
           poolbar version
 
         `reset` uses one reset credit of an account, which cannot be undone. Without --yes it only shows
@@ -573,6 +607,11 @@ enum PoolBarCLI {
         refuses while the longest limit that the credit clears is less than \(Int(resetCreditMinimumUsed))% used, and it asks for a
         credit of the same account only once an hour. Nothing turns these checks off. Agents must have the
         user's clear yes for each credit before they add --yes.
+
+        `pause` and `resume` set a codex-lb account to that state; they never toggle. Without --yes they
+        only show what would change. A name that matches several accounts is refused; --provider helps.
+        After a change they read the account from the server again and fail unless the server shows the
+        wanted state. An account that already has that state succeeds without a request.
 
         Agent skill (teaches coding agents to read these commands):
           poolbar skill list
@@ -638,6 +677,10 @@ private final class PoolBarCLIController {
             return await runWatch()
         case .reset:
             return await runReset()
+        case .pause:
+            return await runPauseResume(paused: true)
+        case .resume:
+            return await runPauseResume(paused: false)
         case .help, .version, .skill:
             return 0
         }
@@ -937,6 +980,120 @@ private final class PoolBarCLIController {
         if let option {
             let expiry = option.expiresAt.map { ", the next one expires in \(shortDuration($0.timeIntervalSinceNow))" } ?? ""
             print("  Credit \(CLIResetOption(option).credit): \(option.remainingCount) available\(expiry). \(option.detailText).")
+        }
+        if code == 0 { print(message) } else { writeStderr("poolbar: \(message)\n") }
+        return code
+    }
+
+    private struct PausePlan {
+        var account: PoolAccount?
+        var wasPaused: Bool?
+    }
+
+    private func runPauseResume(paused: Bool) async -> Int32 {
+        let action = paused ? "pause" : "resume"
+        var plan = PausePlan()
+        do {
+            let wanted = options.account ?? ""
+            // Also the accounts that the lists hide as duplicates: a name must never pick one of two.
+            let accounts = store.accounts.filter { options.provider == nil || $0.providerKind == options.provider }
+            let named = accounts.filter { $0.displayName.lowercased() == wanted.lowercased() }
+            let matches = accounts.first { $0.id == wanted }.map { [$0] } ?? named
+            guard let found = matches.first else {
+                let providerNote = options.provider.map { " for provider \($0.rawIdentifier)" } ?? ""
+                throw PoolBarCLIError.refused("No account\(providerNote) has the id or name \(wanted). `poolbar status --json` lists them.")
+            }
+            guard matches.count == 1 else {
+                throw PoolBarCLIError.refused("Several accounts have the name \(wanted). Use one of these ids: \(matches.map(\.id).joined(separator: ", ")).")
+            }
+            plan.account = found
+            guard found.sourceKind == .codexLB else {
+                throw PoolBarCLIError.refused("`poolbar pause` and `poolbar resume` change only codex-lb accounts. \(found.displayName) is on \(found.sourceName) (\(found.sourceKind.rawValue)).")
+            }
+            let live = try await livePauseAccount(found)
+            plan.account = live
+            plan.wasPaused = live.disabled
+            // Set the wanted state, never toggle it. Already there is success without a request.
+            if live.disabled == paused {
+                let state = paused ? "paused" : "active"
+                return finishPause(plan, action: action, paused: paused, result: .unchanged, verified: nil,
+                                   message: "\(live.displayName) is already \(state). Nothing to change.")
+            }
+            guard live.capabilities.canPauseResume else {
+                throw PoolBarCLIError.refused("PoolBar is signed in to \(live.sourceName) as a guest, and only an admin can pause or resume accounts there.")
+            }
+            guard options.yes else {
+                let state = live.disabled ? "paused" : "active"
+                let command = "poolbar \(action) --account \(shellWord(live.id)) --yes"
+                return finishPause(plan, action: action, paused: paused, result: .preview, verified: nil,
+                                   message: "Nothing was changed. \(live.displayName) is \(state); run this to \(action) it:\n\(command)")
+            }
+            do {
+                try await store.setCodexLBPaused(live, paused: paused)
+            } catch {
+                return finishPause(plan, action: action, paused: paused, result: .failed, verified: nil,
+                                   message: "PoolBar could not \(action) \(live.displayName): \(error.localizedDescription)")
+            }
+            // Read the state from the server again; the answer to the change is not proof of what it did.
+            let verifiedAccount: PoolAccount
+            do {
+                verifiedAccount = try await store.liveCodexLBAccount(live)
+            } catch {
+                return finishPause(plan, action: action, paused: paused, result: .unverified, verified: false,
+                                   message: "PoolBar sent a \(action) request for \(live.displayName), but could not read the account from \(live.sourceName) again: \(error.localizedDescription)")
+            }
+            guard verifiedAccount.disabled == paused else {
+                let observed = verifiedAccount.disabled ? "paused" : "active"
+                let target = paused ? "paused" : "active"
+                return finishPause(plan, action: action, paused: paused, result: .unverified, verified: false,
+                                   message: "PoolBar sent a \(action) request for \(live.displayName), but the server still shows it \(observed), not \(target).")
+            }
+            plan.account = verifiedAccount
+            let done = paused ? "Paused" : "Resumed"
+            let state = paused ? "paused" : "active"
+            return finishPause(plan, action: action, paused: paused, result: .changed, verified: true,
+                               message: "\(done) \(verifiedAccount.displayName). The server now shows it \(state).")
+        } catch {
+            return finishPause(plan, action: action, paused: paused, result: .refused, verified: nil, message: error.localizedDescription)
+        }
+    }
+
+    private func livePauseAccount(_ found: PoolAccount) async throws -> PoolAccount {
+        do {
+            return try await store.liveCodexLBAccount(found)
+        } catch {
+            throw PoolBarCLIError.refused("PoolBar could not read \(found.displayName) from \(found.sourceName) now: \(error.localizedDescription)")
+        }
+    }
+
+    private func finishPause(_ plan: PausePlan, action: String, paused: Bool, result: CLIPauseResult, verified: Bool?, message: String) -> Int32 {
+        let code: Int32
+        switch result {
+        case .preview, .changed, .unchanged: code = 0
+        case .refused, .failed, .unverified: code = 1
+        }
+        let account = plan.account.map {
+            CLIResetAccount(id: $0.id, name: $0.displayName, provider: $0.providerKind.rawIdentifier, sourceName: $0.sourceName)
+        }
+        if options.json {
+            printJSON(CLIPausePayload(
+                schemaVersion: 1, generatedAt: Date(), action: action, result: result, message: message,
+                account: account, wasPaused: plan.wasPaused, paused: paused, verified: verified
+            ), pretty: true)
+            return code
+        }
+        if let account = plan.account {
+            let providerPlan = [account.providerKind.displayName, account.plan].compactMap { $0 }.joined(separator: " ")
+            print([account.displayName, providerPlan, account.sourceName].joined(separator: " · "))
+            if let was = plan.wasPaused, result == .preview || result == .changed || result == .unchanged {
+                let current = was ? "paused" : "active"
+                let target = paused ? "paused" : "active"
+                if was == paused {
+                    print("  already \(current) (\(action))")
+                } else {
+                    print("  \(current) → \(target) (\(action))")
+                }
+            }
         }
         if code == 0 { print(message) } else { writeStderr("poolbar: \(message)\n") }
         return code
